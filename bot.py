@@ -796,9 +796,36 @@ def _process_delivery(entry):
     2-minute timer restarts, so the bot only answers after the patient
     has stopped writing, with a single reply based on all their
     messages together.
+
+    Paused (Agustin, 9 December 2026): while BOT_PAUSED=1 in the
+    environment, the bot stores incoming messages but sends no reply
+    at all, so no patient gets an answer until the replies are
+    improved and Agustin says to resume.
     """
     data = entry["delivery"]
     now = _now()
+    for customer in _extract_human_takeovers(data):
+        with _lock:
+            _human_takeover_until[customer] = now + RESET_AFTER
+    if _env("BOT_PAUSED") == "1":
+        for sender, msg_id, text in _extract_text_messages(data):
+            with _lock:
+                if msg_id and msg_id in _seen_message_ids:
+                    continue
+                if msg_id:
+                    _seen_message_ids.add(msg_id)
+                _last_activity[sender] = now
+            reply = {
+                "to": sender,
+                "text": None,
+                "sent": False,
+                "skipped": "paused",
+                "dry_run": _env("DRY_RUN") == "1",
+            }
+            with _lock:
+                entry.setdefault("replies", []).append(reply)
+                entry["reply"] = reply
+        return
     for customer in _extract_human_takeovers(data):
         with _lock:
             _human_takeover_until[customer] = now + RESET_AFTER

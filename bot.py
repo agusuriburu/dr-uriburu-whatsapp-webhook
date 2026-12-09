@@ -346,6 +346,87 @@ def _zone_count(norm):
     return None
 
 
+def _labios_reply(norm):
+    """Labios: first ask what result the patient wants in their lips.
+
+    Agustin: when the patient says they want to work on a zone, ask
+    questions first. For lips: do they want more hydration, or a bit
+    more height and volume? Only once they say what they want, give
+    the developed info and the price. Do not give the price yet
+    when they have only said 'labios'.
+    """
+    # If she asks specifically for the price, give it (with the info).
+    if _wants_price_or_more_info(norm):
+        return (
+            "Perfecto. Con ácido hialurónico se pueden hidratar, definir el "
+            "contorno, corregir pequeñas asimetrías y aportar un poco de "
+            "volumen de forma natural. El precio es de 290 € e incluye la "
+            "valoración, la aplicación y una revisión a los 15-20 días con "
+            "retoque sin coste si hace falta. El resultado se ve al momento y "
+            "suele durar entre 9 y 12 meses."
+        )
+    wants_result = _contains_any(norm, (
+        "hidrat", "volumen", "altura", "definir", "contorno",
+        "asimetr", "perfil", "grueso", "gruesa", "fino", "fina",
+        "natural", "russian",
+    ))
+    if not wants_result:
+        return (
+            "Claro, los labios se trabajan con ácido hialurónico, "
+            "siempre respetando tus proporciones y sin perder naturalidad. "
+            "¿Qué resultado buscas en tus labios? ¿Buscas más hidratación, "
+            "o darles un poco más de altura y volumen?"
+        )
+    return (
+        "Perfecto. Con ácido hialurónico se pueden hidratar, definir el "
+        "contorno, corregir pequeñas asimetrías y aportar un poco de "
+        "volumen de forma natural. El resultado se ve al momento y suele "
+        "durar entre 9 y 12 meses. ¿Quieres que te cuente más, o te paso "
+        "el presupuesto?"
+    )
+
+
+def _wants_price_or_more_info(norm):
+    """True when the patient asks for more info or specifically for the price.
+
+    The price is only sent then, never in the first explanation.
+    """
+    if _contains_any(norm, ("precio", "cuesta", "cuestan", "cuanto",
+                            "presupuesto", "vale", "coste", "cobran")):
+        return True
+    return any(p in norm for p in (
+        "mas informacion", "mas info", "cuentame mas", "me interesa",
+        "me gustaria saber mas", "pasame el presupuesto",
+    ))
+
+
+def _botox_prices(male, female):
+    """Budget breakdown by zone, for the right gender."""
+    if male:
+        return (
+            "El presupuesto, según las zonas a trabajar, en hombres es: "
+            "1 zona, las patas de gallo, 250 €; 2 zonas, entrecejo y frente, "
+            "300 €; y 3 zonas, entrecejo, frente y patas de gallo, 350 €. "
+            "Es un poco más que en mujeres porque la musculatura masculina "
+            "suele necesitar más dosis."
+        )
+    if female:
+        return (
+            "El presupuesto, según las zonas a trabajar, es: "
+            "1 zona, las patas de gallo, 220 €; 2 zonas, entrecejo y frente, "
+            "270 €; y 3 zonas, entrecejo, frente y patas de gallo, 320 €."
+        )
+    # Gender unknown: give both, labelled, so the patient sees theirs.
+    return (
+        "El presupuesto, según las zonas a trabajar, es: "
+        "para mujeres, 1 zona, las patas de gallo, 220 €; 2 zonas, "
+        "entrecejo y frente, 270 €; y 3 zonas, entrecejo, frente y "
+        "patas de gallo, 320 €. Para hombres, 1 zona 250 €, 2 zonas "
+        "300 € y 3 zonas 350 €, porque la musculatura masculina suele "
+        "necesitar más dosis."
+    )
+
+
 def _botox_reply(norm, is_new):
     zones = _zone_count(norm)
     male = _is_male(norm)
@@ -358,36 +439,31 @@ def _botox_reply(norm, is_new):
     zone_names = {1: "patas de gallo", 2: "entrecejo y frente",
                   3: "entrecejo, frente y patas de gallo"}
     if zones is not None:
-        # Developed explanation: the patient may not know what botulinum
-        # toxin is, so explain it properly (from the PDF knowledge base),
-        # then give ALL THREE zone prices, for the right gender.
+        # Developed, human explanation, WITHOUT the price yet.
+        # Agustin: the price is only sent when the patient asks for more
+        # information or specifically asks for the price.
         named = _named_zones(norm)
         if len(named) == 1:
-            intro = ("Para las arrugas de %s, la toxina botulínica relaja de forma "
-                     "selectiva los músculos que forman las arrugas de expresión. " % named[0])
+            intro = ("Te cuento un poco cómo funciona para las arrugas de %s. " % named[0])
         else:
-            intro = ("La toxina botulínica relaja de forma selectiva los músculos "
-                     "que forman las arrugas de expresión. ")
+            intro = "Te cuento un poco cómo funciona. "
         body = (
             intro +
-            "Suaviza las líneas que ya tienes y ayuda a prevenir nuevas, "
-            "con un resultado natural, sin perder expresividad. Los resultados "
-            "empiezan a verse entre los 3 y 7 días, llegan a su máximo hacia "
-            "los 15 días y suelen durar 4-6 meses. Incluye una revisión a los "
-            "15-20 días con retoque sin coste si hace falta. Es una sesión de "
-            "unos 15-20 minutos y se vuelve a la rutina al momento. "
+            "La toxina botulínica relaja de forma selectiva los músculos "
+            "que forman las arrugas de expresión, o sea, los que se mueven "
+            "cuando gesticulas, sonríes o frunces el ceño. Al relajarlos, "
+            "las líneas que ya tienes se suavizan y además ayuda a que no "
+            "se marquen más con el tiempo. El resultado es natural, sin "
+            "perder expresividad, no te quedas con la cara rígida. "
+            "Se empieza a notar entre los 3 y 7 días, llega a su máximo "
+            "hacia los 15 días y suele durar 4-6 meses. Es una sesión de "
+            "unos 15-20 minutos, con unos pinchazos muy finos, y se vuelve "
+            "a la rutina al momento. Incluye una revisión a los 15-20 días "
+            "con retoque sin coste si hace falta."
         )
-        if male:
-            prices = ("En hombres: 1 zona 250 €, 2 zonas 300 € y 3 zonas 350 €, "
-                      "porque la musculatura masculina suele necesitar más dosis.")
-        elif female:
-            prices = ("En mujeres: 1 zona 220 €, 2 zonas 270 € y 3 zonas 320 €.")
-        else:
-            # Gender unknown: give both, labelled, so the patient sees theirs.
-            prices = ("Para mujeres: 1 zona 220 €, 2 zonas 270 € y 3 zonas 320 €. "
-                      "Para hombres: 1 zona 250 €, 2 zonas 300 € y 3 zonas 350 €, "
-                      "porque la musculatura masculina suele necesitar más dosis.")
-        return body + prices
+        if _wants_price_or_more_info(norm):
+            return body + " " + _botox_prices(male, female)
+        return body + " ¿Quieres que te cuente más, o te paso el presupuesto?"
     # Patient wants to treat wrinkles but has not said which zones yet:
     # ask which zones of the face first, each zone is handled differently.
     # Do not give the price list yet.
@@ -451,6 +527,8 @@ def generate_reply(text, is_new=False):
         )
     if _contains_any(norm, BOTOX_KEYWORDS):
         return _botox_reply(norm, is_new)
+    if _contains_any(norm, ("labios", "relleno de labios", "aumento de labios", "russian lips")):
+        return _labios_reply(norm)
     service = _find_service(norm)
     if service is not None:
         return service["reply"]

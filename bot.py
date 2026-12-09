@@ -342,12 +342,18 @@ def _botox_reply(norm, is_new):
     zones = _zone_count(norm)
     male = _is_male(norm)
     greeting = _greeting(is_new)
+    # Agustin's zone convention: 1 zone = patas de gallo,
+    # 2 zones = entrecejo y frente, 3 zones = entrecejo, frente y patas de gallo.
+    zone_names = {1: "patas de gallo", 2: "entrecejo y frente",
+                  3: "entrecejo, frente y patas de gallo"}
     if zones is not None:
         if male:
-            return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €." % (
-                greeting, zones, "zona" if zones == 1 else "zonas", BOTOX_MEN[zones])
-        return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €." % (
-            greeting, zones, "zona" if zones == 1 else "zonas", BOTOX_WOMEN[zones])
+            return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
+                greeting, zones, "zona" if zones == 1 else "zonas",
+                zone_names[zones], BOTOX_MEN[zones])
+        return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
+            greeting, zones, "zona" if zones == 1 else "zonas",
+            zone_names[zones], BOTOX_WOMEN[zones])
     # Patient wants to treat wrinkles but has not said which zones yet:
     # ask which zones of the face first, each zone is handled differently.
     # Do not give the price list yet.

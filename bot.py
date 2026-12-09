@@ -341,18 +341,20 @@ def _zone_count(norm):
 def _botox_reply(norm, is_new):
     zones = _zone_count(norm)
     male = _is_male(norm)
-    greeting = _greeting(is_new)
+    # Never introduce yourself in a treatment reply: just continue the
+    # conversation like a person. The introduction only happens in the
+    # pure-greeting branch of generate_reply, once per fresh conversation.
     # Agustin's zone convention: 1 zone = patas de gallo,
     # 2 zones = entrecejo y frente, 3 zones = entrecejo, frente y patas de gallo.
     zone_names = {1: "patas de gallo", 2: "entrecejo y frente",
                   3: "entrecejo, frente y patas de gallo"}
     if zones is not None:
         if male:
-            return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
-                greeting, zones, "zona" if zones == 1 else "zonas",
+            return "La toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
+                zones, "zona" if zones == 1 else "zonas",
                 zone_names[zones], BOTOX_MEN[zones])
-        return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
-            greeting, zones, "zona" if zones == 1 else "zonas",
+        return "La toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
+            zones, "zona" if zones == 1 else "zonas",
             zone_names[zones], BOTOX_WOMEN[zones])
     # Patient wants to treat wrinkles but has not said which zones yet:
     # ask which zones of the face first, each zone is handled differently.
@@ -373,6 +375,8 @@ def _greeting(is_new):
 
 
 def _is_greeting(norm):
+    if "que tal" in norm:
+        return True
     return any(
         word in norm.split()
         for word in ("hola", "buenas", "buenos", "tardes", "dias")
@@ -394,7 +398,12 @@ def generate_reply(text, is_new=False):
     never written, or has not written for more than 24 hours.
     """
     norm = _norm(text)
-    greeting = _greeting(is_new)
+    # The introduction is used ONLY in the pure-greeting branch below,
+    # once per fresh conversation. Every other reply continues the
+    # conversation directly, like a person, with no self-introduction.
+    # (The in-memory conversation state is lost when the free host
+    # restarts/sleeps, so prepending the greeting to treatment replies
+    # made the bot introduce itself again on every reply after a restart.)
     if _contains_any(norm, ALARM_KEYWORDS):
         return URGENT_REPLY
     if _contains_any(norm, COMPLAINT_KEYWORDS):
@@ -412,11 +421,11 @@ def generate_reply(text, is_new=False):
         return _botox_reply(norm, is_new)
     service = _find_service(norm)
     if service is not None:
-        return greeting + service["reply"]
+        return service["reply"]
     if _is_greeting(norm) and not _asks_about_treatment(norm):
-        return greeting + "¿En qué te puedo ayudar?"
+        return _greeting(is_new) + "¿En qué te puedo ayudar?"
     return (
-        greeting + "Te confirmo eso con la clínica y te digo. "
+        "Te confirmo eso con la clínica y te digo. "
         "¿Por qué tratamiento preguntas?"
     )
 
@@ -471,6 +480,42 @@ def _is_human_takeover(sender):
     with _lock:
         until = _human_takeover_until.get(sender)
     return until is not None and _now() < until
+
+
+def _load_last_activity_from_log():
+    """Restore conversation state after a host restart/sleep.
+
+    _last_activity lives in memory and is lost when the free host
+    restarts, which made every patient look like a brand-new
+    conversation. The log file (incoming-messages.jsonl) survives on
+    disk, so rebuild last-activity times from the stored deliveries.
+    """
+    try:
+        with open(LOG_FILE) as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        data = record.get("delivery")
+        if not isinstance(data, dict):
+            continue
+        received = record.get("received_at")
+        try:
+            when = datetime.fromisoformat(received) if received else None
+        except ValueError:
+            when = None
+        if when is None:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        for sender, _msg_id, _text in _extract_text_messages(data):
+            with _lock:
+                if sender not in _last_activity or when > _last_activity[sender]:
+                    _last_activity[sender] = when
 
 
 def _send_whatsapp(to, text):
@@ -535,6 +580,11 @@ def _extract_text_messages(data):
                 if sender == BUSINESS_NUMBER:
                     continue
                 yield sender, msg.get("id"), text
+
+
+# Restore conversation state from the log file after import, once
+# _extract_text_messages exists. See _load_last_activity_from_log.
+_load_last_activity_from_log()
 
 
 def _extract_human_takeovers(data):

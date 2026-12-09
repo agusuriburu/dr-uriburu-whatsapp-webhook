@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: dr-uriburu-whatsapp-webhook
+    runtime: python
+    buildCommand: echo "Sin dependencias: solo libreria estandar de Python."
+    startCommand: python3 bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: WEBHOOK_VERIFY_TOKEN
+        sync: false
+      - key: QUEUE_KEY
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false

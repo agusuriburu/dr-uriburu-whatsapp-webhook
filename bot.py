@@ -424,10 +424,7 @@ def generate_reply(text, is_new=False):
         return service["reply"]
     if _is_greeting(norm) and not _asks_about_treatment(norm):
         return _greeting(is_new) + "¿En qué te puedo ayudar?"
-    return (
-        "Te confirmo eso con la clínica y te digo. "
-        "¿Por qué tratamiento preguntas?"
-    )
+    return "¿Por qué tratamiento preguntas?"
 
 
 _lock = threading.Lock()

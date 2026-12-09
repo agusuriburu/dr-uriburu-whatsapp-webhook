@@ -31,6 +31,13 @@ itself as a human takeover: it does not auto-reply in that
 conversation until 24 hours after that human message. In-memory
 tracking resets if the server restarts.
 
+Conversation flow after the greeting (Agustin, 9 December 2026):
+after the greeting, always wait for the patient to reply. Then,
+based on what the patient answers - which treatment they are
+interested in, or what information they want - build the reply from
+that. Do not ask about the treatment in the greeting, and do not
+assume the treatment before the patient says it.
+
 Endpoints:
   GET  /webhook  - Meta verification: hub.mode=subscribe,
                    hub.verify_token must match WEBHOOK_VERIFY_TOKEN,
@@ -391,11 +398,7 @@ def generate_reply(text, is_new=False):
     if service is not None:
         return greeting + service["reply"]
     if _is_greeting(norm) and not _asks_about_treatment(norm):
-        return (
-            greeting + "¿En qué te puedo ayudar? ¿Por qué tratamiento preguntas?"
-            if not is_new else
-            greeting + "¿En qué te puedo ayudar? ¿Por qué tratamiento preguntas?"
-        )
+        return greeting + "¿En qué te puedo ayudar?"
     return (
         greeting + "Te confirmo eso con la clínica y te digo. "
         "¿Por qué tratamiento preguntas y qué día y a qué hora te viene bien?"

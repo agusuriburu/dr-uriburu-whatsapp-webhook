@@ -324,6 +324,14 @@ def _is_male(norm):
     return any(w in norm.split() for w in ("hombre", "masculino", "chico")) or "soy hombre" in norm
 
 
+def _is_female(norm):
+    return any(w in norm.split() for w in ("mujer", "femenina", "chica")) or "soy mujer" in norm
+
+
+def _named_zones(norm):
+    return [z for z in ("frente", "entrecejo", "patas de gallo") if z in norm]
+
+
 def _zone_count(norm):
     if "3 zonas" in norm or "tres zonas" in norm:
         return 3
@@ -341,6 +349,7 @@ def _zone_count(norm):
 def _botox_reply(norm, is_new):
     zones = _zone_count(norm)
     male = _is_male(norm)
+    female = _is_female(norm)
     # Never introduce yourself in a treatment reply: just continue the
     # conversation like a person. The introduction only happens in the
     # pure-greeting branch of generate_reply, once per fresh conversation.
@@ -349,13 +358,36 @@ def _botox_reply(norm, is_new):
     zone_names = {1: "patas de gallo", 2: "entrecejo y frente",
                   3: "entrecejo, frente y patas de gallo"}
     if zones is not None:
+        # Developed explanation: the patient may not know what botulinum
+        # toxin is, so explain it properly (from the PDF knowledge base),
+        # then give ALL THREE zone prices, for the right gender.
+        named = _named_zones(norm)
+        if len(named) == 1:
+            intro = ("Para las arrugas de %s, la toxina botulínica relaja de forma "
+                     "selectiva los músculos que forman las arrugas de expresión. " % named[0])
+        else:
+            intro = ("La toxina botulínica relaja de forma selectiva los músculos "
+                     "que forman las arrugas de expresión. ")
+        body = (
+            intro +
+            "Suaviza las líneas que ya tienes y ayuda a prevenir nuevas, "
+            "con un resultado natural, sin perder expresividad. Los resultados "
+            "empiezan a verse entre los 3 y 7 días, llegan a su máximo hacia "
+            "los 15 días y suelen durar 4-6 meses. Incluye una revisión a los "
+            "15-20 días con retoque sin coste si hace falta. Es una sesión de "
+            "unos 15-20 minutos y se vuelve a la rutina al momento. "
+        )
         if male:
-            return "La toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
-                zones, "zona" if zones == 1 else "zonas",
-                zone_names[zones], BOTOX_MEN[zones])
-        return "La toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s (%s) cuesta %d €." % (
-            zones, "zona" if zones == 1 else "zonas",
-            zone_names[zones], BOTOX_WOMEN[zones])
+            prices = ("En hombres: 1 zona 250 €, 2 zonas 300 € y 3 zonas 350 €, "
+                      "porque la musculatura masculina suele necesitar más dosis.")
+        elif female:
+            prices = ("En mujeres: 1 zona 220 €, 2 zonas 270 € y 3 zonas 320 €.")
+        else:
+            # Gender unknown: give both, labelled, so the patient sees theirs.
+            prices = ("Para mujeres: 1 zona 220 €, 2 zonas 270 € y 3 zonas 320 €. "
+                      "Para hombres: 1 zona 250 €, 2 zonas 300 € y 3 zonas 350 €, "
+                      "porque la musculatura masculina suele necesitar más dosis.")
+        return body + prices
     # Patient wants to treat wrinkles but has not said which zones yet:
     # ask which zones of the face first, each zone is handled differently.
     # Do not give the price list yet.
@@ -610,8 +642,70 @@ def _extract_human_takeovers(data):
                     yield customer
 
 
+def _batch_wait_seconds():
+    """How long to wait for the patient to finish writing.
+
+    Patients often send several short messages in a row. Replying to
+    each one separately spams them with one reply per message. Instead
+    the bot collects all messages from a sender for this long after
+    their last message, then sends ONE reply based on all of them.
+    Default 120 seconds (2 minutes); override with BATCH_WAIT_SECONDS.
+    """
+    override = _env("BATCH_WAIT_SECONDS")
+    if override:
+        try:
+            return max(10.0, float(override))
+        except ValueError:
+            pass
+    return 120.0
+
+
+# Pending message batches, one per sender: {"texts": [...],
+# "is_new": bool, "entry": first delivery entry, "timer": Timer}.
+_pending_batches = {}
+
+
+def _flush_batch(sender):
+    """Send one reply for a collected batch of messages from a sender."""
+    with _lock:
+        batch = _pending_batches.pop(sender, None)
+    if not batch or not batch["texts"]:
+        return
+    combined = " ".join(batch["texts"])
+    reply_text = generate_reply(combined, is_new=batch["is_new"])
+    ok, result = _send_whatsapp(sender, reply_text)
+    reply = {
+        "to": sender,
+        "text": reply_text,
+        "sent": bool(ok),
+        "dry_run": _env("DRY_RUN") == "1",
+    }
+    if ok and result:
+        reply["message_id"] = result
+    if not ok:
+        reply["error"] = result
+    entry = batch["entry"]
+    with _lock:
+        entry.setdefault("replies", []).append(reply)
+        entry["reply"] = reply
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(json.dumps(
+                {"id": entry["id"], "reply": reply},
+                ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _process_delivery(entry):
-    """Generate and send the reply for one stored delivery, in a thread."""
+    """Collect one delivery into its sender's batch; reply once, later.
+
+    Never replies immediately and never replies once per message: each
+    incoming text is added to the sender's pending batch and the
+    2-minute timer restarts, so the bot only answers after the patient
+    has stopped writing, with a single reply based on all their
+    messages together.
+    """
     data = entry["delivery"]
     now = _now()
     for customer in _extract_human_takeovers(data):
@@ -638,32 +732,21 @@ def _process_delivery(entry):
                 entry.setdefault("replies", []).append(reply)
                 entry["reply"] = reply
             continue
-        reply_text = generate_reply(text, is_new=is_new)
-        # Human delay: never reply instantly. Wait a random 5 to 12
-        # seconds (or the REPLY_DELAY_SECONDS override for tests)
-        # before sending, so it looks human and not like a robot.
-        time.sleep(_human_delay_seconds())
-        ok, result = _send_whatsapp(sender, reply_text)
-        reply = {
-            "to": sender,
-            "text": reply_text,
-            "sent": bool(ok),
-            "dry_run": _env("DRY_RUN") == "1",
-        }
-        if ok and result:
-            reply["message_id"] = result
-        if not ok:
-            reply["error"] = result
         with _lock:
-            entry.setdefault("replies", []).append(reply)
-            entry["reply"] = reply
-        try:
-            with open(LOG_FILE, "a") as f:
-                f.write(json.dumps(
-                    {"id": entry["id"], "reply": reply},
-                    ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+            batch = _pending_batches.get(sender)
+            if batch is None:
+                batch = {"texts": [], "is_new": is_new, "entry": entry,
+                         "timer": None}
+                _pending_batches[sender] = batch
+            batch["texts"].append(text)
+            old_timer = batch["timer"]
+            timer = threading.Timer(
+                _batch_wait_seconds(), _flush_batch, args=(sender,))
+            timer.daemon = True
+            batch["timer"] = timer
+        if old_timer is not None:
+            old_timer.cancel()
+        timer.start()
 
 
 def _store_delivery(data):

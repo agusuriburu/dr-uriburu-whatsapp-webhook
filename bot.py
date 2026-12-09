@@ -362,7 +362,7 @@ def _greeting(is_new):
     # In an ongoing conversation, do not introduce yourself again:
     # just continue the conversation like a human would.
     if is_new:
-        return "Hola, qué tal, cómo estás 😊 Soy Rumba, de Dr. Uriburu. "
+        return "Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente del doctor. "
     return ""
 
 

@@ -238,7 +238,7 @@ SERVICES = [
 
 BOTOX_KEYWORDS = [
     "botox", "toxina botulinica", "toxina", "neuromodulador",
-    "arrugas de la frente", "entrecejo", "patas de gallo",
+    "arrugas de la frente", "frente", "entrecejo", "patas de gallo",
     "baby botox", "botox preventivo", "arrugas",
 ]
 BOTOX_WOMEN = {1: 220, 2: 270, 3: 320}
@@ -331,6 +331,10 @@ def _zone_count(norm):
         return 2
     if "1 zona" in norm or "una zona" in norm:
         return 1
+    named = sum(1 for z in ("frente", "entrecejo", "patas de gallo")
+                if z in norm)
+    if named:
+        return named
     return None
 
 
@@ -344,9 +348,13 @@ def _botox_reply(norm, is_new):
                 greeting, zones, "zona" if zones == 1 else "zonas", BOTOX_MEN[zones])
         return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €. ¿Qué día y a qué hora te viene bien?" % (
             greeting, zones, "zona" if zones == 1 else "zonas", BOTOX_WOMEN[zones])
-    if male:
-        return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. En hombres, 1 zona 250 €, 2 zonas 300 € y 3 zonas 350 €. ¿Qué zona te gustaría tratar?" % greeting
-    return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. En mujeres, 1 zona 220 €, 2 zonas 270 € y 3 zonas 320 €. En hombres el precio es algo distinto. ¿Qué zona te gustaría tratar?" % greeting
+    # Patient wants to treat wrinkles but has not said which zones yet:
+    # ask which zones of the face first, each zone is handled differently.
+    # Do not give the price list yet.
+    return (
+        "Vale, perfecto, ¿arrugas en qué zonas del rostro deseas trabajar? "
+        "Por ejemplo: frente, entrecejo o patas de gallo."
+    )
 
 
 def _greeting(is_new):

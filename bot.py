@@ -741,10 +741,23 @@ def _batch_wait_seconds():
 # Pending message batches, one per sender: {"texts": [...],
 # "is_new": bool, "entry": first delivery entry, "timer": Timer}.
 _pending_batches = {}
+# One conversation is answered at a time: only one reply is ever sent
+# at once, so conversations never overlap or mix.
+_send_lock = threading.Lock()
 
 
 def _flush_batch(sender):
-    """Send one reply for a collected batch of messages from a sender."""
+    """Send one reply for a collected batch of messages from a sender.
+
+    One conversation at a time: a global send lock makes sure the bot
+    never sends replies to two conversations at once, so each
+    conversation is answered on its own, in turn.
+    """
+    with _send_lock:
+        _flush_batch_locked(sender)
+
+
+def _flush_batch_locked(sender):
     with _lock:
         batch = _pending_batches.pop(sender, None)
     if not batch or not batch["texts"]:

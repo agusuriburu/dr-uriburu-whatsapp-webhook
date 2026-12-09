@@ -122,7 +122,7 @@ SERVICES = [
     {
         "name": "Sculptra (glúteos)",
         "keywords": ["sculptra gluteos", "gluteos"],
-        "reply": "Sculptra en glúteos cuesta 760 € por sesión, siempre con 2 viales. ¿Qué día y a qué hora te viene bien para la valoración?",
+        "reply": "Sculptra en glúteos cuesta 760 € por sesión, siempre con 2 viales.",
     },
     {
         "name": "Mesoterapia capilar",
@@ -137,22 +137,22 @@ SERVICES = [
     {
         "name": "Skinbooster",
         "keywords": ["skinbooster", "hidratacion profunda", "hidratacion con hialuronico", "glow", "piel de cristal"],
-        "reply": "El Skinbooster hidrata tu piel desde dentro y mejora su luminosidad y textura, sin cambiar tus rasgos. Cuesta 290 € por sesión. ¿Qué día y a qué hora te viene bien?",
+        "reply": "El Skinbooster hidrata tu piel desde dentro y mejora su luminosidad y textura, sin cambiar tus rasgos. Cuesta 290 € por sesión.",
     },
     {
         "name": "Polinucleótidos",
         "keywords": ["polinucleotidos", "polinucleotido", "adn de salmon", "piel jugosa", "bioestimulacion de ojeras"],
-        "reply": "Los polinucleótidos regeneran tu piel desde dentro, de forma progresiva y natural. La sesión cuesta 330 € y el pack de 3, 900 €, con un Skinbooster de regalo. ¿Qué día y a qué hora te viene bien?",
+        "reply": "Los polinucleótidos regeneran tu piel desde dentro, de forma progresiva y natural. La sesión cuesta 330 € y el pack de 3, 900 €, con un Skinbooster de regalo.",
     },
     {
         "name": "Sculptra",
         "keywords": ["sculptra", "bioestimulador", "acido poli l lactico", "lifting sin cirugia"],
-        "reply": "Sculptra estimula tu propio colágeno para mejorar la firmeza de forma progresiva. La sesión cuesta 450 €, el pack de 2, 860 €, y el de 3, 1.200 €. ¿Qué día y a qué hora te viene bien?",
+        "reply": "Sculptra estimula tu propio colágeno para mejorar la firmeza de forma progresiva. La sesión cuesta 450 €, el pack de 2, 860 €, y el de 3, 1.200 €.",
     },
     {
         "name": "Julaine",
         "keywords": ["julaine", "julaine"],
-        "reply": "Julaine estimula tu propio colágeno y no necesita masaje después. La sesión cuesta 650 €. ¿Qué día y a qué hora te viene bien?",
+        "reply": "Julaine estimula tu propio colágeno y no necesita masaje después. La sesión cuesta 650 €.",
     },
     {
         "name": "Mesoterapia",
@@ -162,7 +162,7 @@ SERVICES = [
     {
         "name": "Peeling",
         "keywords": ["peeling", "peeling quimico", "exfoliacion", "melasma", "rosacea"],
-        "reply": "El peeling renueva tu piel y ayuda a atenuar manchas e imperfecciones. Cuesta 95 € por sesión. ¿Qué día y a qué hora te viene bien?",
+        "reply": "El peeling renueva tu piel y ayuda a atenuar manchas e imperfecciones. Cuesta 95 € por sesión.",
     },
     {
         "name": "PRP",
@@ -177,7 +177,7 @@ SERVICES = [
     {
         "name": "Rinomodelación",
         "keywords": ["rinomodelacion", "nariz sin cirugia", "rinoplastia sin cirugia", "caballete", "giba"],
-        "reply": "La rinomodelación mejora la forma de tu nariz sin cirugía. Cuesta 320 €. ¿Qué día y a qué hora te viene bien?",
+        "reply": "La rinomodelación mejora la forma de tu nariz sin cirugía. Cuesta 320 €.",
     },
     {
         "name": "Ojeras",
@@ -192,32 +192,32 @@ SERVICES = [
     {
         "name": "Surco nasogeniano",
         "keywords": ["surco nasogeniano", "bigote chino"],
-        "reply": "El surco se trata desde el pómulo y las zonas de soporte, desde 290 €. ¿Qué día y a qué hora te viene bien?",
+        "reply": "El surco se trata desde el pómulo y las zonas de soporte, desde 290 €.",
     },
     {
         "name": "Fosa temporal",
         "keywords": ["fosa temporal", "sienes", "sien hundida"],
-        "reply": "En las sienes se infiltra ácido hialurónico para recuperar el volumen. Cuesta 290 € por vial. ¿Qué día y a qué hora te viene bien?",
+        "reply": "En las sienes se infiltra ácido hialurónico para recuperar el volumen. Cuesta 290 € por vial.",
     },
     {
         "name": "Armonización facial",
         "keywords": ["armonizacion facial", "full face", "rejuvenecimiento completo", "tratamiento integral"],
-        "reply": "La armonización facial equilibra tu rostro en conjunto, de forma personalizada. Empieza desde 580 € (2 viales). ¿Qué día y a qué hora te viene bien?",
+        "reply": "La armonización facial equilibra tu rostro en conjunto, de forma personalizada. Empieza desde 580 € (2 viales).",
     },
     {
         "name": "Sonrisa gingival",
         "keywords": ["sonrisa gingival", "se me ve mucha encia", "sonrisa de encia"],
-        "reply": "La sonrisa gingival se puede tratar con toxina, con labios o con ambos. Con toxina tiene el precio de 1 zona, con labios 290 € y combinado 390 €. El doctor decide la mejor técnica en la valoración. ¿Qué día y a qué hora te viene bien?",
+        "reply": "La sonrisa gingival se puede tratar con toxina, con labios o con ambos. Con toxina tiene el precio de 1 zona, con labios 290 € y combinado 390 €. El doctor decide la mejor técnica en la valoración.",
     },
     {
         "name": "Bruxismo",
         "keywords": ["bruxismo", "apretar los dientes", "rechinar", "masetero", "dolor de mandibula"],
-        "reply": "Para el bruxismo aplicamos toxina en los maseteros. Cuesta 350 € e incluye una revisión a los 15–20 días. ¿Qué día y a qué hora te viene bien?",
+        "reply": "Para el bruxismo aplicamos toxina en los maseteros. Cuesta 350 € e incluye una revisión a los 15–20 días.",
     },
     {
         "name": "Trapecios",
         "keywords": ["trapecios", "cervical", "barbie botox", "tension en los hombros"],
-        "reply": "Los trapecios cuestan 350 € con 1 vial o 600 € con 2. ¿Qué día y a qué hora te viene bien?",
+        "reply": "Los trapecios cuestan 350 € con 1 vial o 600 € con 2.",
     },
     {
         "name": "Hiperhidrosis",
@@ -292,7 +292,7 @@ HUMAN_REPLY = (
 )
 PHOTO_REPLY = (
     "Gracias por la foto, se la paso al doctor para una primera orientación. El plan y "
-    "el presupuesto exacto se dan en la valoración presencial. ¿Qué día y a qué hora te viene bien?"
+    "el presupuesto exacto se dan en la valoración presencial."
 )
 
 
@@ -344,9 +344,9 @@ def _botox_reply(norm, is_new):
     greeting = _greeting(is_new)
     if zones is not None:
         if male:
-            return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €. ¿Qué día y a qué hora te viene bien?" % (
+            return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €." % (
                 greeting, zones, "zona" if zones == 1 else "zonas", BOTOX_MEN[zones])
-        return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €. ¿Qué día y a qué hora te viene bien?" % (
+        return "%sLa toxina botulínica suaviza las arrugas de expresión de forma natural. %d %s cuesta %d €." % (
             greeting, zones, "zona" if zones == 1 else "zonas", BOTOX_WOMEN[zones])
     # Patient wants to treat wrinkles but has not said which zones yet:
     # ask which zones of the face first, each zone is handled differently.
@@ -358,9 +358,12 @@ def _botox_reply(norm, is_new):
 
 
 def _greeting(is_new):
+    # Introduce yourself only once, in a fresh conversation.
+    # In an ongoing conversation, do not introduce yourself again:
+    # just continue the conversation like a human would.
     if is_new:
         return "Hola, qué tal, cómo estás 😊 Soy Rumba, de Dr. Uriburu. "
-    return "Hola, soy Rumba, de Dr. Uriburu. "
+    return ""
 
 
 def _is_greeting(norm):
@@ -397,8 +400,7 @@ def generate_reply(text, is_new=False):
     if "foto" in norm.split():
         return (
             "Gracias por la foto, se la paso al doctor para una primera orientación. "
-            "El plan y el presupuesto exacto se dan en la valoración presencial. "
-            "¿Qué día y a qué hora te viene bien?"
+            "El plan y el presupuesto exacto se dan en la valoración presencial."
         )
     if _contains_any(norm, BOTOX_KEYWORDS):
         return _botox_reply(norm, is_new)
@@ -409,7 +411,7 @@ def generate_reply(text, is_new=False):
         return greeting + "¿En qué te puedo ayudar?"
     return (
         greeting + "Te confirmo eso con la clínica y te digo. "
-        "¿Por qué tratamiento preguntas y qué día y a qué hora te viene bien?"
+        "¿Por qué tratamiento preguntas?"
     )
 
 

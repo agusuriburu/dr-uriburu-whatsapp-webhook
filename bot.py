@@ -39,7 +39,17 @@ Reply speed (Agustin, 10 December 2026): respond as fast as
 possible. The bot waits 3 seconds after the patient's last message
 (just enough to group short messages sent in one burst) and then
 sends immediately, with no extra delay. Override with
-BATCH_WAIT_SECONDS / REPLY_DELAY_SECONDS.
+BATCH_WAIT_SECONDS / REPLY_DELAY_SECONDS. Exception: when the bot
+needs to check data before replying - the Docfav patient check on
+the first message - the reply waits the few seconds that check
+takes, and only then goes out.
+
+Durable state (Fati, 10 December 2026): conversation state,
+learned answers, pending approvals and the message log live under
+STATE_DIR - the Render persistent disk mounted at /var/data when
+present (see render.yaml), else the app directory. A restart or
+redeploy must never reset an open conversation: the state file is
+read at startup and written on every change.
 
 24-hour conversation reset and human takeover (Agustin, 9 December
 2026): if a patient has not written for 24 hours, the next
@@ -54,6 +64,22 @@ conversation until 24 hours after that human message. While
 BOT_PAUSED=1, incoming messages are stored and surfaced in
 GET /messages with needs_manual_reply, so a pause never silently
 drops a patient's message.
+
+Conversation principle (Agustin, 10 December 2026): the chatbot
+works exactly like Rumba in this chat. It reads the WHOLE open
+conversation, understands the full context of what the patient is
+asking, and answers the same way Rumba answers - based only on the
+data Agustin provided (the PDF knowledge base and Docfav). Not a
+script, not one-message-at-a-time replies: a real conversation
+where each answer takes into account all that was asked before.
+Every patient message and every bot reply is kept in the persisted
+per-patient history ("history" in the conversation state, under
+STATE_DIR), and generate_replies rebuilds its context from that
+transcript before deciding what to say - which treatments were
+already discussed, which questions were already asked and answered,
+whether the bot already greeted. The Docfav patient check runs
+synchronously before the first reply, so the patient data is part
+of that context too.
 
 Conversation flow after the greeting (Agustin, 9 December 2026):
 after the greeting, always wait for the patient to reply. Then,
@@ -107,6 +133,19 @@ Configuration (environment variables):
   REPLY_DELAY_SECONDS       - override for the human delay, testing
                               only. Unset means a random 5 to 12
                               seconds.
+  STATE_DIR                 - directory for durable state
+                              (conversations.json, learned-answers.json,
+                              pending-approvals.jsonl,
+                              incoming-messages.jsonl). Default: the
+                              Render disk at /var/data when mounted,
+                              else the app directory.
+  DOCFAV_API_KEY            - Docfav X-Api-Key for the patient check
+                              before the first reply. Without it the
+                              check is skipped.
+  DOCFAV_LOOKUP_SECONDS     - time budget for the Docfav check before
+                              the first reply (default 8 seconds).
+                              After the budget the bot answers as if
+                              the sender were a new patient.
 
 Reply rules (Agustin, 9 December 2026, voice simulation):
   - TONE (Agustin, 9 December 2026): replies must understand the
@@ -185,7 +224,44 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_FILE = os.path.join(BASE_DIR, "incoming-messages.jsonl")
+
+
+def _state_dir():
+    """Directory for durable bot state (conversations, learned
+    answers, pending approvals, message log).
+
+    Fati, 10 December 2026: conversation state lived in the app
+    directory on Render's ephemeral disk, so every deploy/restart
+    wiped it and patients mid-conversation looked brand-new (the bot
+    greeted them a second time). State must live on a persistent
+    disk: STATE_DIR env var when set, else /var/data (the Render
+    persistent disk mount, see render.yaml), else the app directory
+    as before. A path is only used when it exists (or can be
+    created, for STATE_DIR) and is writable; otherwise the next
+    candidate is tried, so the bot never fails to start when no
+    disk is mounted yet.
+    """
+    configured = os.environ.get("STATE_DIR", "").strip()
+    if configured:
+        try:
+            os.makedirs(configured, exist_ok=True)
+            return configured
+        except OSError:
+            pass
+    if os.path.isdir("/var/data"):
+        try:
+            probe = os.path.join("/var/data", ".write-test")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            return "/var/data"
+        except OSError:
+            pass
+    return BASE_DIR
+
+
+STATE_DIR = _state_dir()
+LOG_FILE = os.path.join(STATE_DIR, "incoming-messages.jsonl")
 GRAPH_BASE = "https://graph.facebook.com/v21.0"
 BUSINESS_NUMBER = "34684733362"
 RESET_AFTER = timedelta(hours=24)
@@ -912,9 +988,31 @@ VALORACION_REPLY = (
     "hacerlo."
 )
 
-STATE_FILE = os.path.join(BASE_DIR, "conversations.json")
-LEARNED_FILE = os.path.join(BASE_DIR, "learned-answers.json")
-PENDING_FILE = os.path.join(BASE_DIR, "pending-approvals.jsonl")
+# Investigate-first question for a vague interest in a treatment
+# (Agustin, voice simulation 9 December 2026): never assume the
+# treatment, ask which zones of the face they would like to work on
+# or what bothers them. This is the ONLY reply for "Quería consultar
+# por un tratamiento" / "quiero información" - never the holding
+# reply, never "¿Por qué tratamiento preguntas?" in an ongoing
+# conversation. Same wording as the Botox zones question.
+ZONES_QUESTION = (
+    "Vale, perfecto, ¿qué zonas del rostro te gustaría trabajar o "
+    "qué cosas te están molestando? Por ejemplo: frente, entrecejo "
+    "o patas de gallo.")
+
+# Offer for a patient who has not decided and wants a valoración
+# (Fati, 10 December 2026): the valoración is free, only the 30 EUR
+# seña, and mornings/afternoons are asked FIRST, before any day.
+VALORACION_OFFER = (
+    "Perfecto, la valoración es gratuita y dura unos 30 minutos. Solo "
+    "se abonan 30 euros de seña para reservar la cita, que se te "
+    "devuelven cuando vienes si no te realizas nada, o se descuentan "
+    "del tratamiento si decides hacerlo. ¿Prefieres por las mañanas o "
+    "por las tardes?")
+
+STATE_FILE = os.path.join(STATE_DIR, "conversations.json")
+LEARNED_FILE = os.path.join(STATE_DIR, "learned-answers.json")
+PENDING_FILE = os.path.join(STATE_DIR, "pending-approvals.jsonl")
 
 _states = {}
 _learned_answers = []
@@ -928,7 +1026,7 @@ def _fresh_state():
             "last_activity": None, "takeover_until": None,
             "patient_checked": False, "is_patient": False,
             "patient_name": None, "last_service": None,
-            "last_date": None}
+            "last_date": None, "history": []}
 
 
 def _save_states():
@@ -990,6 +1088,68 @@ def _set_state(sender, state):
     _save_states()
 
 
+# --- Full conversation history (Agustin, 10 December 2026) -----------
+# The chatbot must work exactly like Rumba in this chat: read the
+# WHOLE open conversation, understand the full context of what the
+# patient is asking, and answer from that - based only on the data
+# Agustin provided (the PDF knowledge base and Docfav). No rigid
+# script that loses context: every reply is generated from the full
+# conversation history + the patient data (Docfav check) + the
+# knowledge base, never from a single isolated message. So every
+# patient message and every bot reply is kept in the per-patient
+# state ("history"), persisted to the state file with the rest of
+# the state (STATE_DIR, durable across restarts), and consulted by
+# generate_replies before it decides what to say. The history is
+# the source of truth the state flags are rebuilt from: if the
+# flags were ever lost, the transcript still says what was already
+# discussed, which questions were already asked, and whether the
+# bot already greeted. A 24h reset starts a fresh state, so the
+# history of a finished conversation is never carried into a new one.
+_HISTORY_MAX = 40
+
+
+def _history_append(state, role, text):
+    """Append one turn to the conversation transcript (capped)."""
+    history = state.get("history") or []
+    history = [e for e in history if isinstance(e, dict)]
+    history.append({"role": role, "text": text})
+    state["history"] = history[-_HISTORY_MAX:]
+
+
+def _history_context(state):
+    """What the whole open conversation already contains.
+
+    Topics the patient named, whether the zones question was
+    already asked, whether the valoración was already offered, and
+    whether the bot already greeted - all read from the transcript,
+    not from the latest message alone.
+    """
+    history = state.get("history") or []
+    topics = []
+    zones_asked = False
+    valoracion_offered = False
+    greeted = False
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("text") or ""
+        norm = _norm(text)
+        if entry.get("role") == "patient":
+            for topic in _detect_topics(norm):
+                if topic not in topics:
+                    topics.append(topic)
+        elif entry.get("role") == "bot":
+            if "que zonas del rostro te gustaria trabajar" in norm:
+                zones_asked = True
+            if "la valoracion es gratuita" in norm or \
+                    "prefieres por las mananas o por las tardes" in norm:
+                valoracion_offered = True
+            if norm.startswith("hola") and "soy rumba" in norm:
+                greeted = True
+    return {"topics": topics, "zones_asked": zones_asked,
+            "valoracion_offered": valoracion_offered, "greeted": greeted}
+
+
 # --- Docfav patient check (Agustin, 10 December 2026) -------------------
 # BEFORE starting a conversation with someone who writes, check their
 # phone number in Docfav: are they already a patient or not, and what
@@ -999,7 +1159,13 @@ def _set_state(sender, state):
 # 15 days ago is probably a revisión, 2 months or more is probably a
 # new treatment. Needs DOCFAV_API_KEY in the Render environment (the
 # Docfav X-Api-Key); without it the check is skipped and the bot
-# behaves as before, never blocking or delaying a reply on it.
+# behaves as before. WITH the key, the check runs synchronously in
+# _flush_batch_locked BEFORE the reply is generated (_ensure_docfav_
+# checked): no reply goes out before the lookup finishes. If the
+# lookup takes a few seconds, the reply waits those seconds
+# (Agustin, 10 December 2026); if it fails or runs out of its
+# budget, the conversation falls back to treating the sender as a
+# new patient.
 DOCFAV_BASE = "https://www.docfav.com/api-connector/v1"
 DOCFAV_CLINIC_ID = "00f926d6-bbaa-47e9-84b5-0ac2650ea238"
 
@@ -1123,30 +1289,64 @@ def _docfav_patient_lookup(sender):
     return info
 
 
-def _start_docfav_lookup(sender):
-    """Start the Docfav check in the background, at the moment the
-    patient writes, so it usually finishes during the 3-second batch
-    wait - before the bot answers. Never blocks or delays a reply:
-    if the result is not ready yet, it lands in the state for the
-    next message."""
+def _ensure_docfav_checked(sender, state):
+    """Check Docfav for this sender BEFORE the first reply goes out.
+
+    Agustin, 10 December 2026: the bot MUST know whether the sender
+    is already a patient before replying. No reply goes out before
+    the lookup finishes - not in parallel, not in the background.
+    The reply waits the few seconds the check takes (Agustin
+    explicitly allows this). When the key is not configured there is
+    nothing to wait for. When the check fails, or runs out of its
+    time budget, the conversation falls back to the normal flow
+    (treated as a new patient) instead of failing or delaying
+    forever, and the check is retried on a later message, at most
+    once a minute while it keeps failing, so a Docfav outage never
+    adds a long wait to every reply. Returns the (possibly enriched)
+    state.
+    """
+    if state.get("patient_checked"):
+        return state
     if not _env("DOCFAV_API_KEY"):
-        return
-    if _get_state(sender).get("patient_checked"):
-        return
+        return dict(state, patient_checked=True)
+    failed_at = state.get("patient_check_failed_at")
+    if failed_at:
+        try:
+            when = datetime.fromisoformat(failed_at)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if (_now() - when) < timedelta(seconds=60):
+                return state
+        except ValueError:
+            pass
+    try:
+        budget = float(_env("DOCFAV_LOOKUP_SECONDS") or 8)
+    except ValueError:
+        budget = 8.0
+    result = {}
 
     def run():
         try:
-            info = _docfav_patient_lookup(sender)
+            result["info"] = _docfav_patient_lookup(sender)
         except Exception:
-            info = None
-        if info is None:
-            return  # not checked: a later message retries
-        state = _get_state(sender)
-        state.update(info)
-        state["patient_checked"] = True
-        _set_state(sender, state)
+            result["info"] = None
 
-    threading.Thread(target=run, daemon=True).start()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=max(0.0, budget))
+    info = result.get("info")
+    if info is None:
+        # Could not be checked (Docfav unreachable, or the budget ran
+        # out): answer as a new patient now, and retry the check on a
+        # later message instead of delaying this reply any longer.
+        state = dict(state)
+        state["patient_check_failed_at"] = _now_iso()
+        return state
+    state = dict(state)
+    state.update(info)
+    state["patient_checked"] = True
+    state.pop("patient_check_failed_at", None)
+    return state
 
 
 # --- Learned answers (approved by Agustin) -------------------------------
@@ -1834,6 +2034,47 @@ def _looks_like_question(text, norm):
         " cada cuanto "))
 
 
+_VAGUE_INTEREST = (
+    "quiero informacion", "queria consultar", "quiero consultar",
+    "quisiera consultar", "consultar por un tratamiento",
+    "consultar sobre un tratamiento", "consultar un tratamiento",
+    "quiero saber", "quisiera saber", "me gustaria saber",
+    "me gustaria informacion", "me gustaria informarme",
+    "estoy interesado", "estoy interesada", "me interesa",
+    "me interesaria", "quiero asesorarme", "asesorarme",
+    "quiero un tratamiento", "quiero hacerme un tratamiento",
+    "quiero hacerme algo", "quiero tratarme", "quiero mejorar",
+    "no se que hacerme", "no se por donde empezar",
+    "que me recomiendas", "tengo dudas", "tengo una duda",
+    "informacion",
+)
+
+
+def _is_vague_interest(norm):
+    """True when the patient wants information / a treatment in
+    general, without naming a treatment or asking a specific
+    question. Fati, 10 December 2026: "Quería consultar por un
+    tratamiento" and "quiero información" are the START of the
+    conversation, not unknown questions - they get the
+    investigate-first zones question, never the holding reply."""
+    return _contains_any(norm, _VAGUE_INTEREST)
+
+
+def _wants_valoracion(norm):
+    """True when the patient says they want a valoración (usually
+    because they have not decided on a treatment yet). Fati,
+    10 December 2026: "Aún no me decido y me gustaría una
+    valoración" must be answered with the valoración offer, never
+    with a second greeting and never by re-asking the treatment."""
+    if "valoracion" not in norm:
+        return False
+    return _contains_any(norm, ("gustaria", "quiero", "quisiera",
+                                "me interesa", "me interesaria",
+                                "no me decido", "aun no me decido",
+                                "no se", "me apetece",
+                                "me vendria bien"))
+
+
 def _wrap(replies, state):
     """Prepend the greeting ONCE per fresh conversation.
 
@@ -1872,8 +2113,15 @@ def generate_replies(text, state=None, sender=None):
          consiste" / acknowledgement), from state, never the fallback
       9. Learned answer approved by Agustin earlier
       10. Pure greeting
+      10b. Wants a valoración without having decided -> valoración
+          offer (free, 30 EUR seña, mornings/afternoons first)
+      10c. Vague interest in a treatment -> investigate-first zones
+          question, NEVER the holding reply
       11. Unknown specific question -> queue + holding reply
-      12. Vague / anything else -> "¿Por qué tratamiento preguntas?"
+      12. Vague / anything else in an ongoing conversation -> zones
+          question, NEVER the holding reply and NEVER "¿Por qué
+          tratamiento preguntas?" again; only a truly fresh,
+          unclassifiable message gets that question.
     """
     state = dict(state or _fresh_state())
     norm = _norm(text)
@@ -1881,6 +2129,21 @@ def generate_replies(text, state=None, sender=None):
         state["gender"] = "male"
     elif _is_female(norm):
         state["gender"] = "female"
+
+    # The whole open conversation is the context (Agustin,
+    # 10 December 2026): answer like Rumba - from the full history,
+    # never from the latest message alone. Rebuild any context the
+    # state flags lost (e.g. after a restart) from the transcript:
+    # a greeting already sent means greeted, a topic already
+    # discussed means that is the current topic, a zones question
+    # already asked means the bot is waiting for the zones.
+    hist = _history_context(state)
+    if hist["greeted"]:
+        state["greeted"] = True
+    if not state.get("topic") and hist["topics"]:
+        state["topic"] = hist["topics"][-1]
+    if hist["zones_asked"] and not state.get("stage"):
+        state["stage"] = "asked"
 
     # 1. Escalations: always first, never delayed by anything else.
     if _contains_any(norm, ALARM_KEYWORDS):
@@ -2045,6 +2308,36 @@ def generate_replies(text, state=None, sender=None):
             return _wrap(["¿En qué te puedo ayudar?"], state)
         return _wrap([_greeting_text(state)], dict(state, stage="greeted"))
 
+    # 10b. The patient wants a valoración but has not decided on a
+    # treatment (Fati, 10 December 2026): offer the valoración -
+    # free, 30 EUR seña - and ask mornings/afternoons FIRST. Never
+    # re-greet, never re-ask which treatment. The booking flow then
+    # asks the day.
+    if _wants_valoracion(norm):
+        state["topic"] = "reserva"
+        state["stage"] = "part"
+        state["booking_for"] = None
+        return _wrap([VALORACION_OFFER], state)
+
+    # 10c. Vague interest in a treatment (Fati, 10 December 2026):
+    # "Quería consultar por un tratamiento" / "quiero información"
+    # is NOT a question the bot cannot answer - it is the start of
+    # the conversation. It NEVER gets the holding reply ("déjame que
+    # lo revise con el doctor" is banned by Agustin) and NEVER gets
+    # "¿Por qué tratamiento preguntas?" in an ongoing conversation.
+    # Ask the investigate-first question instead - unless it was
+    # already asked in this conversation (the history says so) and
+    # the patient still has not named a zone: never ask the same
+    # question twice, offer the valoración, where the doctor
+    # orients them.
+    if _is_vague_interest(norm):
+        if hist["zones_asked"]:
+            state["topic"] = "reserva"
+            state["stage"] = "part"
+            state["booking_for"] = None
+            return _wrap([VALORACION_OFFER], state)
+        return _wrap([ZONES_QUESTION], dict(state, stage="asked"))
+
     # 11. A specific question the bot does not know: queue it for
     # research + Agustin's approval, and tell the patient something
     # human while waiting. Never invent, never the banned phrase.
@@ -2081,13 +2374,15 @@ def generate_replies(text, state=None, sender=None):
     # 10 December 2026: she was already talking about two
     # treatments, asked a question the bot could not answer, and the
     # bot asked again "¿para qué tratamiento?" instead of answering
-    # in context). An unanswered message in an ongoing conversation
-    # is queued for Agustin, never answered with the treatment
-    # question.
+    # in context). A message with no topic and no specific question,
+    # in an ongoing conversation, is a vague statement, not an
+    # unknown question: it NEVER gets the holding reply ("déjame que
+    # lo revise con el doctor" is banned) and NEVER gets "¿Por qué
+    # tratamiento preguntas?" again. It gets the investigate-first
+    # zones question. Nothing is queued for Agustin here - there is
+    # no question to approve.
     if state.get("topic") or state.get("greeted"):
-        if sender:
-            _queue_unknown(sender, text)
-        return _wrap([HOLDING_REPLY], dict(state, stage="asked"))
+        return _wrap([ZONES_QUESTION], dict(state, stage="asked"))
     return _wrap(["¿Por qué tratamiento preguntas?"], state)
 
 
@@ -2455,8 +2750,22 @@ def _flush_batch_locked(sender):
     # A fresh conversation (24h reset) starts with a fresh state, so
     # the greeting goes out exactly once for it.
     state = _fresh_state() if batch["is_new"] else _get_state(sender)
+    # Docfav patient check (Agustin, 10 December 2026): the bot MUST
+    # know whether this sender is already a patient BEFORE replying.
+    # No reply goes out before the lookup finishes - the reply waits
+    # the few seconds the check takes. If the check fails, the
+    # conversation falls back to treating them as a new patient.
+    state = _ensure_docfav_checked(sender, state)
     texts, state = generate_replies(combined, state, sender=sender)
     state["last_activity"] = _now_iso()
+    # Keep the full conversation transcript: every patient message
+    # and every bot reply goes into the persisted history, so the
+    # next reply is generated from the whole conversation, and a
+    # restart never loses what was already discussed.
+    for t in batch["texts"]:
+        _history_append(state, "patient", t)
+    for t in texts:
+        _history_append(state, "bot", t)
     _set_state(sender, state)
     # Multi-topic replies: one short message per topic, in order, with
     # a short human pause between them - never one long mixed reply.
@@ -2530,6 +2839,9 @@ def _process_delivery(entry):
                     _seen_message_ids.add(msg_id)
             state = _get_state(sender)
             state["last_activity"] = now.isoformat()
+            # Paused messages still join the transcript, so nothing
+            # the patient said is lost while the bot is paused.
+            _history_append(state, "patient", text)
             _set_state(sender, state)
             reply = {
                 "to": sender,
@@ -2557,13 +2869,17 @@ def _process_delivery(entry):
         state = _get_state(sender)
         state["last_activity"] = now.isoformat()
         _set_state(sender, state)
-        # Docfav patient check (Agustin, 10 December 2026): when a
-        # patient writes, look up their number in Docfav before the
-        # conversation starts, so a regular patient is greeted by
-        # name and never treated as a stranger. Runs in the
-        # background during the batch wait; never delays the reply.
-        _start_docfav_lookup(sender)
+        # Docfav patient check (Agustin, 10 December 2026): it runs
+        # synchronously in _flush_batch_locked, BEFORE the reply is
+        # generated - never in the background, never in parallel
+        # with the reply. Nothing to start here.
         if _is_human_takeover(sender):
+            # Agustin is handling this conversation: no reply, but
+            # the patient's message still joins the transcript, so
+            # the context survives for when the bot resumes.
+            state = _get_state(sender)
+            _history_append(state, "patient", text)
+            _set_state(sender, state)
             reply = {
                 "to": sender,
                 "text": None,

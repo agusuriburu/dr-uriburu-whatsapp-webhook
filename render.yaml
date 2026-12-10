@@ -5,6 +5,22 @@ services:
     buildCommand: echo "Sin dependencias: solo libreria estandar de Python."
     startCommand: python3 bot.py
     healthCheckPath: /health
+    # Persistent disk (Fati, 10 December 2026): conversation state
+    # MUST survive deploys/restarts, or a patient mid-conversation
+    # looks brand-new and the bot greets them a second time. The
+    # bot stores conversations.json, learned-answers.json,
+    # pending-approvals.jsonl and incoming-messages.jsonl under
+    # STATE_DIR (/var/data). NOTE: this service was created from a
+    # Public Git Repository URL, not from this Blueprint, so this
+    # disk is only applied if the service is re-created from the
+    # Blueprint - otherwise add the disk in the dashboard by hand
+    # (Disks > Add Disk, name bot-data, mount path /var/data, 1 GB).
+    # Cost: $0.25/month (1 GB x $0.25/GB). Requires a paid instance
+    # type (Starter $7/month is already active).
+    disks:
+      - name: bot-data
+        mountPath: /var/data
+        sizeGB: 1
     envVars:
       - key: WEBHOOK_VERIFY_TOKEN
         sync: false
@@ -13,4 +29,8 @@ services:
       - key: WHATSAPP_TOKEN
         sync: false
       - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: STATE_DIR
+        value: /var/data
+      - key: DOCFAV_API_KEY
         sync: false

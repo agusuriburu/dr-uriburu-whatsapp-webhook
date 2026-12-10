@@ -12,24 +12,48 @@ exact result or duration, never diagnoses, and never invents prices,
 hours or services. Brands: hyaluronic acid Teoxane and Vivacy,
 botulinum toxin Azzalure, from Galderma. No other brands are named.
 
-Human delay rule (Agustin, 9 December 2026, updated 10 December
-2026): never reply to a patient instantly, but reply in about
-10-15 seconds. The bot waits 12 seconds after the patient's last
-message (batching their short messages together) before sending
-one reply, so it looks human and not like a robot, and not so
-slow that the conversation has moved on.
+Conversation engine (rebuilt from scratch 10 December 2026, at
+Agustin's demand - the old engine could not hold a conversation in
+context): a proper state machine with one ConversationState per
+patient, persisted to conversations.json on every change and
+restored on startup, so a host restart never loses where a
+conversation stands. The greeting goes out EXACTLY once per fresh
+conversation - the ONLY re-introduction allowed is after 24h without
+contact, when the conversation restarts. After the greeting the bot
+waits for the patient and never assumes the treatment. The price is
+sent ONLY when the patient asks for more information or the price;
+the first explanation has no price and ends "¿Quieres que te cuente
+más, o te paso el presupuesto?" Each treatment is answered with its
+own mechanism and active ingredient only, never mixed. When the
+patient names several treatments at once, the bot answers EVERY one,
+each in its own short message, in order. When the patient raises a
+new treatment mid-conversation, the bot asks whether to talk about
+it now or leave it for the valoración. Availability is never claimed
+without checking Docfav (the bot cannot check live): it asks
+mornings or afternoons first, then the day, then passes the
+preference to the team. Unknown questions are queued for research +
+Agustin's approval (GET /pending-approvals, POST /approve) and the
+approved answer is saved permanently in learned-answers.json.
+
+Reply speed (Agustin, 10 December 2026): respond as fast as
+possible. The bot waits 3 seconds after the patient's last message
+(just enough to group short messages sent in one burst) and then
+sends immediately, with no extra delay. Override with
+BATCH_WAIT_SECONDS / REPLY_DELAY_SECONDS.
 
 24-hour conversation reset and human takeover (Agustin, 9 December
 2026): if a patient has not written for 24 hours, the next
-conversation starts fresh, as if new, with a fresh greeting like
-"Hola, que tal, como estas". Once Agustin replies manually in a
-patient conversation, the bot deactivates for that conversation until
-24 hours have passed. The bot tracks last activity per sender number
-in memory, treats more than 24 hours of inactivity as a new
-conversation, and treats any message sent from the business number
-itself as a human takeover: it does not auto-reply in that
-conversation until 24 hours after that human message. In-memory
-tracking resets if the server restarts.
+conversation starts fresh, as if new, with a fresh greeting. Once
+Agustin replies manually in a patient conversation, the bot
+deactivates for that conversation until 24 hours have passed. The
+bot tracks last activity and takeover per sender in the persisted
+conversation state, treats more than 24 hours of inactivity as a
+new conversation, and treats any message sent from the business
+number itself as a human takeover: it does not auto-reply in that
+conversation until 24 hours after that human message. While
+BOT_PAUSED=1, incoming messages are stored and surfaced in
+GET /messages with needs_manual_reply, so a pause never silently
+drops a patient's message.
 
 Conversation flow after the greeting (Agustin, 9 December 2026):
 after the greeting, always wait for the patient to reply. Then,
@@ -52,7 +76,15 @@ Endpoints:
   GET  /messages?key=<QUEUE_KEY>
                  - returns unacknowledged deliveries (with the reply
                    sent for each one) as JSON. 401 if the key is
-                   missing or wrong.
+                   missing or wrong. While paused, deliveries carry
+                   needs_manual_reply so they can be answered manually.
+  GET  /pending-approvals?key=<QUEUE_KEY>
+                 - unknown questions waiting for research + Agustin's
+                   approval (id, patient, question, status).
+  POST /approve  - JSON body {"id": <int>, "reply": "<approved reply
+                   text>"} plus the same key check. Saves the answer
+                   permanently in learned-answers.json, sends it to
+                   the patient, and marks the record sent.
   POST /ack      - JSON body {"id": <id>} plus the same key check as
                    /messages. Marks that delivery acknowledged.
 
@@ -364,8 +396,11 @@ SERVICES = [
             "Teoxane y Vivacy, para hidratar, definir el contorno, "
             "corregir pequeñas asimetrías y aportar un poco de volumen "
             "sin perder naturalidad, siempre respetando tus proporciones. "
-            "El resultado se ve al momento y suele durar entre 9 y 12 "
-            "meses."
+            "El resultado se ve al momento. Como poco dura doce meses. "
+            "Es normal que sientas que a partir del mes ocho "
+            "aproximadamente baje un poquitito, pero es únicamente como "
+            "se acomoda el ácido, y puede pasar un año o año y medio y "
+            "aún hay producto."
         ),
         "price": (
             "El tratamiento tiene un valor de 290 euros e incluye una "
@@ -621,6 +656,8 @@ ALARM_KEYWORDS = [
     "piel blanca", "piel palida", "piel grisea", "piel fria",
     "dolor intenso", "ampollas", "costras", "fiebre", "pus",
     "bultos duros", "parpado caido", "vision doble", "ronchas",
+    "hinchada", "hinchado", "hinchazon", "me duele mucho",
+    "me duele un monton", "dolor fuerte", "mucho dolor",
 ]
 COMPLAINT_KEYWORDS = [
     "no me gusta el resultado", "no estoy contenta", "no estoy contento",
@@ -741,71 +778,328 @@ _APPROVAL_WORDS = (
 )
 
 
-def _labios_reply(norm):
-    """Labios: first ask what result the patient wants in their lips.
+# ---------------------------------------------------------------------------
+# Conversation engine (state machine).
+#
+# Rebuilt from scratch 10 December 2026. Agustin: the bot could not hold
+# a conversation in context - it re-introduced itself, repeated
+# questions, gave prices too early and mixed treatments. The old engine
+# was one long if/elif chain in generate_reply that rebuilt its
+# understanding from the current message alone, so after any restart,
+# or on any follow-up without a keyword, the patient looked brand-new.
+#
+# The new engine is a proper state machine. One ConversationState per
+# patient (keyed by sender number), persisted to conversations.json on
+# every change, so a host restart or sleep never loses where a
+# conversation stands. Every reply is built from (message + state),
+# never from the message alone.
+#
+# State fields:
+#   greeted       - the greeting was already sent in this conversation.
+#                   The ONLY reason to greet again is a fresh
+#                   conversation after 24h without contact.
+#   topic         - None | "botox" | "labios" | <SERVICES name> | "reserva"
+#   stage         - None | "asked" | "informed" | "priced" | "part" |
+#                   "day" | "done" | "switch" | "escalated"
+#   gender        - None | "male" | "female" (only when the patient says)
+#   zones         - named Botox zones in this conversation
+#   result        - None | "hydration" | "volume" (what the patient
+#                   wants in their lips)
+#   pending_topic - topic waiting on a topic-switch question
+#   booking_for   - treatment the patient wants to book (reserva)
+#   part          - None | "mañana" | "tarde"
+#   last_activity - ISO timestamp of the patient's last message
+#   takeover_until - ISO timestamp or None (Agustin replied manually)
+#
+# Stages flow per topic: asked (bot asked its investigate-first
+# question) -> informed (developed explanation given, NO price yet)
+# -> priced (budget given, only after the patient asked for more info
+# or the price). Booking: part (mornings/afternoons) -> day -> done.
+#
+# Rules baked into the machine (Agustin, 9-10 December 2026):
+# - Greeting EXACTLY once per fresh conversation. Never again, unless
+#   24h passed without contact. Never "soy el doctor Uriburu".
+# - After the greeting, WAIT: never assume the treatment.
+# - Vague "quiero información" -> only "¿Por qué tratamiento preguntas?"
+#   Never "Te confirmo eso con la clínica y te digo".
+# - Price ONLY when the patient asks for more info or the price.
+#   First explanation has NO price and ends "¿Quieres que te cuente
+#   más, o te paso el presupuesto?"
+# - Never ask for a day/time in early/informational replies; only
+#   when the patient shows interest in booking a valoración.
+# - Never mix treatments. Each topic is answered with its own
+#   mechanism and active ingredient only.
+# - Multi-topic messages (Florencia, 10 December 2026): when the
+#   patient names several treatments at once, answer EVERY one, each
+#   in its own short message, in order, never one long reply and
+#   never only the first topic.
+# - Availability: never claim "Sí, tenemos disponibilidad" or "tenemos
+#   huecos" - the bot cannot check Docfav live. Ask mornings or
+#   afternoons first, then the day, then pass the preference to the
+#   team to confirm the slot.
+# - Unknown questions: never invent, never the banned phrase. The
+#   question is queued for approval (see _queue_unknown), the patient
+#   gets the holding reply, and the approved answer is saved
+#   permanently in learned-answers.json and reused next time.
+# ---------------------------------------------------------------------------
 
-    Agustin (voice simulation, 9 December 2026): never mention prices
-    in the first replies, and never say "te paso el precio solo si me
-    lo pides". First reply: explain the treatment and, according to
-    the result they want, tell them what product would be used.
-    Once they say the result they want (e.g. hydration without
-    volume, very natural): do NOT add extra explanation - only say
-    the doctor explains it all before the treatment, in a valoración.
-    Do NOT mention the 30 minutes. Then ask: "¿Te has realizado el
-    tratamiento anteriormente o sería tu primera vez?"
-    The price is given only when the patient asks for it directly:
-    290 euros, including a review at 15-20 days, and if the lip
-    allows it, more can be placed then.
+GREETING_TEXT = ("Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente "
+                 "del doctor. ¿En qué te puedo ayudar?")
+GREETING_PREFIX = ("Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente "
+                   "del doctor. ")
 
-    Second simulation (9 December 2026): patient wants a bit of
-    volume, natural, no "boca de pato" - name the product: RHA 3 de
-    Teoxane, which hydrates and gives a soft shape while keeping the
-    lip's movement. Stay ONLY on the lip after that: do NOT add the
-    valoración sentence after naming the product, and do NOT say
-    "vemos cuándo puedes venir". Duration uses Agustin's wording
-    (LABIOS_DURATION_REPLY).
+# Holding reply while an unknown question is researched and approved.
+# PROPOSED wording - Agustin to approve. It must never be the banned
+# phrase "Te confirmo eso con la clínica y te digo".
+HOLDING_REPLY = (
+    "Buena pregunta, déjame que lo revise con el doctor y te escribo "
+    "en un momento con la respuesta exacta."
+)
+
+# Valoración cost (Agustin, voice simulation 9 December 2026): the
+# valoración is free, only a 30 EUR deposit to book, returned when
+# the patient comes if they do nothing, deducted from the treatment
+# if they do it.
+VALORACION_REPLY = (
+    "La valoración es gratuita, y solo se abonan 30 euros de seña "
+    "para reservar la cita. Ese importe se te devuelve cuando vienes "
+    "si no te realizas nada, o se descuenta del tratamiento si decides "
+    "hacerlo."
+)
+
+STATE_FILE = os.path.join(BASE_DIR, "conversations.json")
+LEARNED_FILE = os.path.join(BASE_DIR, "learned-answers.json")
+PENDING_FILE = os.path.join(BASE_DIR, "pending-approvals.jsonl")
+
+_states = {}
+_learned_answers = []
+_pending_approvals = []
+
+
+def _fresh_state():
+    return {"greeted": False, "topic": None, "stage": None,
+            "gender": None, "zones": [], "result": None,
+            "pending_topic": None, "booking_for": None, "part": None,
+            "last_activity": None, "takeover_until": None}
+
+
+def _save_states():
+    """Persist all conversation states atomically."""
+    tmp = STATE_FILE + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(_states, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def _load_states():
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict):
+        with _lock:
+            for sender, st in data.items():
+                if isinstance(st, dict):
+                    merged = _fresh_state()
+                    merged.update(st)
+                    _states[sender] = merged
+
+
+def _state_expired(state):
+    last = state.get("last_activity")
+    if not last:
+        return False
+    try:
+        when = datetime.fromisoformat(last)
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (_now() - when) > RESET_AFTER
+
+
+def _get_state(sender):
+    """State for a sender; fresh when never seen or after 24h idle.
+
+    A fresh state means greeted=False: the next reply introduces
+    Rumba once. That is the ONLY re-introduction allowed.
     """
-    # Duration is asked about, not the price: "¿cuánto dura?" contains
-    # "cuanto" and must not fall through to the price reply.
-    if _asks_duration(norm):
-        return LABIOS_DURATION_REPLY
-    # If she asks specifically for the price, give it directly.
-    if _wants_price_or_more_info(norm):
-        return (
-            "El tratamiento tiene un valor de 290 euros e incluye una "
-            "cita de revisión a los 15 o 20 días, en la cual si el labio "
-            "lo permite podemos colocar más."
-        )
-    wants_result = _contains_any(norm, (
-        "hidrat", "volumen", "altura", "definir", "contorno",
-        "asimetr", "perfil", "grueso", "gruesa", "fino", "fina",
-        "natural", "russian", "boca de pato", "exagerado",
-    ))
-    if not wants_result:
-        return (
-            "Para labios, te explico cómo es el tratamiento y según qué "
-            "resultados quieras buscar, te cuento un poco qué producto "
-            "utilizaríamos. ¿Qué resultado buscas en tus labios? ¿Buscas "
-            "más hidratación, o darles un poco más de altura y volumen?"
-        )
-    sin_idx = norm.find("sin")
-    vol_idx = norm.find("volumen")
-    no_volume = (sin_idx != -1 and vol_idx != -1 and sin_idx < vol_idx)
-    if not no_volume and "volumen" in norm:
-        # A bit of volume, natural, no "boca de pato": name the product
-        # and stay only on the lip - no valoración sentence, no booking
-        # line after it.
-        return (
-            "Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
-            "suave, manteniendo el movimiento del labio, sin que quede "
-            "exagerado ni con efecto boca de pato."
-        )
-    return (
-        "Todo eso te lo explica el doctor antes de realizar el "
-        "tratamiento, haciendo una valoración. ¿Te has realizado el "
-        "tratamiento anteriormente o sería tu primera vez?"
-    )
+    with _lock:
+        state = _states.get(sender)
+        if state is None or _state_expired(state):
+            state = _fresh_state()
+            _states[sender] = state
+        return dict(state)
 
+
+def _set_state(sender, state):
+    with _lock:
+        _states[sender] = dict(state)
+    _save_states()
+
+
+# --- Learned answers (approved by Agustin) -------------------------------
+# An answer Agustin approved is saved here permanently and reused the
+# next time a patient asks the same thing. Matching only runs AFTER
+# every PDF-governed reply, so a learned answer can never override a
+# PDF price or clinic fact.
+
+_LEARNED_STOPWORDS = {
+    "para", "por", "con", "una", "unos", "unas", "esto", "esta",
+    "este", "hola", "quiero", "saber", "sobre", "tiene", "tienen",
+    "puede", "puedo", "hace", "hacer", "cuando", "donde", "como",
+}
+
+
+def _keywords_from_question(text):
+    words = [w for w in _norm(text).split()
+             if len(w) >= 4 and w not in _LEARNED_STOPWORDS]
+    return sorted(set(words))
+
+
+def _load_learned_answers():
+    try:
+        with open(LEARNED_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if isinstance(data, list):
+        with _lock:
+            _learned_answers.extend(
+                a for a in data if isinstance(a, dict))
+
+
+def _learned_match(norm):
+    """Approved answer for this question, or None.
+
+    Needs at least 2 shared keywords (1 when the stored answer has
+    only 1), so a single common word never triggers a learned reply.
+    """
+    best = None
+    best_score = 0
+    for ans in _learned_answers:
+        kws = ans.get("keywords") or []
+        if not kws:
+            continue
+        score = sum(1 for k in kws if k and k in norm)
+        need = 1 if len(kws) <= 1 else 2
+        if score >= need and score > best_score:
+            best_score = score
+            best = ans
+    return best.get("answer") if best else None
+
+
+def _save_learned_answer(question, answer):
+    entry = {"keywords": _keywords_from_question(question),
+             "question": question, "answer": answer,
+             "approved_at": _now_iso()}
+    with _lock:
+        _learned_answers.append(entry)
+        snapshot = list(_learned_answers)
+    try:
+        with open(LEARNED_FILE, "w") as f:
+            json.dump(snapshot, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+    return entry
+
+
+# --- Pending approvals (unknown questions) --------------------------------
+# When a patient asks something the bot does not know, the question is
+# stored here (pending-approvals.jsonl) for research + Agustin's
+# approval. Nothing is invented. Flow, approved by Agustin
+# 10 December 2026:
+#   1. Bot replies to the patient with HOLDING_REPLY (human, no banned
+#      phrase) and queues the question.
+#   2. Rumba researches the answer (reliable sources: official
+#      product/clinic/medical sources where possible). PDF prices and
+#      clinic facts always win; research only extends what the PDF
+#      does not cover. Medical questions needing a doctor's judgment
+#      NEVER go through research - they escalate to a person at once.
+#   3. Rumba sends the draft to Agustin: "Esta es la respuesta que le
+#      voy a enviar. ¿Es correcto?"
+#   4. Agustin approves (POST /approve with the queue key, or by
+#      telling Rumba in chat). The approved reply is sent to the
+#      patient and saved permanently in learned-answers.json, so the
+#      bot knows it next time.
+# While paused (BOT_PAUSED=1), unknown questions are queued the same
+# way AND stay visible in GET /messages with needs_manual_reply, so a
+# pause never silently drops a patient's message.
+
+def _load_pending_approvals():
+    try:
+        with open(PENDING_FILE) as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            _pending_approvals.append(rec)
+
+
+def _queue_unknown(sender, text):
+    with _lock:
+        nid = max([r.get("id", 0) for r in _pending_approvals],
+                  default=0) + 1
+        rec = {"id": nid, "patient": sender, "question": text,
+               "received_at": _now_iso(), "status": "pending",
+               "draft": "", "approved_reply": ""}
+        _pending_approvals.append(rec)
+    try:
+        with open(PENDING_FILE, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return rec
+
+
+def _approve_pending(rec_id, reply_text):
+    """Approve a queued question: save the answer, send it, mark sent.
+
+    Returns the updated record, or None when the id is unknown.
+    The send is attempted at once; Meta only delivers free-form text
+    within 24h of the patient's last message, so a late approval may
+    need a template instead - the send result is recorded in the
+    record for Rumba/Agustin to see.
+    """
+    rec = None
+    with _lock:
+        for r in _pending_approvals:
+            if r.get("id") == rec_id:
+                rec = r
+                break
+    if rec is None or rec.get("status") == "sent":
+        return rec
+    _save_learned_answer(rec["question"], reply_text)
+    ok, result = _send_whatsapp(rec["patient"], reply_text)
+    with _lock:
+        rec["approved_reply"] = reply_text
+        rec["status"] = "sent" if ok else "approved_send_failed"
+        rec["send_result"] = result
+        snapshot = list(_pending_approvals)
+    try:
+        with open(PENDING_FILE, "w") as f:
+            for r in snapshot:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(json.dumps(
+                {"approved": rec}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return rec
+
+# --- Shared reply helpers (kept from the previous engine) -----------------
 
 def _wants_price_or_more_info(norm):
     """True when the patient asks for more info or specifically for the price.
@@ -878,98 +1172,6 @@ def _botox_explanation(norm):
     )
 
 
-def _botox_reply(norm, is_new):
-    # Duration question ("¿cuánto dura?") is not a price question.
-    if _asks_duration(norm):
-        return _botox_explanation(norm) + (
-            " ¿Quieres que te cuente más, o te paso el presupuesto?")
-    zones = _zone_count(norm)
-    male = _is_male(norm)
-    female = _is_female(norm)
-    # Never introduce yourself in a treatment reply: just continue the
-    # conversation like a person. The introduction only happens in the
-    # pure-greeting branch of generate_reply, once per fresh conversation.
-    # Agustin's zone convention: 1 zone = patas de gallo,
-    # 2 zones = entrecejo y frente, 3 zones = entrecejo, frente y patas de gallo.
-    if zones is not None:
-        # Developed, human explanation, WITHOUT the price yet.
-        # Agustin: the price is only sent when the patient asks for more
-        # information or specifically asks for the price.
-        body = _botox_explanation(norm)
-        if _wants_price_or_more_info(norm):
-            return body + " " + _botox_prices(male, female)
-        return body + " ¿Quieres que te cuente más, o te paso el presupuesto?"
-    # Patient wants to treat wrinkles but has not said which zones yet:
-    # ask which zones of the face first, each zone is handled differently.
-    # Do not give the price list yet. Agustin (voice simulation, 9 Dec
-    # 2026): do NOT say "arrugas" here - ask what zones of the face
-    # they would like to work on, or what is bothering them.
-    return (
-        "Vale, perfecto, ¿qué zonas del rostro te gustaría trabajar o "
-        "qué cosas te están molestando? Por ejemplo: frente, entrecejo "
-        "o patas de gallo."
-    )
-
-
-def _service_reply(norm, service, ctx):
-    """Reply for one SERVICES entry, in that treatment's own context.
-
-    Investigate first: if the entry has an "ask" question and the
-    patient has not answered it yet (stage "asked" not set), ask it
-    and record the topic/stage. Once the patient answers (stage
-    "asked"), give the developed info without price. Once informed,
-    a price question gives only that treatment's price; "en qué
-    consiste?" repeats the info; a bare acknowledgement offers the
-    valoración. Never mentions another treatment's mechanism or price.
-    Returns (reply_text, new_ctx).
-    """
-    topic = service["name"]
-    stage = ctx.get("stage") if ctx.get("topic") == topic else None
-    # Duration is asked about, not the price.
-    if stage is not None and _asks_duration(norm):
-        return (service["info"] + " ¿Quieres que te cuente más, o te "
-                "paso el presupuesto?",
-                {"topic": topic, "stage": "informed"})
-    # Price only once this treatment is already the topic (the patient
-    # was asked a question or already got the info). A first message
-    # like "me interesa sculptra" names the treatment, it does not
-    # ask for the price: investigate first.
-    if stage is not None and _wants_price_or_more_info(norm):
-        return service["price"], {"topic": topic, "stage": "priced"}
-    if stage == "asked":
-        # Patient answered the investigate-first question: developed
-        # info, no price yet.
-        return (service["info"] + " ¿Quieres que te cuente más, o te "
-                "paso el presupuesto?",
-                {"topic": topic, "stage": "informed"})
-    if stage == "informed":
-        part = _part_of_day(norm)
-        if part:
-            # Patient answered the mornings/afternoons question: ask
-            # which day suits them (Agustin: mornings/afternoons
-            # before offering days/times).
-            return ("Perfecto. ¿Qué día te vendría bien?",
-                    {"topic": "reserva", "stage": "day", "part": part})
-        if _contains_any(norm, ("en que consiste", "como funciona",
-                                "en que se diferencia", "que es")):
-            return (service["info"] + " ¿Quieres que te cuente más, o te "
-                    "paso el presupuesto?",
-                    {"topic": topic, "stage": "informed"})
-        # Bare acknowledgement after the info: interest shown, offer
-        # the valoración (PDF wording), do not repeat the info.
-        return (
-            "Perfecto, si quieres te busco un hueco para la valoración "
-            "con el doctor, que es gratuita. ¿Te viene mejor por la "
-            "mañana o por la tarde?",
-            {"topic": topic, "stage": "informed"},
-        )
-    if service.get("ask"):
-        return service["ask"], {"topic": topic, "stage": "asked"}
-    return (service["info"] + " ¿Quieres que te cuente más, o te paso "
-            "el presupuesto?",
-            {"topic": topic, "stage": "informed"})
-
-
 def _part_of_day(norm):
     """'mañana' or 'tarde' when the patient picks mornings/afternoons."""
     if "tarde" in norm:
@@ -1000,123 +1202,6 @@ def _mentions_day(norm):
     return bool(re.search(r"\bel \d{1,2}\b", stripped))
 
 
-def _context_reply(norm, ctx):
-    """Answer a follow-up with no treatment keyword, in the context of
-    the treatment already discussed (per-sender context).
-
-    Returns (reply_text, new_ctx) or None when there is no usable
-    context. This is what stops a price-only message ("¿me podrías
-    decir el precio por favor?") or a "vale" / "en qué consiste?"
-    from falling through to the generic fallback.
-    """
-    topic = ctx.get("topic")
-    if not topic:
-        return None
-    if topic == "botox":
-        male = _is_male(norm)
-        female = _is_female(norm)
-        if _asks_duration(norm):
-            return (_botox_explanation(norm) +
-                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
-                    {"topic": "botox", "stage": "informed"})
-        if _wants_price_or_more_info(norm):
-            return (_botox_explanation(norm) + " " +
-                    _botox_prices(male, female),
-                    {"topic": "botox", "stage": "priced"})
-        if _zone_count(norm) is not None:
-            return (_botox_explanation(norm) +
-                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
-                    {"topic": "botox", "stage": "informed"})
-        if _contains_any(norm, ("en que consiste", "como funciona",
-                                "que es")):
-            return (_botox_explanation(norm) +
-                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
-                    {"topic": "botox", "stage": "informed"})
-        part = _part_of_day(norm)
-        if part:
-            return ("Perfecto. ¿Qué día te vendría bien?",
-                    {"topic": "reserva", "stage": "day", "part": part})
-        # Bare acknowledgement after the Botox info: offer valoración.
-        return (
-            "Perfecto, si quieres te busco un hueco para la valoración "
-            "con el doctor, que es gratuita. ¿Te viene mejor por la "
-            "mañana o por la tarde?",
-            {"topic": "botox", "stage": "informed"},
-        )
-    if topic == "labios":
-        if _asks_duration(norm):
-            return LABIOS_DURATION_REPLY, {"topic": "labios", "stage": "informed"}
-        if _wants_price_or_more_info(norm):
-            return _labios_reply(norm), {"topic": "labios", "stage": "priced"}
-        if ctx.get("stage") == "informed" and _contains_any(norm, _APPROVAL_WORDS):
-            # Patient says the product/plan suits them: "Me alegra que
-            # te cuadre así" and only the when-question after it.
-            return (
-                "Me alegra que te cuadre así. ¿Y cuándo tenías pensado "
-                "realizar el tratamiento?",
-                {"topic": "labios", "stage": "informed"},
-            )
-        if ctx.get("stage") == "asked":
-            # The bot asked what result they want in their lips and
-            # this message is the answer: _labios_reply picks the right
-            # reply - the valoración sentence for hydration without
-            # volume, the RHA 3 product reply for a bit of natural
-            # volume, the ask again if they gave no result.
-            return (_labios_reply(norm),
-                    {"topic": "labios", "stage": "informed"})
-        if _contains_any(norm, ("primera vez", "nunca me lo hice",
-                                "nunca me lo he hecho")):
-            return (
-                "Es totalmente normal. En la valoración el doctor te "
-                "explica cada paso y resuelve todas tus dudas, sin "
-                "compromiso. Si decides hacerlo, perfecto; y si "
-                "prefieres pensarlo, también. Tú decides el ritmo.",
-                {"topic": "labios", "stage": "informed"},
-            )
-        if _contains_any(norm, ("hace un ano", "se me fue",
-                                "ya me lo hice", "me lo hice")):
-            return (
-                "Gracias por contarlo. Si hace un año y sientes que se "
-                "fue el producto, lo vemos con detalle en la valoración "
-                "para ver cómo están tus labios ahora y qué opción "
-                "natural encaja mejor contigo.",
-                {"topic": "labios", "stage": "informed"},
-            )
-        if _contains_any(norm, ("en que consiste", "como funciona",
-                                "que es")):
-            return (
-                "Los labios se trabajan con ácido hialurónico, para "
-                "hidratar, definir el contorno, corregir pequeñas "
-                "asimetrías y aportar un poco de volumen sin perder "
-                "naturalidad, siempre respetando tus proporciones. "
-                "¿Quieres que te cuente más, o te paso el presupuesto?",
-                {"topic": "labios", "stage": "informed"},
-            )
-        if "producto" in norm:
-            # Follow-up asking again which product is used: repeat the
-            # RHA 3 reply, in context, instead of the fallback.
-            return (
-                "Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
-                "suave, manteniendo el movimiento del labio, sin que quede "
-                "exagerado ni con efecto boca de pato.",
-                {"topic": "labios", "stage": "informed"},
-            )
-        return None
-    service = next((s for s in SERVICES if s["name"] == topic), None)
-    if service is None:
-        return None
-    return _service_reply(norm, service, ctx)
-
-
-def _greeting(is_new):
-    # Introduce yourself only once, in a fresh conversation.
-    # In an ongoing conversation, do not introduce yourself again:
-    # just continue the conversation like a human would.
-    if is_new:
-        return "Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente del doctor. "
-    return ""
-
-
 def _is_greeting(norm):
     if "que tal" in norm:
         return True
@@ -1134,187 +1219,566 @@ def _asks_about_treatment(norm):
     })
 
 
-def generate_reply(text, is_new=False, ctx=None):
-    """Reply text for one incoming patient message.
+def _labios_result(norm):
+    """What the patient wants in their lips: "volume" | "hydration" | None.
 
-    is_new is True when the conversation starts fresh: the patient has
-    never written, or has not written for more than 24 hours.
-    ctx is the sender's conversation context {"topic", "stage"} (or
-    None); the reply is built in that treatment's context when the new
-    message has no treatment keyword of its own.
-    Returns (reply_text, new_ctx).
+    Volume: mentions volume, height, shape, definition or contour -
+    unless they say without volume. Hydration: mentions hydration and
+    no volume/shape. Anything else (just "natural") is not enough to
+    decide: the bot asks again instead of guessing.
     """
-    norm = _norm(text)
-    ctx = dict(ctx or {})
-    # The introduction is used ONLY in the pure-greeting branch below,
-    # once per fresh conversation. Every other reply continues the
-    # conversation directly, like a person, with no self-introduction.
-    # (The in-memory conversation state is lost when the free host
-    # restarts/sleeps, so prepending the greeting to treatment replies
-    # made the bot introduce itself again on every reply after a restart.)
-    if _contains_any(norm, ALARM_KEYWORDS):
-        return URGENT_REPLY, ctx
-    if _contains_any(norm, COMPLAINT_KEYWORDS):
-        return COMPLAINT_REPLY, ctx
-    if _contains_any(norm, MEDICAL_KEYWORDS):
-        return MEDICAL_REPLY, ctx
-    if _contains_any(norm, ESCALATE_KEYWORDS):
-        return HUMAN_REPLY, ctx
-    if "foto" in norm.split():
-        return (
-            "Gracias por la foto, se la paso al doctor para una primera orientación. "
-            "El plan y el presupuesto exacto se dan en la valoración presencial.",
-            ctx,
-        )
-    # Booking in progress (topic "reserva"): the bot asked mornings
-    # or afternoons, or which day. Follow the patient's rhythm.
-    if ctx.get("topic") == "reserva":
-        if ctx.get("stage") == "part":
-            part = _part_of_day(norm)
-            if part:
-                return ("Perfecto. ¿Qué día te vendría bien?",
-                        {"topic": "reserva", "stage": "day", "part": part})
-            return ("¿Prefieres por las mañanas o por las tardes?", ctx)
-        if ctx.get("stage") == "day":
-            # If she answers with mornings/afternoons again, update
-            # the preference and ask for the day again - do not treat
-            # "por la mañana" as the day, or the reply garbles both.
-            part = _part_of_day(norm)
-            if part:
-                return ("Perfecto. ¿Qué día te vendría bien?",
-                        {"topic": "reserva", "stage": "day", "part": part})
-            # Day given; the bot cannot check Docfav live, so it
-            # passes the preference to the team to confirm the slot.
-            part = ctx.get("part") or "mañana"
-            return (
-                "Perfecto. Le paso al equipo que quieres venir %s por "
-                "la %s para la valoración y te confirman el hueco."
-                % (text.strip(), part),
-                {"topic": "reserva", "stage": "done"},
-            )
-    # Patient asks for availability: she already showed interest in
-    # booking, so now it is right to ask for a day and time. When she
-    # names a month or a day, ask mornings or afternoons FIRST
-    # (Agustin, 9 December 2026), before offering days or times. The
-    # bot cannot check Docfav live itself, so for a month it says
-    # there is availability (February 2027 is almost empty).
-    if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
-                            "huecos", "cuando puedo", "cuando podria",
-                            "que dias", "que dia", "agenda")):
-        if _mentions_day(norm):
-            return ("Sí, tenemos disponibilidad. ¿Prefieres por las "
-                    "mañanas o por las tardes?",
-                    {"topic": "reserva", "stage": "part"})
-        return ("Para la próxima semana tenemos huecos. ¿Prefieres por "
-                "las mañanas o por las tardes? Así miro qué día te "
-                "viene mejor para la valoración.",
-                {"topic": "reserva", "stage": "part"})
-    # Patient just names the month or day they want.
-    if _mentions_day(norm):
-        return ("¿Prefieres por las mañanas o por las tardes?",
-                {"topic": "reserva", "stage": "part"})
-    # The bot asked a question (stage "asked") and this message is the
-    # answer to it: stay in that treatment's context, even if the
-    # answer contains a word that is also another treatment's keyword
-    # (e.g. "ojeras" answering which zone for polinucleótidos). Only a
-    # clear switch ("mejor", "cambiar", "prefiero"...) changes topic.
-    if (ctx.get("stage") == "asked"
-            and not _wants_price_or_more_info(norm)
-            and not _contains_any(norm, ("mejor", "cambiar", "en vez de",
-                                         "prefiero", "no quiero"))):
-        answered = _context_reply(norm, ctx)
-        if answered is not None:
-            return answered
-    # Topic switch (Agustin, simulation 9 December 2026): if the
-    # patient was talking about one treatment and now raises a
-    # different one (e.g. ojeras after labios), do NOT mix them and
-    # do NOT jump straight into the new treatment. Ask first whether
-    # they want to talk about it now or leave it for the valoración.
-    if ctx.get("stage") == "switch":
-        pending = ctx.get("pending")
-        if _contains_any(norm, ("ahora", "si", "vale", "claro", "hablemos")) \
-                or (pending == "Botox" and _contains_any(norm, BOTOX_KEYWORDS)) \
-                or (pending == "Labios" and _contains_any(norm, ("labios", "relleno de labios", "aumento de labios"))):
-            if pending == "Ojeras":
-                return (
-                    "Hablemos de las ojeras ahora. En la valoración el "
+    words = norm.split()
+    no_volume = "sin volumen" in norm or "sin dar volumen" in norm
+    wants_volume = (not no_volume and any(
+        w in words for w in ("volumen", "altura", "forma", "definir",
+                             "contorno", "grueso", "gruesa")))
+    if wants_volume:
+        return "volume"
+    if any(w.startswith("hidrat") for w in words):
+        return "hydration"
+    return None
+
+
+# --- Per-topic handlers ----------------------------------------------------
+# Each takes (norm, state, text) and returns (reply_text_or_None, state).
+# None means "this handler cannot answer this message" - the caller
+# falls through to the next step instead of guessing. A handler only
+# ever talks about ITS OWN treatment, with ITS OWN mechanism and
+# active ingredient.
+
+def _botox_reply_for(norm, state):
+    state = dict(state)
+    if _asks_duration(norm):
+        state["stage"] = "informed"
+        return (_botox_explanation(norm) +
+                " ¿Quieres que te cuente más, o te paso el presupuesto?",
+                state)
+    zones = _zone_count(norm)
+    if zones is not None:
+        named = _named_zones(norm)
+        if named:
+            state["zones"] = named
+        state["stage"] = "informed"
+        body = _botox_explanation(norm)
+        if _wants_price_or_more_info(norm):
+            state["stage"] = "priced"
+            return (body + " " + _botox_prices(
+                state.get("gender") == "male",
+                state.get("gender") == "female"), state)
+        return (body + " ¿Quieres que te cuente más, o te paso el "
+                "presupuesto?", state)
+    if _wants_price_or_more_info(norm) and state.get("stage") == "informed":
+        state["stage"] = "priced"
+        return (_botox_explanation(norm) + " " + _botox_prices(
+            state.get("gender") == "male",
+            state.get("gender") == "female"), state)
+    if state.get("stage") in ("informed", "priced"):
+        if _contains_any(norm, ("en que consiste", "como funciona",
+                                "que es")):
+            return (_botox_explanation(norm) +
+                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
+                    state)
+        part = _part_of_day(norm)
+        if part:
+            state["topic"] = "reserva"
+            state["stage"] = "day"
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien?", state)
+        if _contains_any(norm, _APPROVAL_WORDS):
+            state["topic"] = "reserva"
+            state["stage"] = "part"
+            return ("Perfecto, si quieres te busco un hueco para la valoración "
+                    "con el doctor, que es gratuita. ¿Te viene mejor por la "
+                    "mañana o por la tarde?", state)
+        return (None, state)
+    # No zones named yet: ask which zones first, never the price list.
+    # Agustin (voice simulation): do NOT say "arrugas" here.
+    state["stage"] = "asked"
+    return ("Vale, perfecto, ¿qué zonas del rostro te gustaría trabajar o "
+            "qué cosas te están molestando? Por ejemplo: frente, entrecejo "
+            "o patas de gallo.", state)
+
+
+def _labios_reply_for(norm, state):
+    state = dict(state)
+    if _asks_duration(norm):
+        state["stage"] = "informed"
+        return (LABIOS_DURATION_REPLY, state)
+    if _wants_price_or_more_info(norm):
+        state["stage"] = "priced"
+        return ("El tratamiento tiene un valor de 290 euros e incluye una "
+                "cita de revisión a los 15 o 20 días, en la cual si el labio "
+                "lo permite podemos colocar más.", state)
+    result = _labios_result(norm)
+    if result == "volume":
+        # A bit of volume, natural, no "boca de pato": name the product
+        # and stay ONLY on the lip - no valoración sentence, no booking
+        # line after it.
+        state["result"] = "volume"
+        state["stage"] = "informed"
+        return ("Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
+                "suave, manteniendo el movimiento del labio, sin que quede "
+                "exagerado ni con efecto boca de pato.", state)
+    if result == "hydration":
+        # Hydration without volume, natural: ONLY the doctor-explains
+        # sentence (no 30 minutes, no extra explanation, do not ask
+        # about the valoración) and then the first-time question.
+        state["result"] = "hydration"
+        state["stage"] = "informed"
+        return ("Todo eso te lo explica el doctor antes de realizar el "
+                "tratamiento, haciendo una valoración. ¿Te has realizado el "
+                "tratamiento anteriormente o sería tu primera vez?", state)
+    if state.get("stage") in ("informed", "priced"):
+        if _contains_any(norm, _APPROVAL_WORDS):
+            # Patient says the product/plan suits them: "Me alegra que
+            # te cuadre así" and ONLY the when-question after it.
+            return ("Me alegra que te cuadre así. ¿Y cuándo tenías pensado "
+                    "realizar el tratamiento?", state)
+        if _contains_any(norm, ("primera vez", "nunca me lo hice",
+                                "nunca me lo he hecho")):
+            return ("Es totalmente normal. En la valoración el doctor te "
+                    "explica cada paso y resuelve todas tus dudas, sin "
+                    "compromiso. Si decides hacerlo, perfecto; y si "
+                    "prefieres pensarlo, también. Tú decides el ritmo.",
+                    state)
+        if _contains_any(norm, ("hace un ano", "se me fue",
+                                "ya me lo hice", "me lo hice")):
+            return ("Gracias por contarlo. Si hace un año y sientes que se "
+                    "fue el producto, lo vemos con detalle en la valoración "
+                    "para ver cómo están tus labios ahora y qué opción "
+                    "natural encaja mejor contigo.", state)
+        if "producto" in norm:
+            return ("Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
+                    "suave, manteniendo el movimiento del labio, sin que quede "
+                    "exagerado ni con efecto boca de pato.", state)
+        if _contains_any(norm, ("en que consiste", "como funciona",
+                                "que es")):
+            return ("Los labios se trabajan con ácido hialurónico, para "
+                    "hidratar, definir el contorno, corregir pequeñas "
+                    "asimetrías y aportar un poco de volumen sin perder "
+                    "naturalidad, siempre respetando tus proporciones. "
+                    "¿Quieres que te cuente más, o te paso el presupuesto?",
+                    state)
+        part = _part_of_day(norm)
+        if part:
+            state["topic"] = "reserva"
+            state["stage"] = "day"
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien?", state)
+        return (None, state)
+    # First mention, or an answer to the result question with no
+    # result in it: ask what result they want. Never mention prices,
+    # never say "te paso el precio solo si me lo pides".
+    state["stage"] = "asked"
+    return ("Para labios, te explico cómo es el tratamiento y según qué "
+            "resultados quieras buscar, te cuento un poco qué producto "
+            "utilizaríamos. ¿Qué resultado buscas en tus labios? ¿Buscas "
+            "más hidratación, o darles un poco más de altura y volumen?",
+            state)
+
+
+def _service_reply_for(norm, service, state):
+    """Reply for one SERVICES entry, in that treatment's own context."""
+    state = dict(state)
+    topic = service["name"]
+    stage = state.get("stage") if state.get("topic") == topic else None
+    if _asks_duration(norm) and stage is not None:
+        state["stage"] = "informed"
+        return (service["info"] + " ¿Quieres que te cuente más, o te "
+                "paso el presupuesto?", state)
+    if stage is not None and _wants_price_or_more_info(norm):
+        state["stage"] = "priced"
+        return (service["price"], state)
+    if stage == "asked":
+        state["stage"] = "informed"
+        return (service["info"] + " ¿Quieres que te cuente más, o te "
+                "paso el presupuesto?", state)
+    if stage in ("informed", "priced"):
+        part = _part_of_day(norm)
+        if part:
+            state["topic"] = "reserva"
+            state["stage"] = "day"
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien?", state)
+        if _contains_any(norm, ("en que consiste", "como funciona",
+                                "que es")):
+            return (service["info"] + " ¿Quieres que te cuente más, o te "
+                    "paso el presupuesto?", state)
+        if _contains_any(norm, _APPROVAL_WORDS):
+            return ("Perfecto, si quieres te busco un hueco para la valoración "
+                    "con el doctor, que es gratuita. ¿Te viene mejor por la "
+                    "mañana o por la tarde?", state)
+        return (None, state)
+    if service.get("ask"):
+        state["stage"] = "asked"
+        return (service["ask"], state)
+    state["stage"] = "informed"
+    return (service["info"] + " ¿Quieres que te cuente más, o te paso "
+            "el presupuesto?", state)
+
+
+def _handle_topic(topic, norm, state, text):
+    """Dispatch one message to its topic's handler. Returns (reply|None, state)."""
+    state = dict(state)
+    state["topic"] = topic
+    if topic == "botox":
+        return _botox_reply_for(norm, state)
+    if topic == "labios":
+        return _labios_reply_for(norm, state)
+    svc = next((s for s in SERVICES if s["name"] == topic), None)
+    if svc is not None:
+        return _service_reply_for(norm, svc, state)
+    return (None, state)
+
+
+def _topic_named(norm, topic):
+    if topic == "botox":
+        return _contains_any(norm, BOTOX_KEYWORDS)
+    if topic == "labios":
+        return _contains_any(norm, ("labios", "labio",
+                                    "relleno de labios",
+                                    "aumento de labios", "russian lips"))
+    svc = next((s for s in SERVICES if s["name"] == topic), None)
+    return bool(svc) and _contains_any(norm, svc["keywords"])
+
+
+def _detect_topics(norm):
+    """Every topic named in the message, in order of first mention.
+
+    "Valoración" and "Revisión" are booking scaffolding, not
+    treatments: they are never counted as topics here (a patient
+    saying "valoración de labios" means one topic, labios).
+    "barbie botox" is trapecios, not Botox.
+    """
+    found = []
+
+    def _add(keywords, topic, haystack):
+        best = None
+        for k in keywords:
+            idx = haystack.find(k)
+            if idx != -1 and (best is None or idx < best):
+                best = idx
+        if best is not None:
+            found.append((best, topic))
+
+    norm_botox = norm.replace("barbie botox", "")
+    _add(BOTOX_KEYWORDS, "botox", norm_botox)
+    _add(("labios", "labio", "relleno de labios", "aumento de labios",
+          "russian lips"), "labios", norm)
+    for svc in SERVICES:
+        # "Labios" is handled by the dedicated labios handler (with
+        # its own result question and RHA 3 reply), not by the generic
+        # service handler - matching both would answer twice.
+        if svc["name"] in ("Valoración", "Revisión", "Labios"):
+            continue
+        _add(svc["keywords"], svc["name"], norm)
+    found.sort(key=lambda item: item[0])
+    topics = []
+    for _, topic in found:
+        if topic not in topics:
+            topics.append(topic)
+    return topics
+
+def _reserva_reply(norm, state, text):
+    """Booking flow. The bot NEVER claims a slot exists: it asks
+    mornings/afternoons first, then the day, then passes the
+    preference to the team to confirm the slot."""
+    state = dict(state)
+    stage = state.get("stage")
+    if _contains_any(norm, ("gratis", "gratuita", "gratuito", "cuesta",
+                            "precio", "seña", "cuanto vale",
+                            "hay que pagar")):
+        # Cost of the valoración, asked mid-booking: answer it with
+        # the seña wording and keep the booking stage.
+        return (VALORACION_REPLY, state)
+    if stage == "part":
+        part = _part_of_day(norm)
+        if part:
+            state["stage"] = "day"
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien?", state)
+        return ("¿Prefieres por las mañanas o por las tardes?", state)
+    if stage == "day":
+        part = _part_of_day(norm)
+        if part:
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien?", state)
+        booking_for = state.get("booking_for")
+        for_text = (" para la valoración de %s" % booking_for
+                    if booking_for else " para la valoración")
+        reply = ("Perfecto. Le paso al equipo que quieres venir %s por la %s%s "
+                 "y te confirman el hueco."
+                 % (text.strip(), state.get("part") or "mañana", for_text))
+        if booking_for:
+            state["topic"] = booking_for
+            state["stage"] = "informed"
+            state["booking_for"] = None
+        else:
+            state["stage"] = "done"
+        return (reply, state)
+    return (None, state)
+
+
+def _switch_reply(norm, state, text):
+    """Topic switch: the patient raised a new treatment mid-conversation.
+
+    Never mix them and never jump straight into the new treatment:
+    ask first whether to talk about it now or leave it for the
+    valoración. For ojeras, if now: the doctor looks in the valoración
+    at whether it is pigment, hollowness or retention and explains
+    what can help.
+    """
+    state = dict(state)
+    pending = state.get("pending_topic")
+    if _contains_any(norm, ("ahora", "si", "vale", "claro", "hablemos")) \
+            or (pending and _topic_named(norm, pending)):
+        state["topic"] = pending
+        state["stage"] = None
+        state["pending_topic"] = None
+        if pending == "Ojeras":
+            state["stage"] = "informed"
+            return ("Hablemos de las ojeras ahora. En la valoración el "
                     "doctor mira si es más pigmento, hundimiento o "
                     "retención, y según eso te explica qué puede ayudar "
                     "y cómo sería el abordaje, siempre de forma natural.",
-                    {"topic": "ojeras", "stage": "informed"},
-                )
-            if pending == "Botox":
-                return _botox_reply(norm, is_new), {"topic": "botox", "stage": "informed"}
-            if pending == "Labios":
-                return _labios_reply(norm), {"topic": "labios", "stage": "asked"}
-            svc = next((s for s in SERVICES if s["name"] == pending), None)
-            if svc is not None:
-                return _service_reply(norm, svc, ctx)
-            return ("Claro, hablemos de eso ahora.", ctx)
-        if _contains_any(norm, ("valoracion", "despues", "luego", "mas tarde", "otro dia")):
-            return (
-                "Perfecto, lo dejamos para la valoración, sin mezclarlo "
-                "con lo que estábamos hablando.",
-                {"topic": ctx.get("topic"), "stage": "informed"},
-            )
-        return ("¿Te gustaría que hablemos de eso ahora o prefieres "
-                "dejarlo para la valoración?", ctx)
-    if ctx.get("topic") and ctx.get("stage") in ("informed", "priced"):
-        new_topic = None
-        if _contains_any(norm, BOTOX_KEYWORDS):
-            new_topic = "Botox"
-        elif _contains_any(norm, ("labios", "relleno de labios", "aumento de labios", "russian lips")):
-            new_topic = "Labios"
-        else:
-            svc = _find_service(norm)
-            if svc is not None:
-                new_topic = svc["name"]
-        old_topic = ctx["topic"]
-        old_name = {"botox": "Botox", "labios": "Labios"}.get(old_topic, old_topic)
-        if new_topic and new_topic != old_name:
-            return (
-                "Entiendo, eso ya es otro tema, sin mezclarlo con lo de "
-                "%s. ¿Te gustaría que hablemos de eso ahora o prefieres "
-                "dejarlo para la valoración?" % old_name.lower(),
-                {"topic": old_topic, "stage": "switch", "pending": new_topic},
-            )
-    if _contains_any(norm, BOTOX_KEYWORDS):
-        # A Botox message always starts/refreshes the Botox context.
-        # _botox_reply returns the text; the topic is Botox.
-        if _zone_count(norm) is not None or _wants_price_or_more_info(norm):
-            return _botox_reply(norm, is_new), {"topic": "botox", "stage": "informed"}
-        return _botox_reply(norm, is_new), {"topic": "botox", "stage": "asked"}
-    if _contains_any(norm, ("labios", "relleno de labios", "aumento de labios", "russian lips")):
-        reply = _labios_reply(norm)
-        if _asks_duration(norm):
-            return reply, {"topic": "labios", "stage": "informed"}
-        if _wants_price_or_more_info(norm):
-            return reply, {"topic": "labios", "stage": "priced"}
-        if _contains_any(norm, ("hidrat", "volumen", "altura", "definir",
-                                "contorno", "asimetr", "perfil", "grueso",
-                                "gruesa", "fino", "fina", "natural",
-                                "russian")):
-            return reply, {"topic": "labios", "stage": "informed"}
-        return reply, {"topic": "labios", "stage": "asked"}
-    service = _find_service(norm)
-    if service is not None:
-        return _service_reply(norm, service, ctx)
-    # No treatment keyword in this message: answer in the context of
-    # the treatment already discussed, instead of the generic fallback.
-    answered = _context_reply(norm, ctx)
-    if answered is not None:
-        return answered
-    if _is_greeting(norm) and not _asks_about_treatment(norm):
-        return _greeting(is_new) + "¿En qué te puedo ayudar?", ctx
-    return "¿Por qué tratamiento preguntas?", ctx
+                    state)
+        return _handle_topic(pending, norm, state, text)
+    if _contains_any(norm, ("valoracion", "despues", "luego",
+                            "mas tarde", "otro dia")):
+        state["stage"] = "informed"
+        state["pending_topic"] = None
+        return ("Perfecto, lo dejamos para la valoración, sin mezclarlo "
+                "con lo que estábamos hablando.", state)
+    return ("¿Te gustaría que hablemos de eso ahora o prefieres "
+            "dejarlo para la valoración?", state)
 
+
+_QUESTION_STARTERS = ("que ", "cuanto", "cuanta", "como ", "cuando",
+                      "donde", "por que", "porque", "puedo", "se puede",
+                      "hay ", "es ", "son ", "duele", "tarda", "necesito",
+                      "me puede", "me puedes", "sirve", "vale la pena")
+
+
+def _looks_like_question(text, norm):
+    """True when the message is a specific question the bot should
+    answer (or queue when unknown) - not a vague statement."""
+    if "?" in text:
+        return True
+    if norm.startswith(_QUESTION_STARTERS):
+        return True
+    return any(p in norm for p in (
+        " se puede ", " es necesario ", " hace falta ",
+        " que pasa si ", " cuanto tiempo ", " desde cuando ",
+        " cada cuanto "))
+
+
+def _wrap(replies, state):
+    """Prepend the greeting ONCE per fresh conversation.
+
+    The ONLY re-introduction allowed is a fresh conversation after
+    24h without contact (state["greeted"] is False then). In an
+    ongoing conversation the bot just continues, like a person.
+    The urgent alarm reply is never prefixed with a greeting.
+    """
+    if not state.get("greeted"):
+        state = dict(state)
+        state["greeted"] = True
+        if replies and replies[0] == GREETING_TEXT:
+            return replies, state
+        if replies and replies[0] == URGENT_REPLY:
+            return replies, state
+        if replies:
+            replies = [GREETING_PREFIX + replies[0]] + replies[1:]
+    return replies, state
+
+
+def generate_replies(text, state=None, sender=None):
+    """Main entry point. Returns (list_of_reply_texts, new_state).
+
+    Order matters - each step only runs when the earlier ones did not
+    handle the message, so a message is never answered twice and
+    never by the wrong topic:
+      1. Escalations (alarm / complaint / medical / human / photo)
+      2. Closing ("gracias", "listo")
+      3. Topic switch pending (stage "switch")
+      4. Booking in progress (topic "reserva")
+      5. Answer to the investigate-first question (stage "asked")
+      6. Availability / month / day named -> mornings-afternoons first
+      7. Topics named: one message per topic, in order
+      8. Follow-up in the current topic (price / duration / "en qué
+         consiste" / acknowledgement), from state, never the fallback
+      9. Learned answer approved by Agustin earlier
+      10. Pure greeting
+      11. Unknown specific question -> queue + holding reply
+      12. Vague / anything else -> "¿Por qué tratamiento preguntas?"
+    """
+    state = dict(state or _fresh_state())
+    norm = _norm(text)
+    if _is_male(norm):
+        state["gender"] = "male"
+    elif _is_female(norm):
+        state["gender"] = "female"
+
+    # 1. Escalations: always first, never delayed by anything else.
+    if _contains_any(norm, ALARM_KEYWORDS):
+        return _wrap([URGENT_REPLY], dict(state, stage="escalated"))
+    if _contains_any(norm, COMPLAINT_KEYWORDS):
+        return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated"))
+    if _contains_any(norm, MEDICAL_KEYWORDS):
+        return _wrap([MEDICAL_REPLY], dict(state, stage="escalated"))
+    if _contains_any(norm, ESCALATE_KEYWORDS):
+        return _wrap([HUMAN_REPLY], dict(state, stage="escalated"))
+    if "foto" in norm.split():
+        return _wrap([PHOTO_REPLY], dict(state, stage="escalated"))
+
+    # 2. Closing: the whole message is just thanks / done. Warm
+    # close, no question. (Thanks WITH a question still get an answer.)
+    if norm.strip() in ("gracias", "muchas gracias", "listo",
+                        "listo muchas gracias", "muchas gracias listo",
+                        "vale gracias", "perfecto gracias",
+                        "genial gracias", "ok gracias"):
+        return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
+                     dict(state, stage="done"))
+
+    # 3. A topic switch is waiting for an answer.
+    if state.get("stage") == "switch":
+        reply, state = _switch_reply(norm, state, text)
+        return _wrap([reply], state)
+
+    topics = _detect_topics(norm)
+
+    # 4. Booking in progress - but only when the message names no
+    # treatment topic. A new treatment raised mid-booking (e.g.
+    # ojeras after labios) falls through to the switch logic below.
+    if state.get("topic") == "reserva" and (
+            not topics or topics == [state.get("booking_for")]):
+        reply, state = _reserva_reply(norm, state, text)
+        if reply is not None:
+            return _wrap([reply], state)
+
+    # 5. The bot asked its investigate-first question and this message
+    # answers it: stay in that topic, even if the answer contains a
+    # word that is also another treatment's keyword (e.g. "ojeras"
+    # answering which zone for polinucleótidos). Only an explicit
+    # switch, or several topics at once, leaves the topic.
+    if state.get("stage") == "asked" and len(topics) <= 1 and (
+            not topics or topics[0] == state.get("topic")) and not (
+            _contains_any(norm, ("mejor", "cambiar", "en vez de",
+                                 "prefiero", "no quiero"))):
+        reply, new_state = _handle_topic(state["topic"], norm, state, text)
+        if reply is not None:
+            return _wrap([reply], new_state)
+
+    # 5b. The patient asks what the valoración (or the appointment)
+    # costs: the seña wording, never a price list, never the fallback.
+    if _contains_any(norm, ("valoracion", "cita")) and _contains_any(
+            norm, ("gratis", "gratuita", "gratuito", "cuesta", "precio",
+                   "seña", "cuanto vale", "hay que pagar")):
+        return _wrap([VALORACION_REPLY], state)
+
+    # 6. Availability, or a month/day named: the patient already
+    # showed interest in booking, so now it is right to ask for a
+    # day - but mornings/afternoons FIRST, and never claim a slot
+    # exists: the bot cannot check Docfav live.
+    if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
+                            "huecos", "cuando puedo", "cuando podria",
+                            "que dias", "que dia", "agenda")) \
+            or _mentions_day(norm):
+        if topics:
+            state["booking_for"] = topics[0]
+        elif state.get("topic") not in (None, "reserva"):
+            state["booking_for"] = state["topic"]
+        state["topic"] = "reserva"
+        state["stage"] = "part"
+        return _wrap(["¿Prefieres por las mañanas o por las tardes? "
+                      "Así le paso al equipo el hueco que buscas y te "
+                      "confirman."], state)
+
+    # 7. Topics named in this message (the one already being booked
+    # is not a new topic - it was handled by the booking step above).
+    topics = [t for t in topics if t != state.get("booking_for")]
+    if topics:
+        # One new topic while another is already informed/priced:
+        # ask first whether to switch, never mix them.
+        if len(topics) == 1 and state.get("topic") \
+                and topics[0] != state.get("topic") \
+                and state.get("stage") in ("informed", "priced",
+                                           "part", "day"):
+            old = (state.get("booking_for")
+                   if state.get("topic") == "reserva"
+                   else state.get("topic"))
+            old_phrase = {"botox": "lo del Botox",
+                          "labios": "lo de los labios"}.get(
+                              old, "lo de " + str(old).lower())
+            state["pending_topic"] = topics[0]
+            state["stage"] = "switch"
+            return _wrap(["Entiendo, eso ya es otro tema, sin mezclarlo "
+                          "con %s. ¿Te gustaría que hablemos de eso "
+                          "ahora o prefieres dejarlo para la valoración?"
+                          % old_phrase], state)
+        # One message per topic, in the order the patient named them.
+        # Each topic gets its own investigate-first question or its
+        # own explanation - never one long mixed reply, never only
+        # the first topic.
+        replies = []
+        for topic in topics:
+            sub = dict(state)
+            sub["topic"] = topic
+            if topic != state.get("topic"):
+                sub["stage"] = None
+                sub["result"] = None
+            reply, sub = _handle_topic(topic, norm, sub, text)
+            if reply is not None:
+                replies.append(reply)
+                state = sub
+        if replies:
+            return _wrap(replies, state)
+
+    # 8. No topic in this message: follow up in the current topic,
+    # from state. A price-only message ("¿me podrías decir el precio
+    # por favor?") or "vale" / "en qué consiste?" is answered in the
+    # context already discussed, never with the fallback.
+    if state.get("topic"):
+        reply, new_state = _handle_topic(state["topic"], norm, state, text)
+        if reply is not None:
+            return _wrap([reply], new_state)
+
+    # 9. An answer Agustin approved earlier for this same question.
+    learned = _learned_match(norm)
+    if learned:
+        return _wrap([learned], state)
+
+    # 10. Pure greeting.
+    if _is_greeting(norm) and not _asks_about_treatment(norm):
+        if state.get("greeted"):
+            return _wrap(["¿En qué te puedo ayudar?"], state)
+        return _wrap([GREETING_TEXT], dict(state, stage="greeted"))
+
+    # 11. A specific question the bot does not know: queue it for
+    # research + Agustin's approval, and tell the patient something
+    # human while waiting. Never invent, never the banned phrase.
+    if _looks_like_question(text, norm):
+        if sender:
+            _queue_unknown(sender, text)
+        return _wrap([HOLDING_REPLY], dict(state, stage="asked"))
+
+    # 12. Vague / anything else.
+    return _wrap(["¿Por qué tratamiento preguntas?"], state)
+
+
+def generate_reply(text, state=None, sender=None):
+    """Compatibility wrapper: one joined reply text plus new state."""
+    replies, state = generate_replies(text, state, sender)
+    return ("\n\n".join(replies), state)
 
 _lock = threading.Lock()
 _deliveries = []
 _next_id = 1
 _seen_message_ids = set()
-_last_activity = {}
-_human_takeover_until = {}
+# Conversation state is now the single source of truth for
+# last-activity and human takeover (see the state machine in the
+# engine above): _states[sender]["last_activity"] and
+# _states[sender]["takeover_until"], persisted to conversations.json.
 # Message ids the bot itself sent (wamid...). A status webhook for one
 # of these is the bot's own message, not a manual reply. Anything else
 # in a status webhook is a manual reply from Agustin / the team.
@@ -1348,30 +1812,59 @@ def _human_delay_seconds():
             return max(0.0, float(override))
         except ValueError:
             pass
-    return random.uniform(5, 12)
+    # Agustin, 10 December 2026: respond as fast as possible. The old
+    # 5-12s "human" delay is gone; replies go out as soon as the batch
+    # is ready.
+    return 0.0
 
 
 def _is_new_conversation(sender):
+    """True when the patient was never seen, or 24h passed without contact."""
     with _lock:
-        last = _last_activity.get(sender)
-    if last is None:
+        state = _states.get(sender)
+    if state is None:
         return True
-    return (_now() - last) > RESET_AFTER
+    last = state.get("last_activity")
+    if not last:
+        return True
+    try:
+        when = datetime.fromisoformat(last)
+    except ValueError:
+        return True
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (_now() - when) > RESET_AFTER
 
 
 def _is_human_takeover(sender):
+    """True while Agustin's manual reply deactivates the bot (24h)."""
     with _lock:
-        until = _human_takeover_until.get(sender)
-    return until is not None and _now() < until
+        state = _states.get(sender)
+    if not state:
+        return False
+    until = state.get("takeover_until")
+    if not until:
+        return False
+    try:
+        until_dt = datetime.fromisoformat(until)
+    except ValueError:
+        return False
+    if until_dt.tzinfo is None:
+        until_dt = until_dt.replace(tzinfo=timezone.utc)
+    return _now() < until_dt
 
 
 def _load_last_activity_from_log():
     """Restore conversation state after a host restart/sleep.
 
-    _last_activity lives in memory and is lost when the free host
-    restarts, which made every patient look like a brand-new
-    conversation. The log file (incoming-messages.jsonl) survives on
-    disk, so rebuild last-activity times from the stored deliveries.
+    The log file (incoming-messages.jsonl) survives on disk, so
+    rebuild last-activity times from the stored deliveries and merge
+    them into the persisted conversation state. A sender with recent
+    activity is marked greeted=True: they are mid-conversation, so
+    the bot must NOT introduce itself again after the restart.
+    Also restores bot-sent ids and manual takeovers, so a restart
+    does not mistake the bot's own messages for manual replies, and
+    a manual takeover survives a restart (when the log survives).
     """
     try:
         with open(LOG_FILE) as f:
@@ -1396,22 +1889,29 @@ def _load_last_activity_from_log():
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         for sender, _msg_id, _text in _extract_text_messages(data):
-            with _lock:
-                if sender not in _last_activity or when > _last_activity[sender]:
-                    _last_activity[sender] = when
-        # Restore bot-sent ids and manual takeovers from the log, so a
-        # restart does not mistake the bot's own messages for manual
-        # replies, and a manual takeover survives a restart (when the
-        # log file survives on disk).
+            state = _get_state(sender)
+            if state.get("last_activity"):
+                try:
+                    prev = datetime.fromisoformat(state["last_activity"])
+                except ValueError:
+                    prev = None
+                if prev is not None and when <= prev:
+                    continue
+            state["last_activity"] = when.isoformat()
+            state["greeted"] = True
+            _set_state(sender, state)
+        # Restore bot-sent ids and manual takeovers from the log.
         reply = record.get("reply")
         if isinstance(reply, dict) and reply.get("message_id"):
             with _lock:
                 _bot_sent_ids.add(reply["message_id"])
         for customer in _extract_human_takeovers(data):
-            with _lock:
-                until = when + RESET_AFTER
-                if _human_takeover_until.get(customer) is None or until > _human_takeover_until[customer]:
-                    _human_takeover_until[customer] = until
+            state = _get_state(customer)
+            until = when + RESET_AFTER
+            prev = state.get("takeover_until")
+            if prev is None or until.isoformat() > prev:
+                state["takeover_until"] = until.isoformat()
+                _set_state(customer, state)
 
 
 def _load_manual_takeovers_from_env():
@@ -1434,8 +1934,11 @@ def _load_manual_takeovers_from_env():
             continue
         if until.tzinfo is None:
             until = until.replace(tzinfo=timezone.utc)
-        with _lock:
-            _human_takeover_until[number] = until
+        state = _get_state(number)
+        if state.get("takeover_until") is None \
+                or until.isoformat() > state["takeover_until"]:
+            state["takeover_until"] = until.isoformat()
+            _set_state(number, state)
 
 
 def _send_whatsapp(to, text):
@@ -1552,6 +2055,9 @@ def _extract_human_takeovers(data):
                     yield recipient
 
 
+_load_states()
+_load_learned_answers()
+_load_pending_approvals()
 _load_last_activity_from_log()
 _load_manual_takeovers_from_env()
 
@@ -1563,42 +2069,38 @@ def _batch_wait_seconds():
     each one separately spams them with one reply per message. Instead
     the bot collects all messages from a sender for this long after
     their last message, then sends ONE reply based on all of them.
-    Agustin, 10 December 2026: replies should arrive in about 10-15
-    seconds, so the wait is 12 seconds (was 2 minutes, which was too
-    slow and made replies arrive after the conversation had moved on).
-    Override with BATCH_WAIT_SECONDS.
+    Agustin, 10 December 2026: respond as fast as possible. The wait
+    is now 3 seconds after the last message - just enough to group
+    messages sent in one burst, and the reply goes out immediately
+    after that, with no extra delay. Override with BATCH_WAIT_SECONDS.
     """
     override = _env("BATCH_WAIT_SECONDS")
     if override:
         try:
-            return max(5.0, float(override))
+            return max(0.0, float(override))
         except ValueError:
             pass
-    return 12.0
+    return 3.0
 
 
 # Pending message batches, one per sender: {"texts": [...],
 # "is_new": bool, "entry": first delivery entry, "timer": Timer}.
 _pending_batches = {}
-# Per-sender conversation context: {"topic": treatment name or
-# "botox"/"labios", "stage": "asked"|"informed"|"priced"}. Set when a
-# treatment reply is generated, so a follow-up with no treatment
-# keyword ("¿me podrías decir el precio?", "vale", "en qué consiste?")
-# is answered in that treatment's context instead of the fallback.
-# Reset when the conversation starts fresh (24h reset).
-_sender_context = {}
 # One conversation is answered at a time: only one reply is ever sent
 # at once, so conversations never overlap or mix.
 _send_lock = threading.Lock()
 
 
 def _flush_batch(sender):
-    """Send one reply for a collected batch of messages from a sender.
+    """Send the reply for a collected batch of messages from a sender.
 
-    One conversation at a time: a global send lock makes sure the bot
-    never sends replies to two conversations at once, so each
-    conversation is answered on its own, in turn.
+    Human delay (5-12s) BEFORE sending, outside the send lock so one
+    patient's delay never blocks another conversation. The global send
+    lock then makes sure the bot never sends replies to two
+    conversations at once, so each conversation is answered on its
+    own, in turn.
     """
+    time.sleep(_human_delay_seconds())
     with _send_lock:
         _flush_batch_locked(sender)
 
@@ -1609,8 +2111,8 @@ def _flush_batch_locked(sender):
     if not batch or not batch["texts"]:
         return
     # If Agustin took over this conversation while the batch was
-    # waiting (he replied manually in the 2-minute window), do NOT
-    # send: the conversation is his for 24h.
+    # waiting (he replied manually in the window), do NOT send: the
+    # conversation is his for 24h.
     if _is_human_takeover(sender):
         entry = batch["entry"]
         reply = {
@@ -1625,24 +2127,34 @@ def _flush_batch_locked(sender):
             entry["reply"] = reply
         return
     combined = " ".join(batch["texts"])
-    # A fresh conversation (24h reset) starts with no context.
-    with _lock:
-        ctx = {} if batch["is_new"] else dict(_sender_context.get(sender, {}))
-    reply_text, new_ctx = generate_reply(
-        combined, is_new=batch["is_new"], ctx=ctx)
-    with _lock:
-        _sender_context[sender] = new_ctx
-    ok, result = _send_whatsapp(sender, reply_text)
+    # A fresh conversation (24h reset) starts with a fresh state, so
+    # the greeting goes out exactly once for it.
+    state = _fresh_state() if batch["is_new"] else _get_state(sender)
+    texts, state = generate_replies(combined, state, sender=sender)
+    state["last_activity"] = _now_iso()
+    _set_state(sender, state)
+    # Multi-topic replies: one short message per topic, in order, with
+    # a short human pause between them - never one long mixed reply.
     reply = {
         "to": sender,
-        "text": reply_text,
-        "sent": bool(ok),
+        "texts": texts,
+        "text": "\n\n".join(texts),
+        "sent": True,
         "dry_run": _env("DRY_RUN") == "1",
+        "message_ids": [],
     }
-    if ok and result:
-        reply["message_id"] = result
-    if not ok:
-        reply["error"] = result
+    for i, text in enumerate(texts):
+        if i > 0:
+            time.sleep(random.uniform(2, 4))
+        ok, result = _send_whatsapp(sender, text)
+        if ok and result:
+            reply["message_ids"].append(result)
+            with _lock:
+                _bot_sent_ids.add(result)
+        if not ok:
+            reply["sent"] = False
+            reply["error"] = result
+            break
     entry = batch["entry"]
     with _lock:
         entry.setdefault("replies", []).append(reply)
@@ -1668,15 +2180,19 @@ def _process_delivery(entry):
     Paused (Agustin, 9 December 2026): while BOT_PAUSED=1 in the
     environment, the bot stores incoming messages but sends no reply
     at all, so no patient gets an answer until the replies are
-    improved and Agustin says to resume.
+    improved and Agustin says to resume. Paused messages are NOT
+    lost: they stay visible in GET /messages with
+    needs_manual_reply, so they can be answered manually.
     """
     data = entry["delivery"]
     now = _now()
     for customer in _extract_human_takeovers(data):
+        state = _get_state(customer)
+        state["takeover_until"] = (now + RESET_AFTER).isoformat()
+        _set_state(customer, state)
+        # Cancel any reply already waiting for this customer:
+        # Agustin is handling the conversation now.
         with _lock:
-            _human_takeover_until[customer] = now + RESET_AFTER
-            # Cancel any reply already waiting for this customer:
-            # Agustin is handling the conversation now.
             batch = _pending_batches.pop(customer, None)
         if batch is not None and batch.get("timer") is not None:
             batch["timer"].cancel()
@@ -1687,12 +2203,15 @@ def _process_delivery(entry):
                     continue
                 if msg_id:
                     _seen_message_ids.add(msg_id)
-                _last_activity[sender] = now
+            state = _get_state(sender)
+            state["last_activity"] = now.isoformat()
+            _set_state(sender, state)
             reply = {
                 "to": sender,
                 "text": None,
                 "sent": False,
                 "skipped": "paused",
+                "needs_manual_reply": True,
                 "dry_run": _env("DRY_RUN") == "1",
             }
             with _lock:
@@ -1700,8 +2219,9 @@ def _process_delivery(entry):
                 entry["reply"] = reply
         return
     for customer in _extract_human_takeovers(data):
-        with _lock:
-            _human_takeover_until[customer] = now + RESET_AFTER
+        state = _get_state(customer)
+        state["takeover_until"] = (now + RESET_AFTER).isoformat()
+        _set_state(customer, state)
     for sender, msg_id, text in _extract_text_messages(data):
         with _lock:
             if msg_id and msg_id in _seen_message_ids:
@@ -1709,8 +2229,9 @@ def _process_delivery(entry):
             if msg_id:
                 _seen_message_ids.add(msg_id)
         is_new = _is_new_conversation(sender)
-        with _lock:
-            _last_activity[sender] = now
+        state = _get_state(sender)
+        state["last_activity"] = now.isoformat()
+        _set_state(sender, state)
         if _is_human_takeover(sender):
             reply = {
                 "to": sender,
@@ -1782,6 +2303,18 @@ def dispatch_get(path, query):
             pending = [d for d in _deliveries if not d["acknowledged"]]
         return 200, "application/json", json.dumps(
             {"messages": pending}, ensure_ascii=False).encode()
+    if path == "/pending-approvals":
+        # Unknown questions waiting for research + Agustin's approval.
+        # Same queue key as /messages.
+        expected = _queue_key()
+        given = query.get("key", [""])[0]
+        if not expected or given != expected:
+            return 401, "text/plain", b"unauthorized"
+        with _lock:
+            pending = [r for r in _pending_approvals
+                       if r.get("status") == "pending"]
+        return 200, "application/json", json.dumps(
+            {"pending": pending}, ensure_ascii=False).encode()
     return 404, "text/plain", b"not found"
 
 
@@ -1796,6 +2329,29 @@ def dispatch_post(path, query, raw):
         threading.Thread(
             target=_process_delivery, args=(entry,), daemon=True).start()
         return 200, "text/plain", b"EVENT_RECEIVED"
+    if path == "/approve":
+        # Approve a queued unknown question: body {"id": <int>,
+        # "reply": "<approved reply text>"}. Saves the answer
+        # permanently in learned-answers.json, sends it to the
+        # patient, and marks the record sent (or
+        # approved_send_failed when Meta refuses, e.g. the 24h
+        # window passed - then a template is needed instead).
+        expected = _queue_key()
+        given = query.get("key", [""])[0]
+        if not expected or given != expected:
+            return 401, "text/plain", b"unauthorized"
+        rec_id = data.get("id")
+        reply_text = (data.get("reply") or "").strip()
+        if not isinstance(rec_id, int) or not reply_text:
+            return 400, "application/json", json.dumps(
+                {"ok": False,
+                 "error": "need {\"id\": int, \"reply\": text}"}).encode()
+        rec = _approve_pending(rec_id, reply_text)
+        if rec is None:
+            return 404, "application/json", json.dumps(
+                {"ok": False, "error": "unknown id"}).encode()
+        return 200, "application/json", json.dumps(
+            {"ok": True, "record": rec}, ensure_ascii=False).encode()
     if path == "/ack":
         expected = _queue_key()
         given = query.get("key", [""])[0]

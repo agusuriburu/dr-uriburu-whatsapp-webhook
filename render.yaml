@@ -33,7 +33,7 @@ services:
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: ANTHROPIC_MODEL
-        value: claude-sonnet-4-5
+        value: claude-sonnet-5-5
       - key: STATE_DIR
         value: /var/data
       - key: DOCFAV_API_KEY

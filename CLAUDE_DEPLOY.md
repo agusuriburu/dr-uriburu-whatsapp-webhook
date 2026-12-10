@@ -6,7 +6,7 @@
   dependencies. `requirements.txt` is unchanged.
   - `generate_replies_claude(...)` calls the Anthropic Messages API
     (`POST /v1/messages`, model from `ANTHROPIC_MODEL`, default
-    `claude-sonnet-4-5`, timeout 20 s, `max_tokens` 600). The system
+    `claude-sonnet-5-5`, timeout 20 s, `max_tokens` 600). The system
     prompt embeds: Rumba's identity, the full open conversation,
     the Docfav patient context (name, last treatment + date, likely
     motive), the knowledge-base price table, and all of Agustin's
@@ -31,7 +31,7 @@
     `/approve`, `/resume`, batching (3 s) and the WhatsApp send code
     are all unchanged.
 - `render.yaml`: added `ANTHROPIC_API_KEY` (`sync: false`) and
-  `ANTHROPIC_MODEL` (`claude-sonnet-4-5`). No real key anywhere in
+  `ANTHROPIC_MODEL` (`claude-sonnet-5-5`). No real key anywhere in
   any file.
 
 ## What Agustin must add in Render himself (Environment tab)

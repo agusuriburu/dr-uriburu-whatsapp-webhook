@@ -152,7 +152,7 @@ Configuration (environment variables):
                               exactly as before. Never log it, never
                               put it in a file.
   ANTHROPIC_MODEL           - Claude model, default
-                              claude-sonnet-4-5.
+                              claude-sonnet-5-5.
   ANTHROPIC_BASE_URL        - Anthropic API base URL, default
                               https://api.anthropic.com (override
                               only for local testing against a stub).
@@ -2559,7 +2559,7 @@ def generate_reply(text, state=None, sender=None):
 
 CLAUDE_MSG_DELIMITER = "---MSG---"
 CLAUDE_UNKNOWN_PREFIX = "UNKNOWN:"
-CLAUDE_DEFAULT_MODEL = "claude-sonnet-4-5"
+CLAUDE_DEFAULT_MODEL = "claude-sonnet-5-5"
 CLAUDE_DEFAULT_BASE_URL = "https://api.anthropic.com"
 CLAUDE_TIMEOUT_SECONDS = 20
 

@@ -76,21 +76,65 @@ Configuration (environment variables):
                               only. Unset means a random 5 to 12
                               seconds.
 
-Reply rules:
+Reply rules (Agustin, 9 December 2026, voice simulation):
+  - TONE (Agustin, 9 December 2026): replies must understand the
+    context of the conversation and flow like a person with sales
+    skill - interested in the patient, generating interest, not
+    talking like a machine. Each reply follows the patient's rhythm:
+    answer what they actually said, keep it warm and natural, ask
+    the next question only when it follows from what they said.
+  - Each treatment is answered in its own context, never generic and
+    never mixed with another treatment. A Botox question is never
+    answered with lip hydration, and vice versa. Every reply uses
+    only that treatment's mechanism and active ingredient from the
+    PDF: toxin Azzalure relaxes muscles; hyaluronic acid Teoxane and
+    Vivacy gives volume/support/hydration; Sculptra and Julaine are
+    collagen biostimulators; polinucleótidos regenerate; Skinbooster
+    hydrates; PRP uses the patient's own blood; mesotherapy is
+    microinjections; peeling renews with acids.
+  - Investigate first: when the zone or result matters, ask the
+    specific question before giving developed info (zone, result
+    wanted, area, since when...). The first developed explanation
+    has NO price and ends "¿Quieres que te cuente más, o te paso el
+    presupuesto?" The price/budget is given only when the patient
+    asks for more info or specifically asks the price.
+  - Labios, exact flow: first reply explains the treatment and asks
+    what result they want; once they say the result, ONLY "Todo eso
+    te lo explica el doctor antes de realizar el tratamiento,
+    haciendo una valoración. ¿Te has realizado el tratamiento
+    anteriormente o sería tu primera vez?" (never mention 30
+    minutes); price asked directly gives the 290 € reply with the
+    15-20 day review.
+  - Botox zones question is exactly: "Vale, perfecto, ¿qué zonas del
+    rostro te gustaría trabajar o qué cosas te están molestando? Por
+    ejemplo: frente, entrecejo o patas de gallo." Never say
+    "arrugas" in that question.
+  - Availability flow (Agustin, 9 December 2026): when the patient
+    says which month or day they want, ask "¿Prefieres por las
+    mañanas o por las tardes?" BEFORE offering days or times. Only
+    after they pick mornings or afternoons, ask which day suits
+    them; the bot cannot check Docfav live, so once day and
+    morning/afternoon are known it passes the preference to the team
+    to confirm the slot. Never offer a specific day or time itself.
+  - Per-sender context: a price-only message ("¿me podrías decir el
+    precio por favor?") or a follow-up ("vale", "en qué consiste?")
+    is answered in the context of the treatment already discussed,
+    never with the fallback. generate_reply takes the sender's
+    context {"topic", "stage"} and returns the updated context.
   - Alarm signals, complaints, medical questions, appointment changes
     or cancellations, and requests to talk to a person are escalated:
     the bot says it passes the conversation to the team or doctor
     instead of answering, and gives the urgent message from the PDF
     when the signal is an alarm.
-  - A message mentioning a service gets that service, its price in
-    euros from the PDF, and asks for a day and time.
   - Botox prices depend on women or men and on the number of zones.
     Women are given first when the message does not say; men prices
     are noted as different.
   - A plain greeting gets the Dr. Uriburu greeting and asks which
     treatment the patient is interested in.
-  - Anything else gets a reply saying the clinic will confirm it,
-    and asks which treatment, day and time, without inventing a price.
+  - Anything else gets "¿Por qué tratamiento preguntas?" Never say
+    "Te confirmo eso con la clínica y te digo". Never ask for a
+    day/time except when the patient asks availability or shows
+    interest in booking a valoración.
   - Replies are short, 2 to 4 lines, in Spanish, always as
     Dr. Uriburu.
 """
@@ -122,117 +166,442 @@ SERVICES = [
     {
         "name": "Sculptra (glúteos)",
         "keywords": ["sculptra gluteos", "gluteos"],
-        "reply": "Sculptra en glúteos cuesta 760 € por sesión, siempre con 2 viales.",
+        "ask": None,
+        "info": (
+            "Sculptra es un bioestimulador de colágeno: no rellena al momento, "
+            "sino que hace que tu piel produzca su propio colágeno. En los "
+            "glúteos mejora la firmeza y la calidad de la piel de forma "
+            "gradual y natural. El resultado se va notando desde las 4-6 "
+            "semanas y llega a su máximo hacia los 3-6 meses."
+        ),
+        "price": (
+            "En glúteos, Sculptra cuesta 760 € por sesión, siempre con "
+            "2 viales por sesión."
+        ),
     },
     {
         "name": "Mesoterapia capilar",
         "keywords": ["mesoterapia capilar", "mesoterapia pelo", "mesoterapia cabello"],
-        "reply": "La mesoterapia capilar ayuda a frenar la caída y a estimular el crecimiento. La sesión cuesta 180 €, el pack de 6, 840 €, y el de 12, 1.440 €. ¿Desde cuándo notas la caída?",
+        "ask": "¿Desde cuándo notas la caída?",
+        "info": (
+            "La mesoterapia capilar son microinyecciones en el cuero "
+            "cabelludo para frenar la caída y estimular el crecimiento del "
+            "cabello. En cada sesión el doctor formula la medicación según "
+            "tu caso, después de valorar la causa de la caída. Se suelen "
+            "hacer entre 6 y 12 sesiones."
+        ),
+        "price": (
+            "La mesoterapia capilar cuesta 180 € la sesión individual, "
+            "840 € el pack de 6 y 1.440 € el pack de 12."
+        ),
     },
     {
         "name": "PRP capilar",
         "keywords": ["prp capilar", "plasma capilar"],
-        "reply": "El PRP capilar cuesta 140 € por sesión en pack de 6 o 12. ¿Desde cuándo notas la caída?",
+        "ask": "¿Desde cuándo notas la caída?",
+        "info": (
+            "El PRP capilar usa tu propia sangre: se procesa para obtener "
+            "el plasma rico en plaquetas, con tus propios factores de "
+            "crecimiento, y se aplica con microinyecciones en el cuero "
+            "cabelludo para estimular la reparación y el crecimiento del "
+            "cabello. Como se usa material tuyo, el riesgo de alergia es "
+            "muy bajo. Antes hay que valorar la causa de la caída."
+        ),
+        "price": (
+            "El PRP capilar cuesta 140 € por sesión, en packs de 6 o 12 "
+            "sesiones, una al mes."
+        ),
     },
     {
         "name": "Skinbooster",
         "keywords": ["skinbooster", "hidratacion profunda", "hidratacion con hialuronico", "glow", "piel de cristal"],
-        "reply": "El Skinbooster hidrata tu piel desde dentro y mejora su luminosidad y textura, sin cambiar tus rasgos. Cuesta 290 € por sesión.",
+        "ask": (
+            "¿Qué es lo que más notas en tu piel últimamente? ¿Falta de "
+            "hidratación, de luminosidad, o algo de textura?"
+        ),
+        "info": (
+            "El Skinbooster es un tratamiento con ácido hialurónico que "
+            "hidrata la piel desde dentro y mejora su luminosidad, "
+            "elasticidad y textura, sin aportar volumen ni cambiar tus "
+            "rasgos. Se hace con pequeñas microinyecciones en rostro, "
+            "cuello, escote o manos, y no necesita recuperación. Los "
+            "resultados se notan desde los primeros días y siguen "
+            "mejorando las semanas siguientes."
+        ),
+        "price": (
+            "El Skinbooster cuesta 290 € por sesión. Normalmente se hace "
+            "1 sesión, con mantenimiento cada 4-6 meses."
+        ),
     },
     {
         "name": "Polinucleótidos",
         "keywords": ["polinucleotidos", "polinucleotido", "adn de salmon", "piel jugosa", "bioestimulacion de ojeras"],
-        "reply": "Los polinucleótidos regeneran tu piel desde dentro, de forma progresiva y natural. La sesión cuesta 330 € y el pack de 3, 900 €, con un Skinbooster de regalo.",
+        "ask": "¿Es para el rostro, el contorno de ojos o el cuello?",
+        "info": (
+            "Los polinucleótidos son fragmentos de ADN purificados que "
+            "ayudan a regenerar la piel desde el interior. Mejoran su "
+            "calidad, hidratación, elasticidad y luminosidad de forma "
+            "progresiva y natural, sin modificar tus rasgos. Se aplican "
+            "con microinyecciones y el efecto se nota más a partir de la "
+            "segunda sesión. Si tienes alergia al pescado, coméntaselo "
+            "al doctor en la valoración."
+        ),
+        "price": (
+            "Los polinucleótidos cuestan 330 € la sesión individual y "
+            "300 € por sesión en pack. El pack de 3 son 900 € e incluye "
+            "1 Skinbooster de regalo. Lo habitual es un pack de 3 "
+            "sesiones, una al mes."
+        ),
     },
     {
         "name": "Sculptra",
         "keywords": ["sculptra", "bioestimulador", "acido poli l lactico", "lifting sin cirugia"],
-        "reply": "Sculptra estimula tu propio colágeno para mejorar la firmeza de forma progresiva. La sesión cuesta 450 €, el pack de 2, 860 €, y el de 3, 1.200 €.",
+        "ask": "¿Qué es lo que más notas, flacidez o pérdida de volumen?",
+        "info": (
+            "Sculptra es un bioestimulador de colágeno con ácido "
+            "poli-L-láctico: no rellena al momento, sino que hace que tu "
+            "piel produzca su propio colágeno. Consigue un rejuvenecimiento "
+            "progresivo, más elasticidad y un aspecto más firme, sobre todo "
+            "en el tercio medio e inferior de la cara y en el contorno. "
+            "Los efectos empiezan a notarse a las 4-6 semanas, llegan a su "
+            "máximo hacia los 3-6 meses y pueden mantenerse unos 2 años. "
+            "Después es muy importante hacer el masaje con la pauta 5-5-5: "
+            "5 minutos, 5 veces al día, durante 5 días."
+        ),
+        "price": (
+            "Sculptra cuesta 450 € la sesión, 860 € el pack de 2 y "
+            "1.200 € el pack de 3, con las revisiones incluidas. Se "
+            "suelen hacer 2 o 3 sesiones separadas 6-8 semanas."
+        ),
     },
     {
         "name": "Julaine",
         "keywords": ["julaine", "julaine"],
-        "reply": "Julaine estimula tu propio colágeno y no necesita masaje después. La sesión cuesta 650 €.",
+        "ask": "¿Qué es lo que más te gustaría mejorar, la firmeza o la flacidez?",
+        "info": (
+            "Julaine es un bioestimulador de colágeno: igual que Sculptra, "
+            "hace que tu piel produzca su propio colágeno para mejorar la "
+            "firmeza, la flacidez y la calidad de la piel de forma "
+            "progresiva. Es una molécula más nueva, muy bien tolerada, y "
+            "no necesita masaje después. El resultado se ve a partir de "
+            "los 3 meses, a medida que tu piel produce colágeno nuevo."
+        ),
+        "price": (
+            "Julaine cuesta 650 € por sesión. Se suelen hacer 1 o 2 "
+            "sesiones, según tu piel y lo que quieras conseguir."
+        ),
     },
     {
         "name": "Mesoterapia",
         "keywords": ["mesoterapia", "vitaminas en la cara", "coctel de vitaminas", "celulitis"],
-        "reply": "La mesoterapia consiste en microinyecciones de vitaminas y ácido hialurónico. Cuesta 150 € por sesión y se suelen hacer entre 3 y 5. ¿Te interesa para la cara o para el cuerpo?",
+        "ask": "¿Te interesa para la cara o para el cuerpo?",
+        "info": (
+            "La mesoterapia consiste en microinyecciones de vitaminas, "
+            "minerales, aminoácidos y ácido hialurónico directamente en "
+            "la piel. Los principios activos se eligen según tu objetivo. "
+            "En la cara hidrata y nutre en profundidad, mejora la "
+            "luminosidad, la firmeza y la textura. En el cuerpo mejora la "
+            "firmeza y la elasticidad, y ayuda con la celulitis "
+            "localizada. No es un tratamiento para perder peso."
+        ),
+        "price": (
+            "La mesoterapia facial y la corporal cuestan 150 € por "
+            "sesión y se suelen hacer entre 3 y 5 sesiones, según el "
+            "objetivo."
+        ),
     },
     {
         "name": "Peeling",
         "keywords": ["peeling", "peeling quimico", "exfoliacion", "melasma", "rosacea"],
-        "reply": "El peeling renueva tu piel y ayuda a atenuar manchas e imperfecciones. Cuesta 95 € por sesión.",
+        "ask": (
+            "¿Qué te gustaría mejorar con el peeling, las manchas, la "
+            "textura o el tono de la piel?"
+        ),
+        "info": (
+            "El peeling consiste en aplicar ácidos sobre la piel para "
+            "exfoliarla y renovarla. Ayuda a atenuar manchas, líneas "
+            "finas e imperfecciones y a unificar el tono. Tenemos "
+            "distintos peelings según el objetivo: para rosácea, para "
+            "manchas de melasma o para renovar la piel. Después puede "
+            "haber enrojecimiento, tirantez y descamación fina unos días, "
+            "y la protección solar alta es obligatoria."
+        ),
+        "price": (
+            "El peeling cuesta 95 € por sesión, en todos los tipos, y "
+            "el número de sesiones se define en la consulta."
+        ),
     },
     {
         "name": "PRP",
         "keywords": ["prp", "plasma rico en plaquetas", "plasma", "vampire facial"],
-        "reply": "El PRP usa tu propia sangre para regenerar tu piel. La sesión cuesta 250 € y el pack de 3, 600 €. ¿Lo quieres para la piel o para el cabello?",
+        "ask": "¿Lo quieres para la piel o para el cabello?",
+        "info": (
+            "El PRP es un tratamiento regenerativo que usa tu propia "
+            "sangre: se procesa para obtener el plasma rico en plaquetas, "
+            "con tus propios factores de crecimiento, y se aplica con "
+            "microinyecciones. Estimula el colágeno y la elastina, y "
+            "mejora la firmeza, la luminosidad y la textura de la piel. "
+            "En piel se usa en rostro, cuello y escote. Como se usa "
+            "material tuyo, el riesgo de alergia es muy bajo. No hace "
+            "falta ninguna preparación previa."
+        ),
+        "price": (
+            "El PRP facial cuesta 250 € por sesión y 600 € el pack de 3. "
+            "Se suele hacer un pack de 3 sesiones, una al mes."
+        ),
     },
     {
         "name": "Labios",
         "keywords": ["labios", "relleno de labios", "aumento de labios", "russian lips"],
-        "reply": "Los labios con ácido hialurónico hidratan y definen sin perder naturalidad. Cuestan 290 €. ¿Qué te gustaría mejorar de tus labios?",
+        "ask": (
+            "Para labios, te explico cómo es el tratamiento y según qué "
+            "resultados quieras buscar, te cuento un poco qué producto "
+            "utilizaríamos. ¿Qué resultado buscas en tus labios? ¿Buscas "
+            "más hidratación, o darles un poco más de altura y volumen?"
+        ),
+        "info": (
+            "Los labios se trabajan con ácido hialurónico de las marcas "
+            "Teoxane y Vivacy, para hidratar, definir el contorno, "
+            "corregir pequeñas asimetrías y aportar un poco de volumen "
+            "sin perder naturalidad, siempre respetando tus proporciones. "
+            "El resultado se ve al momento y suele durar entre 9 y 12 "
+            "meses."
+        ),
+        "price": (
+            "El tratamiento tiene un valor de 290 euros e incluye una "
+            "cita de revisión a los 15 o 20 días, en la cual si el labio "
+            "lo permite podemos colocar más."
+        ),
     },
     {
         "name": "Rinomodelación",
         "keywords": ["rinomodelacion", "nariz sin cirugia", "rinoplastia sin cirugia", "caballete", "giba"],
-        "reply": "La rinomodelación mejora la forma de tu nariz sin cirugía. Cuesta 320 €.",
+        "ask": (
+            "¿Qué es lo que te gustaría mejorar de tu nariz, el "
+            "caballete, la punta o la simetría?"
+        ),
+        "info": (
+            "La rinomodelación es un tratamiento sin cirugía con ácido "
+            "hialurónico que mejora la forma y la armonía de la nariz: "
+            "disimula un pequeño caballete, corrige asimetrías o da "
+            "definición, con un resultado natural y equilibrado. No "
+            "reduce el tamaño de la nariz: añade producto en puntos "
+            "concretos para que el perfil se vea más recto y armónico. "
+            "Se hace en consulta y casi no requiere recuperación."
+        ),
+        "price": (
+            "La rinomodelación cuesta 320 € e incluye la valoración, el "
+            "procedimiento y una revisión a los 15-20 días. También "
+            "incluye un retoque sin coste a los 3 meses, si el doctor lo "
+            "ve necesario. Dura como mínimo 12 meses y suele durar más."
+        ),
     },
     {
         "name": "Ojeras",
         "keywords": ["ojeras", "relleno de ojeras", "ojera hundida", "surco lagrimal", "valle de lagrimas"],
-        "reply": "El relleno de ojeras recupera el volumen y te da un aspecto más descansado. Cuesta 320 €. ¿Tu ojera es más hundida, oscura o con bolsa?",
+        "ask": "¿La tuya es más hundida, oscura o con bolsa?",
+        "info": (
+            "El relleno de ojeras con ácido hialurónico está indicado "
+            "sobre todo cuando la ojera está hundida: recupera el volumen "
+            "perdido, hidrata y da un aspecto más descansado. Si predomina "
+            "la pigmentación o las bolsas, el tratamiento puede ser otro, "
+            "por eso antes valoramos la zona. El resultado se ve desde el "
+            "primer momento."
+        ),
+        "price": (
+            "El relleno de ojeras cuesta 320 € y dura como mínimo unos "
+            "12 meses."
+        ),
     },
     {
         "name": "Pómulos, mentón y mandíbula",
         "keywords": ["pomulos", "menton", "mandibula", "arco mandibular", "jawline", "barbilla", "mejillas", "malar"],
-        "reply": "Con ácido hialurónico se pueden realzar pómulos, mentón o mandíbula. Cuesta 290 € por vial y la cantidad se decide en la valoración. ¿Qué zona te gustaría mejorar?",
+        "ask": "¿Qué zona te gustaría mejorar, los pómulos, el mentón o la mandíbula?",
+        "info": (
+            "Con ácido hialurónico se pueden realzar pómulos, mentón o "
+            "mandíbula para mejorar las proporciones del rostro, dar "
+            "estructura y definición. Los pómulos dan soporte al tercio "
+            "medio, levantan y suavizan el surco nasogeniano. El mentón "
+            "proyecta el perfil y equilibra nariz y labios. La mandíbula "
+            "define el contorno. El resultado se ve al momento."
+        ),
+        "price": (
+            "Pómulos, mentón o mandíbula cuestan 290 € por vial; la "
+            "cantidad se decide en la valoración. Suele durar como "
+            "mínimo 12 meses, y habitualmente se usa 1 o 2 viales por "
+            "zona."
+        ),
     },
     {
         "name": "Surco nasogeniano",
         "keywords": ["surco nasogeniano", "bigote chino"],
-        "reply": "El surco se trata desde el pómulo y las zonas de soporte, desde 290 €.",
+        "ask": None,
+        "info": (
+            "El surco nasogeniano normalmente no se rellena directamente. "
+            "Se trata en zonas estratégicas como el pómulo y la base de "
+            "la nariz, devolviendo volumen y soporte, y así el surco se "
+            "atenúa de forma natural. Si solo se rellenara la línea, el "
+            "resultado podría verse pesado; tratar la causa da un "
+            "resultado más armónico."
+        ),
+        "price": (
+            "El surco nasogeniano se trata desde 290 €, por 1 vial, y "
+            "la cantidad se decide en la consulta."
+        ),
     },
     {
         "name": "Fosa temporal",
         "keywords": ["fosa temporal", "sienes", "sien hundida"],
-        "reply": "En las sienes se infiltra ácido hialurónico para recuperar el volumen. Cuesta 290 € por vial.",
+        "ask": None,
+        "info": (
+            "En las sienes se infiltra ácido hialurónico para recuperar "
+            "el volumen perdido, suavizar hundimientos y mejorar el "
+            "contorno lateral de la cara."
+        ),
+        "price": (
+            "La fosa temporal cuesta 290 € por vial. Normalmente se usan "
+            "1 o 2 viales y el coste exacto se define en la valoración."
+        ),
     },
     {
         "name": "Armonización facial",
         "keywords": ["armonizacion facial", "full face", "rejuvenecimiento completo", "tratamiento integral"],
-        "reply": "La armonización facial equilibra tu rostro en conjunto, de forma personalizada. Empieza desde 580 € (2 viales).",
+        "ask": "¿Qué es lo que más te gustaría cambiar en tu rostro?",
+        "info": (
+            "La armonización facial equilibra y mejora el rostro en "
+            "conjunto (pómulos, mentón, mandíbula, nariz, labios...), "
+            "siempre de forma personalizada. La idea es que te veas más "
+            "descansada/o y armónica/o, sin cambiar tu cara. En la "
+            "valoración el doctor estudia tu caso y te da un presupuesto "
+            "cerrado. A veces se hace en una sesión y otras se reparte "
+            "en 2 o más sesiones."
+        ),
+        "price": (
+            "La armonización facial empieza desde 580 €, por 2 viales de "
+            "ácido hialurónico, y varía según lo que necesites. A veces "
+            "se combina con toxina o bioestimuladores."
+        ),
+    },
+    {
+        "name": "Rejuvenecimiento facial",
+        "keywords": ["rejuvenecer", "quitarme anos", "verme mas fresca", "rejuvenecimiento"],
+        "ask": "¿Qué es lo que más te gustaría cambiar?",
+        "info": (
+            "Para rejuvenecer el rostro de forma natural solemos combinar "
+            "tratamientos según lo que necesite cada persona: ácido "
+            "hialurónico para recuperar volumen, toxina botulínica para "
+            "suavizar las arrugas de expresión, y Sculptra, Julaine o "
+            "polinucleótidos para mejorar la calidad y la firmeza de la "
+            "piel."
+        ),
+        "price": (
+            "El precio depende de la combinación que necesites, y el "
+            "doctor te da el presupuesto cerrado en la valoración, que "
+            "es gratuita."
+        ),
     },
     {
         "name": "Sonrisa gingival",
         "keywords": ["sonrisa gingival", "se me ve mucha encia", "sonrisa de encia"],
-        "reply": "La sonrisa gingival se puede tratar con toxina, con labios o con ambos. Con toxina tiene el precio de 1 zona, con labios 290 € y combinado 390 €. El doctor decide la mejor técnica en la valoración.",
+        "ask": None,
+        "info": (
+            "La sonrisa gingival se puede tratar con toxina botulínica, "
+            "que relaja el músculo que levanta el labio al sonreír, con "
+            "ácido hialurónico en los labios, o combinando ambos. El "
+            "doctor decide la mejor técnica en la valoración."
+        ),
+        "price": (
+            "Con toxina tiene el precio de 1 zona: 220 € en mujeres y "
+            "250 € en hombres. Con labios, 290 €. Y combinado, 290 € de "
+            "labios más 100 € de toxina."
+        ),
     },
     {
         "name": "Bruxismo",
         "keywords": ["bruxismo", "apretar los dientes", "rechinar", "masetero", "dolor de mandibula"],
-        "reply": "Para el bruxismo aplicamos toxina en los maseteros. Cuesta 350 € e incluye una revisión a los 15–20 días.",
+        "ask": (
+            "¿Qué es lo que más notas, dolor o tensión en la mandíbula, "
+            "o que aprietas los dientes por la noche?"
+        ),
+        "info": (
+            "Para el bruxismo aplicamos toxina botulínica en los "
+            "maseteros, los músculos que aprietan la mandíbula. Al "
+            "relajarlos disminuye la tensión, el dolor y el desgaste "
+            "dental, y además suele afinar el contorno de la cara. La "
+            "tensión baja a los pocos días y el efecto completo llega a "
+            "las 2-3 semanas. No sustituye a la férula: suele ser un "
+            "complemento."
+        ),
+        "price": (
+            "El bruxismo cuesta 350 € e incluye una revisión a los "
+            "15-20 días. Suele durar unos 4-6 meses."
+        ),
     },
     {
         "name": "Trapecios",
         "keywords": ["trapecios", "cervical", "barbie botox", "tension en los hombros"],
-        "reply": "Los trapecios cuestan 350 € con 1 vial o 600 € con 2.",
+        "ask": (
+            "¿La tensión la notas más en los trapecios, en el cuello o "
+            "en los hombros?"
+        ),
+        "info": (
+            "Aplicamos toxina botulínica en trapecios y zona cervical "
+            "cuando hay tensión o contracturas. Relaja la musculatura y "
+            "ayuda a reducir el dolor y la tensión acumulada. No "
+            "sustituye otras medidas como la rehabilitación, la "
+            "fisioterapia o la corrección postural, y no siempre está "
+            "indicado, por eso la valoración previa es fundamental."
+        ),
+        "price": (
+            "Trapecios y cervical cuestan 350 € con 1 vial o 600 € con "
+            "2 viales, e incluyen una revisión a los 15-20 días."
+        ),
     },
     {
         "name": "Hiperhidrosis",
         "keywords": ["hiperhidrosis", "sudoracion excesiva", "sudor en axilas", "manos que sudan", "sudor en los pies"],
-        "reply": "La toxina es muy eficaz para reducir el exceso de sudoración. Cada vial cuesta 350 € y el doctor decide cuántos hacen falta. ¿En qué zona te ocurre?",
+        "ask": "¿En qué zona te ocurre, en las axilas, en las manos o en los pies?",
+        "info": (
+            "La toxina botulínica es muy eficaz para reducir el exceso "
+            "de sudoración. Tratamos axilas, manos y pies."
+        ),
+        "price": (
+            "La hiperhidrosis cuesta 350 € por vial. Según el caso se "
+            "usa 1 vial para ambos lados o 1 para cada lado, y el doctor "
+            "lo decide en la valoración."
+        ),
     },
     {
         "name": "Valoración",
         "keywords": ["valoracion", "valoracion presencial", "cita de valoracion", "consulta de valoracion"],
-        "reply": "La valoración con el doctor es gratuita y dura unos 30 minutos. Para confirmarla te pedimos una reserva de 30 €, que se te devuelve al asistir o se descuenta del tratamiento. ¿Qué día y a qué hora te viene bien?",
+        "ask": None,
+        "info": (
+            "La valoración con el doctor es gratuita: estudia tu caso, "
+            "te explica las opciones y resuelve todas tus dudas. Si "
+            "decides hacerte el tratamiento, normalmente puedes hacerlo "
+            "ese mismo día; si prefieres pensarlo, haces solo la "
+            "valoración y decides con calma. ¿Te busco un hueco? ¿Te "
+            "viene mejor por la mañana o por la tarde?"
+        ),
+        "price": (
+            "La valoración es gratuita. Para confirmarla te pedimos una "
+            "reserva de 30 €: se te devuelve cuando vienes si no te "
+            "realizas nada, y se descuenta del tratamiento si decides "
+            "hacerlo. Se paga por enlace de pago o Bizum."
+        ),
     },
     {
         "name": "Revisión",
         "keywords": ["revision de tratamiento", "revision"],
-        "reply": "La revisión a los 15–20 días está incluida, con retoque sin coste si hace falta. ¿Qué día te viene bien?",
+        "ask": None,
+        "info": (
+            "La revisión a los 15-20 días está incluida, con retoque sin "
+            "coste si hace falta. ¿Qué día te viene bien?"
+        ),
+        "price": (
+            "La revisión a los 15-20 días está incluida en el precio del "
+            "tratamiento, con retoque sin coste si hace falta."
+        ),
     },
 ]
 
@@ -346,43 +715,95 @@ def _zone_count(norm):
     return None
 
 
+def _asks_duration(norm):
+    """True when the patient asks how long the result lasts.
+
+    Must be checked BEFORE _wants_price_or_more_info: "¿cuánto dura?"
+    contains "cuanto" and would otherwise be misread as a price
+    question.
+    """
+    return _contains_any(norm, ("cuanto dura", "cuanto tiempo dura",
+                                "cuanto me dura", "duracion", "dura el efecto"))
+
+
+LABIOS_DURATION_REPLY = (
+    "Como poco dura doce meses. Es normal que sientas que a partir del "
+    "mes ocho aproximadamente baje un poquitito, pero es únicamente "
+    "como se acomoda el ácido, y puede pasar un año o año y medio y "
+    "aún hay producto."
+)
+
+# A patient saying the treatment suits them / they like it.
+_APPROVAL_WORDS = (
+    "me cuadra", "me gusta", "me encanta", "me parece bien",
+    "perfecto", "genial", "me convence", "suena bien", "me alegra",
+    "vale", "ok", "de acuerdo", "me parece perfecto",
+)
+
+
 def _labios_reply(norm):
     """Labios: first ask what result the patient wants in their lips.
 
-    Agustin: when the patient says they want to work on a zone, ask
-    questions first. For lips: do they want more hydration, or a bit
-    more height and volume? Only once they say what they want, give
-    the developed info and the price. Do not give the price yet
-    when they have only said 'labios'.
+    Agustin (voice simulation, 9 December 2026): never mention prices
+    in the first replies, and never say "te paso el precio solo si me
+    lo pides". First reply: explain the treatment and, according to
+    the result they want, tell them what product would be used.
+    Once they say the result they want (e.g. hydration without
+    volume, very natural): do NOT add extra explanation - only say
+    the doctor explains it all before the treatment, in a valoración.
+    Do NOT mention the 30 minutes. Then ask: "¿Te has realizado el
+    tratamiento anteriormente o sería tu primera vez?"
+    The price is given only when the patient asks for it directly:
+    290 euros, including a review at 15-20 days, and if the lip
+    allows it, more can be placed then.
+
+    Second simulation (9 December 2026): patient wants a bit of
+    volume, natural, no "boca de pato" - name the product: RHA 3 de
+    Teoxane, which hydrates and gives a soft shape while keeping the
+    lip's movement. Stay ONLY on the lip after that: do NOT add the
+    valoración sentence after naming the product, and do NOT say
+    "vemos cuándo puedes venir". Duration uses Agustin's wording
+    (LABIOS_DURATION_REPLY).
     """
-    # If she asks specifically for the price, give it (with the info).
+    # Duration is asked about, not the price: "¿cuánto dura?" contains
+    # "cuanto" and must not fall through to the price reply.
+    if _asks_duration(norm):
+        return LABIOS_DURATION_REPLY
+    # If she asks specifically for the price, give it directly.
     if _wants_price_or_more_info(norm):
         return (
-            "Perfecto. Con ácido hialurónico se pueden hidratar, definir el "
-            "contorno, corregir pequeñas asimetrías y aportar un poco de "
-            "volumen de forma natural. El precio es de 290 € e incluye la "
-            "valoración, la aplicación y una revisión a los 15-20 días con "
-            "retoque sin coste si hace falta. El resultado se ve al momento y "
-            "suele durar entre 9 y 12 meses."
+            "El tratamiento tiene un valor de 290 euros e incluye una "
+            "cita de revisión a los 15 o 20 días, en la cual si el labio "
+            "lo permite podemos colocar más."
         )
     wants_result = _contains_any(norm, (
         "hidrat", "volumen", "altura", "definir", "contorno",
         "asimetr", "perfil", "grueso", "gruesa", "fino", "fina",
-        "natural", "russian",
+        "natural", "russian", "boca de pato", "exagerado",
     ))
     if not wants_result:
         return (
-            "Claro, los labios se trabajan con ácido hialurónico, "
-            "siempre respetando tus proporciones y sin perder naturalidad. "
-            "¿Qué resultado buscas en tus labios? ¿Buscas más hidratación, "
-            "o darles un poco más de altura y volumen?"
+            "Para labios, te explico cómo es el tratamiento y según qué "
+            "resultados quieras buscar, te cuento un poco qué producto "
+            "utilizaríamos. ¿Qué resultado buscas en tus labios? ¿Buscas "
+            "más hidratación, o darles un poco más de altura y volumen?"
+        )
+    sin_idx = norm.find("sin")
+    vol_idx = norm.find("volumen")
+    no_volume = (sin_idx != -1 and vol_idx != -1 and sin_idx < vol_idx)
+    if not no_volume and "volumen" in norm:
+        # A bit of volume, natural, no "boca de pato": name the product
+        # and stay only on the lip - no valoración sentence, no booking
+        # line after it.
+        return (
+            "Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
+            "suave, manteniendo el movimiento del labio, sin que quede "
+            "exagerado ni con efecto boca de pato."
         )
     return (
-        "Perfecto. Con ácido hialurónico se pueden hidratar, definir el "
-        "contorno, corregir pequeñas asimetrías y aportar un poco de "
-        "volumen de forma natural. El resultado se ve al momento y suele "
-        "durar entre 9 y 12 meses. ¿Quieres que te cuente más, o te paso "
-        "el presupuesto?"
+        "Todo eso te lo explica el doctor antes de realizar el "
+        "tratamiento, haciendo una valoración. ¿Te has realizado el "
+        "tratamiento anteriormente o sería tu primera vez?"
     )
 
 
@@ -390,9 +811,12 @@ def _wants_price_or_more_info(norm):
     """True when the patient asks for more info or specifically for the price.
 
     The price is only sent then, never in the first explanation.
+    NOTE: "vale" is NOT a price question - it is just an
+    acknowledgement ("vale" alone used to trigger the price by
+    mistake, because it was in this list).
     """
     if _contains_any(norm, ("precio", "cuesta", "cuestan", "cuanto",
-                            "presupuesto", "vale", "coste", "cobran")):
+                            "presupuesto", "coste", "cobran")):
         return True
     return any(p in norm for p in (
         "mas informacion", "mas info", "cuentame mas", "me interesa",
@@ -427,7 +851,38 @@ def _botox_prices(male, female):
     )
 
 
+def _botox_explanation(norm):
+    """Developed toxin explanation for the named zone(s), no price.
+
+    Only about botulinum toxin (Azzalure) relaxing the expression
+    muscles - never about lips, hydration or any other treatment.
+    """
+    named = _named_zones(norm)
+    if len(named) == 1:
+        intro = ("Te cuento un poco cómo funciona para las arrugas de %s. " % named[0])
+    else:
+        intro = "Te cuento un poco cómo funciona. "
+    return (
+        intro +
+        "La toxina botulínica relaja de forma selectiva los músculos "
+        "que forman las arrugas de expresión, o sea, los que se mueven "
+        "cuando gesticulas, sonríes o frunces el ceño. Al relajarlos, "
+        "las líneas que ya tienes se suavizan y además ayuda a que no "
+        "se marquen más con el tiempo. El resultado es natural, sin "
+        "perder expresividad, no te quedas con la cara rígida. "
+        "Se empieza a notar entre los 3 y 7 días, llega a su máximo "
+        "hacia los 15 días y suele durar 4-6 meses. Es una sesión de "
+        "unos 15-20 minutos, con unos pinchazos muy finos, y se vuelve "
+        "a la rutina al momento. Incluye una revisión a los 15-20 días "
+        "con retoque sin coste si hace falta."
+    )
+
+
 def _botox_reply(norm, is_new):
+    # Duration question ("¿cuánto dura?") is not a price question.
+    if _asks_duration(norm):
+        return _botox_explanation(norm) + (
+            " ¿Quieres que te cuente más, o te paso el presupuesto?")
     zones = _zone_count(norm)
     male = _is_male(norm)
     female = _is_female(norm)
@@ -436,41 +891,221 @@ def _botox_reply(norm, is_new):
     # pure-greeting branch of generate_reply, once per fresh conversation.
     # Agustin's zone convention: 1 zone = patas de gallo,
     # 2 zones = entrecejo y frente, 3 zones = entrecejo, frente y patas de gallo.
-    zone_names = {1: "patas de gallo", 2: "entrecejo y frente",
-                  3: "entrecejo, frente y patas de gallo"}
     if zones is not None:
         # Developed, human explanation, WITHOUT the price yet.
         # Agustin: the price is only sent when the patient asks for more
         # information or specifically asks for the price.
-        named = _named_zones(norm)
-        if len(named) == 1:
-            intro = ("Te cuento un poco cómo funciona para las arrugas de %s. " % named[0])
-        else:
-            intro = "Te cuento un poco cómo funciona. "
-        body = (
-            intro +
-            "La toxina botulínica relaja de forma selectiva los músculos "
-            "que forman las arrugas de expresión, o sea, los que se mueven "
-            "cuando gesticulas, sonríes o frunces el ceño. Al relajarlos, "
-            "las líneas que ya tienes se suavizan y además ayuda a que no "
-            "se marquen más con el tiempo. El resultado es natural, sin "
-            "perder expresividad, no te quedas con la cara rígida. "
-            "Se empieza a notar entre los 3 y 7 días, llega a su máximo "
-            "hacia los 15 días y suele durar 4-6 meses. Es una sesión de "
-            "unos 15-20 minutos, con unos pinchazos muy finos, y se vuelve "
-            "a la rutina al momento. Incluye una revisión a los 15-20 días "
-            "con retoque sin coste si hace falta."
-        )
+        body = _botox_explanation(norm)
         if _wants_price_or_more_info(norm):
             return body + " " + _botox_prices(male, female)
         return body + " ¿Quieres que te cuente más, o te paso el presupuesto?"
     # Patient wants to treat wrinkles but has not said which zones yet:
     # ask which zones of the face first, each zone is handled differently.
-    # Do not give the price list yet.
+    # Do not give the price list yet. Agustin (voice simulation, 9 Dec
+    # 2026): do NOT say "arrugas" here - ask what zones of the face
+    # they would like to work on, or what is bothering them.
     return (
-        "Vale, perfecto, ¿arrugas en qué zonas del rostro deseas trabajar? "
-        "Por ejemplo: frente, entrecejo o patas de gallo."
+        "Vale, perfecto, ¿qué zonas del rostro te gustaría trabajar o "
+        "qué cosas te están molestando? Por ejemplo: frente, entrecejo "
+        "o patas de gallo."
     )
+
+
+def _service_reply(norm, service, ctx):
+    """Reply for one SERVICES entry, in that treatment's own context.
+
+    Investigate first: if the entry has an "ask" question and the
+    patient has not answered it yet (stage "asked" not set), ask it
+    and record the topic/stage. Once the patient answers (stage
+    "asked"), give the developed info without price. Once informed,
+    a price question gives only that treatment's price; "en qué
+    consiste?" repeats the info; a bare acknowledgement offers the
+    valoración. Never mentions another treatment's mechanism or price.
+    Returns (reply_text, new_ctx).
+    """
+    topic = service["name"]
+    stage = ctx.get("stage") if ctx.get("topic") == topic else None
+    # Duration is asked about, not the price.
+    if stage is not None and _asks_duration(norm):
+        return (service["info"] + " ¿Quieres que te cuente más, o te "
+                "paso el presupuesto?",
+                {"topic": topic, "stage": "informed"})
+    # Price only once this treatment is already the topic (the patient
+    # was asked a question or already got the info). A first message
+    # like "me interesa sculptra" names the treatment, it does not
+    # ask for the price: investigate first.
+    if stage is not None and _wants_price_or_more_info(norm):
+        return service["price"], {"topic": topic, "stage": "priced"}
+    if stage == "asked":
+        # Patient answered the investigate-first question: developed
+        # info, no price yet.
+        return (service["info"] + " ¿Quieres que te cuente más, o te "
+                "paso el presupuesto?",
+                {"topic": topic, "stage": "informed"})
+    if stage == "informed":
+        part = _part_of_day(norm)
+        if part:
+            # Patient answered the mornings/afternoons question: ask
+            # which day suits them (Agustin: mornings/afternoons
+            # before offering days/times).
+            return ("Perfecto. ¿Qué día te vendría bien?",
+                    {"topic": "reserva", "stage": "day", "part": part})
+        if _contains_any(norm, ("en que consiste", "como funciona",
+                                "en que se diferencia", "que es")):
+            return (service["info"] + " ¿Quieres que te cuente más, o te "
+                    "paso el presupuesto?",
+                    {"topic": topic, "stage": "informed"})
+        # Bare acknowledgement after the info: interest shown, offer
+        # the valoración (PDF wording), do not repeat the info.
+        return (
+            "Perfecto, si quieres te busco un hueco para la valoración "
+            "con el doctor, que es gratuita. ¿Te viene mejor por la "
+            "mañana o por la tarde?",
+            {"topic": topic, "stage": "informed"},
+        )
+    if service.get("ask"):
+        return service["ask"], {"topic": topic, "stage": "asked"}
+    return (service["info"] + " ¿Quieres que te cuente más, o te paso "
+            "el presupuesto?",
+            {"topic": topic, "stage": "informed"})
+
+
+def _part_of_day(norm):
+    """'mañana' or 'tarde' when the patient picks mornings/afternoons."""
+    if "tarde" in norm:
+        return "tarde"
+    if "manana" in norm:
+        return "mañana"
+    return None
+
+
+_MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
+           "julio", "agosto", "septiembre", "octubre", "noviembre",
+           "diciembre")
+
+
+def _mentions_day(norm):
+    """True when the patient names a month or a day they want.
+
+    "por la mañana" / "por la tarde" is a mornings/afternoons
+    answer, not a day, so it is stripped before checking "mañana".
+    """
+    if _contains_any(norm, _MONTHS):
+        return True
+    stripped = norm.replace("por la manana", "").replace("por la tarde", "")
+    if _contains_any(stripped, ("lunes", "martes", "miercoles", "jueves",
+                                "viernes", "sabado", "domingo", "manana",
+                                "pasado manana", "hoy")):
+        return True
+    return bool(re.search(r"\bel \d{1,2}\b", stripped))
+
+
+def _context_reply(norm, ctx):
+    """Answer a follow-up with no treatment keyword, in the context of
+    the treatment already discussed (per-sender context).
+
+    Returns (reply_text, new_ctx) or None when there is no usable
+    context. This is what stops a price-only message ("¿me podrías
+    decir el precio por favor?") or a "vale" / "en qué consiste?"
+    from falling through to the generic fallback.
+    """
+    topic = ctx.get("topic")
+    if not topic:
+        return None
+    if topic == "botox":
+        male = _is_male(norm)
+        female = _is_female(norm)
+        if _asks_duration(norm):
+            return (_botox_explanation(norm) +
+                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
+                    {"topic": "botox", "stage": "informed"})
+        if _wants_price_or_more_info(norm):
+            return (_botox_explanation(norm) + " " +
+                    _botox_prices(male, female),
+                    {"topic": "botox", "stage": "priced"})
+        if _zone_count(norm) is not None:
+            return (_botox_explanation(norm) +
+                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
+                    {"topic": "botox", "stage": "informed"})
+        if _contains_any(norm, ("en que consiste", "como funciona",
+                                "que es")):
+            return (_botox_explanation(norm) +
+                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
+                    {"topic": "botox", "stage": "informed"})
+        part = _part_of_day(norm)
+        if part:
+            return ("Perfecto. ¿Qué día te vendría bien?",
+                    {"topic": "reserva", "stage": "day", "part": part})
+        # Bare acknowledgement after the Botox info: offer valoración.
+        return (
+            "Perfecto, si quieres te busco un hueco para la valoración "
+            "con el doctor, que es gratuita. ¿Te viene mejor por la "
+            "mañana o por la tarde?",
+            {"topic": "botox", "stage": "informed"},
+        )
+    if topic == "labios":
+        if _asks_duration(norm):
+            return LABIOS_DURATION_REPLY, {"topic": "labios", "stage": "informed"}
+        if _wants_price_or_more_info(norm):
+            return _labios_reply(norm), {"topic": "labios", "stage": "priced"}
+        if ctx.get("stage") == "informed" and _contains_any(norm, _APPROVAL_WORDS):
+            # Patient says the product/plan suits them: "Me alegra que
+            # te cuadre así" and only the when-question after it.
+            return (
+                "Me alegra que te cuadre así. ¿Y cuándo tenías pensado "
+                "realizar el tratamiento?",
+                {"topic": "labios", "stage": "informed"},
+            )
+        if ctx.get("stage") == "asked":
+            # The bot asked what result they want in their lips and
+            # this message is the answer: _labios_reply picks the right
+            # reply - the valoración sentence for hydration without
+            # volume, the RHA 3 product reply for a bit of natural
+            # volume, the ask again if they gave no result.
+            return (_labios_reply(norm),
+                    {"topic": "labios", "stage": "informed"})
+        if _contains_any(norm, ("primera vez", "nunca me lo hice",
+                                "nunca me lo he hecho")):
+            return (
+                "Es totalmente normal. En la valoración el doctor te "
+                "explica cada paso y resuelve todas tus dudas, sin "
+                "compromiso. Si decides hacerlo, perfecto; y si "
+                "prefieres pensarlo, también. Tú decides el ritmo.",
+                {"topic": "labios", "stage": "informed"},
+            )
+        if _contains_any(norm, ("hace un ano", "se me fue",
+                                "ya me lo hice", "me lo hice")):
+            return (
+                "Gracias por contarlo. Si hace un año y sientes que se "
+                "fue el producto, lo vemos con detalle en la valoración "
+                "para ver cómo están tus labios ahora y qué opción "
+                "natural encaja mejor contigo.",
+                {"topic": "labios", "stage": "informed"},
+            )
+        if _contains_any(norm, ("en que consiste", "como funciona",
+                                "que es")):
+            return (
+                "Los labios se trabajan con ácido hialurónico, para "
+                "hidratar, definir el contorno, corregir pequeñas "
+                "asimetrías y aportar un poco de volumen sin perder "
+                "naturalidad, siempre respetando tus proporciones. "
+                "¿Quieres que te cuente más, o te paso el presupuesto?",
+                {"topic": "labios", "stage": "informed"},
+            )
+        if "producto" in norm:
+            # Follow-up asking again which product is used: repeat the
+            # RHA 3 reply, in context, instead of the fallback.
+            return (
+                "Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
+                "suave, manteniendo el movimiento del labio, sin que quede "
+                "exagerado ni con efecto boca de pato.",
+                {"topic": "labios", "stage": "informed"},
+            )
+        return None
+    service = next((s for s in SERVICES if s["name"] == topic), None)
+    if service is None:
+        return None
+    return _service_reply(norm, service, ctx)
 
 
 def _greeting(is_new):
@@ -499,13 +1134,18 @@ def _asks_about_treatment(norm):
     })
 
 
-def generate_reply(text, is_new=False):
-    """Reply text for one incoming patient message. Pure function.
+def generate_reply(text, is_new=False, ctx=None):
+    """Reply text for one incoming patient message.
 
     is_new is True when the conversation starts fresh: the patient has
     never written, or has not written for more than 24 hours.
+    ctx is the sender's conversation context {"topic", "stage"} (or
+    None); the reply is built in that treatment's context when the new
+    message has no treatment keyword of its own.
+    Returns (reply_text, new_ctx).
     """
     norm = _norm(text)
+    ctx = dict(ctx or {})
     # The introduction is used ONLY in the pure-greeting branch below,
     # once per fresh conversation. Every other reply continues the
     # conversation directly, like a person, with no self-introduction.
@@ -513,28 +1153,160 @@ def generate_reply(text, is_new=False):
     # restarts/sleeps, so prepending the greeting to treatment replies
     # made the bot introduce itself again on every reply after a restart.)
     if _contains_any(norm, ALARM_KEYWORDS):
-        return URGENT_REPLY
+        return URGENT_REPLY, ctx
     if _contains_any(norm, COMPLAINT_KEYWORDS):
-        return COMPLAINT_REPLY
+        return COMPLAINT_REPLY, ctx
     if _contains_any(norm, MEDICAL_KEYWORDS):
-        return MEDICAL_REPLY
+        return MEDICAL_REPLY, ctx
     if _contains_any(norm, ESCALATE_KEYWORDS):
-        return HUMAN_REPLY
+        return HUMAN_REPLY, ctx
     if "foto" in norm.split():
         return (
             "Gracias por la foto, se la paso al doctor para una primera orientación. "
-            "El plan y el presupuesto exacto se dan en la valoración presencial."
+            "El plan y el presupuesto exacto se dan en la valoración presencial.",
+            ctx,
         )
+    # Booking in progress (topic "reserva"): the bot asked mornings
+    # or afternoons, or which day. Follow the patient's rhythm.
+    if ctx.get("topic") == "reserva":
+        if ctx.get("stage") == "part":
+            part = _part_of_day(norm)
+            if part:
+                return ("Perfecto. ¿Qué día te vendría bien?",
+                        {"topic": "reserva", "stage": "day", "part": part})
+            return ("¿Prefieres por las mañanas o por las tardes?", ctx)
+        if ctx.get("stage") == "day":
+            # If she answers with mornings/afternoons again, update
+            # the preference and ask for the day again - do not treat
+            # "por la mañana" as the day, or the reply garbles both.
+            part = _part_of_day(norm)
+            if part:
+                return ("Perfecto. ¿Qué día te vendría bien?",
+                        {"topic": "reserva", "stage": "day", "part": part})
+            # Day given; the bot cannot check Docfav live, so it
+            # passes the preference to the team to confirm the slot.
+            part = ctx.get("part") or "mañana"
+            return (
+                "Perfecto. Le paso al equipo que quieres venir %s por "
+                "la %s para la valoración y te confirman el hueco."
+                % (text.strip(), part),
+                {"topic": "reserva", "stage": "done"},
+            )
+    # Patient asks for availability: she already showed interest in
+    # booking, so now it is right to ask for a day and time. When she
+    # names a month or a day, ask mornings or afternoons FIRST
+    # (Agustin, 9 December 2026), before offering days or times. The
+    # bot cannot check Docfav live itself, so for a month it says
+    # there is availability (February 2027 is almost empty).
+    if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
+                            "huecos", "cuando puedo", "cuando podria",
+                            "que dias", "que dia", "agenda")):
+        if _mentions_day(norm):
+            return ("Sí, tenemos disponibilidad. ¿Prefieres por las "
+                    "mañanas o por las tardes?",
+                    {"topic": "reserva", "stage": "part"})
+        return ("Para la próxima semana tenemos huecos. ¿Prefieres por "
+                "las mañanas o por las tardes? Así miro qué día te "
+                "viene mejor para la valoración.",
+                {"topic": "reserva", "stage": "part"})
+    # Patient just names the month or day they want.
+    if _mentions_day(norm):
+        return ("¿Prefieres por las mañanas o por las tardes?",
+                {"topic": "reserva", "stage": "part"})
+    # The bot asked a question (stage "asked") and this message is the
+    # answer to it: stay in that treatment's context, even if the
+    # answer contains a word that is also another treatment's keyword
+    # (e.g. "ojeras" answering which zone for polinucleótidos). Only a
+    # clear switch ("mejor", "cambiar", "prefiero"...) changes topic.
+    if (ctx.get("stage") == "asked"
+            and not _wants_price_or_more_info(norm)
+            and not _contains_any(norm, ("mejor", "cambiar", "en vez de",
+                                         "prefiero", "no quiero"))):
+        answered = _context_reply(norm, ctx)
+        if answered is not None:
+            return answered
+    # Topic switch (Agustin, simulation 9 December 2026): if the
+    # patient was talking about one treatment and now raises a
+    # different one (e.g. ojeras after labios), do NOT mix them and
+    # do NOT jump straight into the new treatment. Ask first whether
+    # they want to talk about it now or leave it for the valoración.
+    if ctx.get("stage") == "switch":
+        pending = ctx.get("pending")
+        if _contains_any(norm, ("ahora", "si", "vale", "claro", "hablemos")) \
+                or (pending == "Botox" and _contains_any(norm, BOTOX_KEYWORDS)) \
+                or (pending == "Labios" and _contains_any(norm, ("labios", "relleno de labios", "aumento de labios"))):
+            if pending == "Ojeras":
+                return (
+                    "Hablemos de las ojeras ahora. En la valoración el "
+                    "doctor mira si es más pigmento, hundimiento o "
+                    "retención, y según eso te explica qué puede ayudar "
+                    "y cómo sería el abordaje, siempre de forma natural.",
+                    {"topic": "ojeras", "stage": "informed"},
+                )
+            if pending == "Botox":
+                return _botox_reply(norm, is_new), {"topic": "botox", "stage": "informed"}
+            if pending == "Labios":
+                return _labios_reply(norm), {"topic": "labios", "stage": "asked"}
+            svc = next((s for s in SERVICES if s["name"] == pending), None)
+            if svc is not None:
+                return _service_reply(norm, svc, ctx)
+            return ("Claro, hablemos de eso ahora.", ctx)
+        if _contains_any(norm, ("valoracion", "despues", "luego", "mas tarde", "otro dia")):
+            return (
+                "Perfecto, lo dejamos para la valoración, sin mezclarlo "
+                "con lo que estábamos hablando.",
+                {"topic": ctx.get("topic"), "stage": "informed"},
+            )
+        return ("¿Te gustaría que hablemos de eso ahora o prefieres "
+                "dejarlo para la valoración?", ctx)
+    if ctx.get("topic") and ctx.get("stage") in ("informed", "priced"):
+        new_topic = None
+        if _contains_any(norm, BOTOX_KEYWORDS):
+            new_topic = "Botox"
+        elif _contains_any(norm, ("labios", "relleno de labios", "aumento de labios", "russian lips")):
+            new_topic = "Labios"
+        else:
+            svc = _find_service(norm)
+            if svc is not None:
+                new_topic = svc["name"]
+        old_topic = ctx["topic"]
+        old_name = {"botox": "Botox", "labios": "Labios"}.get(old_topic, old_topic)
+        if new_topic and new_topic != old_name:
+            return (
+                "Entiendo, eso ya es otro tema, sin mezclarlo con lo de "
+                "%s. ¿Te gustaría que hablemos de eso ahora o prefieres "
+                "dejarlo para la valoración?" % old_name.lower(),
+                {"topic": old_topic, "stage": "switch", "pending": new_topic},
+            )
     if _contains_any(norm, BOTOX_KEYWORDS):
-        return _botox_reply(norm, is_new)
+        # A Botox message always starts/refreshes the Botox context.
+        # _botox_reply returns the text; the topic is Botox.
+        if _zone_count(norm) is not None or _wants_price_or_more_info(norm):
+            return _botox_reply(norm, is_new), {"topic": "botox", "stage": "informed"}
+        return _botox_reply(norm, is_new), {"topic": "botox", "stage": "asked"}
     if _contains_any(norm, ("labios", "relleno de labios", "aumento de labios", "russian lips")):
-        return _labios_reply(norm)
+        reply = _labios_reply(norm)
+        if _asks_duration(norm):
+            return reply, {"topic": "labios", "stage": "informed"}
+        if _wants_price_or_more_info(norm):
+            return reply, {"topic": "labios", "stage": "priced"}
+        if _contains_any(norm, ("hidrat", "volumen", "altura", "definir",
+                                "contorno", "asimetr", "perfil", "grueso",
+                                "gruesa", "fino", "fina", "natural",
+                                "russian")):
+            return reply, {"topic": "labios", "stage": "informed"}
+        return reply, {"topic": "labios", "stage": "asked"}
     service = _find_service(norm)
     if service is not None:
-        return service["reply"]
+        return _service_reply(norm, service, ctx)
+    # No treatment keyword in this message: answer in the context of
+    # the treatment already discussed, instead of the generic fallback.
+    answered = _context_reply(norm, ctx)
+    if answered is not None:
+        return answered
     if _is_greeting(norm) and not _asks_about_treatment(norm):
-        return _greeting(is_new) + "¿En qué te puedo ayudar?"
-    return "¿Por qué tratamiento preguntas?"
+        return _greeting(is_new) + "¿En qué te puedo ayudar?", ctx
+    return "¿Por qué tratamiento preguntas?", ctx
 
 
 _lock = threading.Lock()
@@ -741,6 +1513,13 @@ def _batch_wait_seconds():
 # Pending message batches, one per sender: {"texts": [...],
 # "is_new": bool, "entry": first delivery entry, "timer": Timer}.
 _pending_batches = {}
+# Per-sender conversation context: {"topic": treatment name or
+# "botox"/"labios", "stage": "asked"|"informed"|"priced"}. Set when a
+# treatment reply is generated, so a follow-up with no treatment
+# keyword ("¿me podrías decir el precio?", "vale", "en qué consiste?")
+# is answered in that treatment's context instead of the fallback.
+# Reset when the conversation starts fresh (24h reset).
+_sender_context = {}
 # One conversation is answered at a time: only one reply is ever sent
 # at once, so conversations never overlap or mix.
 _send_lock = threading.Lock()
@@ -763,7 +1542,13 @@ def _flush_batch_locked(sender):
     if not batch or not batch["texts"]:
         return
     combined = " ".join(batch["texts"])
-    reply_text = generate_reply(combined, is_new=batch["is_new"])
+    # A fresh conversation (24h reset) starts with no context.
+    with _lock:
+        ctx = {} if batch["is_new"] else dict(_sender_context.get(sender, {}))
+    reply_text, new_ctx = generate_reply(
+        combined, is_new=batch["is_new"], ctx=ctx)
+    with _lock:
+        _sender_context[sender] = new_ctx
     ok, result = _send_whatsapp(sender, reply_text)
     reply = {
         "to": sender,

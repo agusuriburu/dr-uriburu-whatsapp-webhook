@@ -146,6 +146,18 @@ Configuration (environment variables):
                               the first reply (default 8 seconds).
                               After the budget the bot answers as if
                               the sender were a new patient.
+  ANTHROPIC_API_KEY         - Anthropic API key for the Claude reply
+                              engine (Agustin enters it in Render).
+                              Without it the script engine answers,
+                              exactly as before. Never log it, never
+                              put it in a file.
+  ANTHROPIC_MODEL           - Claude model, default
+                              claude-sonnet-4-5.
+  ANTHROPIC_BASE_URL        - Anthropic API base URL, default
+                              https://api.anthropic.com (override
+                              only for local testing against a stub).
+  ANTHROPIC_MAX_TOKENS      - max_tokens for the Claude call,
+                              default 600.
 
 Reply rules (Agustin, 9 December 2026, voice simulation):
   - TONE (Agustin, 9 December 2026): replies must understand the
@@ -2390,6 +2402,366 @@ def generate_reply(text, state=None, sender=None):
     replies, state = generate_replies(text, state, sender)
     return ("\n\n".join(replies), state)
 
+
+# --- Claude reply engine (Agustin, 10 December 2026: "conectemos
+# cloud") ---------------------------------------------------------------
+# Replaces the keyword-script reply generation with a real Anthropic
+# Claude call, keeping everything else working. The script engine
+# (generate_replies + SERVICES) stays untouched as the fallback:
+# when ANTHROPIC_API_KEY is not set, or the Claude call fails for
+# any reason, the bot answers exactly as before. Stdlib only
+# (urllib), no new dependencies. The key is never logged and never
+# written to a file; it comes only from the ANTHROPIC_API_KEY
+# environment variable, which Agustin enters in Render himself.
+#
+# Contract with Claude:
+#   - One short message per topic, separated by a line that is
+#     exactly ---MSG---, so a multi-topic question still arrives
+#     as separate WhatsApp messages, never one long mixed reply.
+#   - If Claude does not know the answer, it must return exactly
+#     "UNKNOWN: <question>". That goes to the existing
+#     pending-approval queue (research + Agustin approves), never a
+#     guess, never an invented price/hour/service, and never the
+#     banned "te confirmo con la clínica".
+#   - Claude never greets or introduces itself: the greeting is
+#     added once, separately, by _wrap (the ONLY re-introduction
+#     allowed is a fresh conversation after 24h).
+# Escalations (alarm / complaint / medical / human / photo),
+# closings and Agustin-approved learned answers are handled by the
+# script engine BEFORE Claude is called, so those safety replies
+# never depend on the model.
+
+CLAUDE_MSG_DELIMITER = "---MSG---"
+CLAUDE_UNKNOWN_PREFIX = "UNKNOWN:"
+CLAUDE_DEFAULT_MODEL = "claude-sonnet-4-5"
+CLAUDE_DEFAULT_BASE_URL = "https://api.anthropic.com"
+CLAUDE_TIMEOUT_SECONDS = 20
+
+# Price table from the authoritative knowledge base
+# (base-conocimiento-dr-uriburu.md, section 3). This table overrides
+# any other price. Claude may ONLY use these prices.
+_CLAUDE_PRICE_TABLE = """\
+PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
+- Valoración: gratuita, 30 min. Reserva 30 €: se devuelve al asistir
+  si no se hace nada, o se descuenta del tratamiento si se hace.
+  Pago por enlace o Bizum. Si se decide, el tratamiento casi siempre
+  puede hacerse el mismo día.
+- Toxina botulínica (Azzalure, Galderma), arrugas: mujeres 1 zona
+  220 €, 2 zonas 270 €, 3 zonas 320 €; hombres 1 zona 250 €, 2 zonas
+  300 €, 3 zonas 350 €. Zonas: 1 = patas de gallo; 2 = entrecejo y
+  frente; 3 = entrecejo, frente y patas de gallo. Dura 4-6 meses,
+  efecto visible 3-7 días, máximo a los 15 días, revisión 15-20 días
+  con retoque sin coste. Sesión 15-20 min.
+- Bruxismo (maseteros): 350 €. Trapecios/cervical: 350 € (1 vial),
+  600 € (2 viales). Hiperhidrosis: 350 €/vial. Sonrisa gingival: con
+  toxina precio de 1 zona; con labios 290 €; combinado 290 € + 100 €.
+- Labios (ácido hialurónico Teoxane/Vivacy, RHA 3 de Teoxane): 290 €,
+  revisión 15-20 días con retoque sin coste. Dura 9-12 meses (como
+  poco 12 meses; a partir del mes 8 puede bajar un poco al acomodarse
+  el ácido). Rinomodelación: 320 €. Ojeras: 320 € (solo si hay
+  hundimiento). Pómulos/mentón/mandíbula: 290 €/vial. Surco
+  nasogeniano: desde 290 € (1 vial). Sienes: 290 €/vial.
+  Armonización facial: desde 580 € (2 viales).
+- Skinbooster: 290 €/sesión. Polinucleótidos: 330 € individual,
+  pack 3 = 900 € (300 €/sesión, incluye 1 Skinbooster de regalo).
+  Sculptra rostro: 450 €/sesión, pack 2 = 860 €, pack 3 = 1.200 €;
+  glúteos 760 €/sesión (siempre 2 viales). Julaine: 650 €/sesión.
+  Mesoterapia facial/corporal: 150 €/sesión. Mesoterapia capilar:
+  180 € individual, pack 6 = 840 €, pack 12 = 1.440 €. Peeling: 95 €.
+  PRP facial: 250 €/sesión, pack 3 = 600 €. PRP capilar: 140 €/sesión
+  en pack de 6 o 12.
+- Marcas: ácido hialurónico Teoxane y Vivacy; toxina Azzalure de
+  Galderma. No nombres otras marcas.
+- Dirección: Carrer de Saragossa, 58, Sarrià-Sant Gervasi, 08006
+  Barcelona. Teléfono +34 684 73 33 62."""
+
+
+def _claude_enabled():
+    """True when a Claude key is configured (Render env var)."""
+    return bool(_env("ANTHROPIC_API_KEY"))
+
+
+def _claude_model():
+    return _env("ANTHROPIC_MODEL") or CLAUDE_DEFAULT_MODEL
+
+
+def _claude_base_url():
+    return (_env("ANTHROPIC_BASE_URL") or CLAUDE_DEFAULT_BASE_URL
+            ).rstrip("/")
+
+
+def _claude_max_tokens():
+    try:
+        return max(1, int(_env("ANTHROPIC_MAX_TOKENS") or 600))
+    except ValueError:
+        return 600
+
+
+def _claude_system_prompt(state, text):
+    """System prompt: identity, full history, Docfav context, prices
+    and every reply rule Agustin set. The latest patient message is
+    passed separately as the user message."""
+    history = state.get("history") or []
+    lines = []
+    for entry in history[-20:]:
+        if not isinstance(entry, dict):
+            continue
+        role = "Paciente" if entry.get("role") == "patient" else "Rumba"
+        lines.append("%s: %s" % (role, entry.get("text") or ""))
+    transcript = "\n".join(lines) if lines else "(conversación nueva)"
+    if state.get("is_patient"):
+        name = state.get("patient_name") or "paciente"
+        last = ""
+        if state.get("last_service") and state.get("last_date"):
+            days = _days_since(state["last_date"])
+            last = (" Último tratamiento: %s el %s (hace %s días)."
+                    % (state["last_service"],
+                       _format_date_es(state["last_date"]),
+                       days if days is not None else "?"))
+            if days is not None and days <= 30:
+                last += (" Probablemente viene por la revisión de ese "
+                         "tratamiento.")
+            elif days is not None and days >= 60:
+                last += (" Probablemente viene por un tratamiento "
+                         "nuevo.")
+        patient_ctx = ("Es paciente conocido: %s.%s Salúdala/o por su "
+                       "nombre solo si es el inicio de la conversación "
+                       "y aún no se la ha saludado." % (name, last))
+    else:
+        patient_ctx = ("No es paciente conocido en Docfav (o no se pudo "
+                       "comprobar): trátala/o como persona nueva.")
+    greeted = bool(state.get("greeted"))
+    return (
+        "Eres Rumba, el asistente virtual del doctor de la clínica "
+        "Dr. Uriburu. Respondes por WhatsApp a pacientes, en español "
+        "de España, con trato de 'tú', cálido y profesional, como una "
+        "persona del equipo, nunca como un robot. NUNCA digas que eres "
+        "el doctor, ni te presentes: no saludes ni digas quién eres, "
+        "el saludo lo añade el sistema aparte cuando toca. "
+        "CONVERSACIÓN ABIERTA (léela entera antes de responder; cada "
+        "respuesta tiene en cuenta todo lo ya hablado, no solo el "
+        "último mensaje):\n%s\n\n"
+        "CONTEXTO DOCFAV: %s\n\n"
+        "%s\n\n"
+        "REGLAS DE AGUSTIN (obligatorias):\n"
+        "- Responde solo con la información de la base de conocimiento "
+        "y de Docfav. NUNCA inventes precios, horarios ni servicios. "
+        "Si no sabes la respuesta, devuelve exactamente "
+        "\"UNKNOWN: <la pregunta del paciente>\" y nada más.\n"
+        "- NUNCA digas \"Te confirmo eso con la clínica y te digo\" ni "
+        "nada parecido.\n"
+        "- Mensajes cortos, de 2 a 4 líneas cada uno, como mucho 1 o 2 "
+        "emojis por mensaje. Conversa por partes: responde a lo que "
+        "pregunta y haz preguntas para conocer su caso.\n"
+        "- No asumas el tratamiento antes de que el paciente lo diga. "
+        "Si habla de arrugas sin decir la zona, pregunta primero en "
+        "qué zonas del rostro desea trabajar (frente, entrecejo, "
+        "patas de gallo), sin mencionar la valoración en esa respuesta. "
+        "Si habla de labios, pregunta primero qué resultado busca "
+        "(hidratación, altura, volumen) antes de informar.\n"
+        "- Cada tratamiento se explica con SU propio mecanismo y "
+        "producto, nunca mezclado con otro: toxina Azzalure relaja "
+        "los músculos; ácido hialurónico Teoxane/Vivacy da volumen, "
+        "soporte o hidratación; Sculptra y Julaine son "
+        "bioestimuladores de colágeno; polinucleótidos regeneran; "
+        "Skinbooster hidrata; PRP usa la propia sangre del paciente; "
+        "mesoterapia son microinyecciones; peeling renueva con ácidos.\n"
+        "- El precio se da SOLO cuando el paciente pide más "
+        "información o pregunta el precio directamente. La primera "
+        "explicación no lleva precio y termina con \"¿Quieres que te "
+        "cuente más, o te paso el presupuesto?\"\n"
+        "- Si el paciente pregunta por varios tratamientos a la vez, "
+        "responde a TODOS, cada uno en su propio mensaje, sin "
+        "mezclarlos. Si cambia de tema a mitad de conversación, "
+        "pregunta si quiere hablar de eso ahora o dejarlo para la "
+        "valoración.\n"
+        "- La valoración es gratuita (30 min) y solo se abonan 30 € "
+        "de seña, que se devuelven al asistir si no se hace nada o se "
+        "descuentan del tratamiento. No la ofrezcas en el primer "
+        "mensaje. Cuando el paciente muestra interés en reservar, "
+        "pregunta primero \"¿Prefieres por las mañanas o por las "
+        "tardes?\" y solo después el día. NUNCA ofrezcas un día u "
+        "hora concretos: no puedes comprobar la agenda, el equipo "
+        "confirma el hueco. Los tratamientos casi siempre pueden "
+        "hacerse el mismo día de la valoración.\n"
+        "- No prometas resultados ni duraciones exactas: usa \"suele\", "
+        "\"aproximadamente\", \"depende de cada paciente\". No "
+        "diagnostiques ni digas qué tratamiento necesita alguien. No "
+        "ofrezcas descuentos ni financiación. No critiques otras "
+        "clínicas. No se hacen tratamientos a menores.\n"
+        "- Si menciona embarazo, lactancia, alergias, medicación, "
+        "enfermedades o una señal de alarma tras un tratamiento, "
+        "devuelve UNKNOWN para que lo vea una persona.\n"
+        "- Ya saludada: %s. Si ya se saludó en esta conversación, "
+        "continúa con naturalidad, sin volver a saludar ni a "
+        "presentarte.\n\n"
+        "FORMATO DE RESPUESTA: devuelve solo el texto de los mensajes, "
+        "un mensaje por tema, separados por una línea que sea "
+        "exactamente ---MSG---. Nada de explicaciones fuera de los "
+        "mensajes, nada de encabezados."
+        % (transcript, patient_ctx, _CLAUDE_PRICE_TABLE,
+           "sí, ya se saludó" if greeted else "no, es el inicio"))
+
+
+def _claude_parse(raw_text):
+    """Split Claude's reply into one message per topic.
+
+    Returns (messages, unknown_question): unknown_question is set
+    when Claude returned the UNKNOWN sentinel."""
+    if not raw_text or not raw_text.strip():
+        return [], None
+    parts = []
+    current = []
+    for line in raw_text.splitlines():
+        if line.strip() == CLAUDE_MSG_DELIMITER:
+            parts.append("\n".join(current))
+            current = []
+        else:
+            current.append(line)
+    parts.append("\n".join(current))
+    messages = [p.strip() for p in parts if p.strip()]
+    for msg in messages:
+        if msg.upper().startswith(CLAUDE_UNKNOWN_PREFIX):
+            question = msg[len(CLAUDE_UNKNOWN_PREFIX):].strip()
+            return [], question or None
+    # Defensive: never send our own greeting twice. _wrap adds the
+    # greeting once for a fresh conversation; if Claude greeted
+    # anyway, strip its introduction from the first message.
+    if messages:
+        first = re.sub(
+            r"^hola[^.!\n]*soy rumba[^.!\n]*\.\s*",
+            "", messages[0], flags=re.IGNORECASE)
+        messages[0] = first.strip() or messages[0]
+    return messages[:6], None
+
+
+def _claude_call(system_prompt, user_text):
+    """One Anthropic Messages API call (stdlib urllib only).
+
+    Returns the assistant's reply text. Raises RuntimeError on any
+    failure (network, timeout, non-200, malformed response) so the
+    caller falls back to the script engine. The API key is sent in
+    the header only and never logged."""
+    body = json.dumps({
+        "model": _claude_model(),
+        "max_tokens": _claude_max_tokens(),
+        "system": system_prompt,
+        "messages": [{"role": "user", "content": user_text}],
+    }).encode()
+    req = urllib.request.Request(
+        _claude_base_url() + "/v1/messages", data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("x-api-key", _env("ANTHROPIC_API_KEY"))
+    req.add_header("anthropic-version", "2023-06-01")
+    try:
+        with urllib.request.urlopen(req,
+                                    timeout=CLAUDE_TIMEOUT_SECONDS) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode(errors="replace")
+        except Exception:
+            detail = ""
+        raise RuntimeError("Anthropic HTTP %s: %s"
+                           % (e.code, detail[:300]))
+    except Exception as e:
+        raise RuntimeError("Anthropic call failed: %s" % str(e)[:300])
+    blocks = data.get("content") or []
+    texts = [b.get("text", "") for b in blocks
+             if isinstance(b, dict) and b.get("type") == "text"]
+    reply = "\n".join(t for t in texts if t).strip()
+    if not reply:
+        raise RuntimeError("Anthropic returned an empty reply")
+    return reply
+
+
+def generate_replies_claude(text, state=None, sender=None):
+    """Claude reply path. Returns (list_of_reply_texts, new_state,
+    engine), where engine is "claude", "claude-unknown",
+    "script-escalation" or "script-learned".
+
+    Escalations, closings and learned answers are answered by the
+    script engine before Claude is called. Raises RuntimeError when
+    the Claude call fails, so the caller falls back to
+    generate_replies."""
+    state = dict(state or _fresh_state())
+    norm = _norm(text)
+    if _is_male(norm):
+        state["gender"] = "male"
+    elif _is_female(norm):
+        state["gender"] = "female"
+    hist = _history_context(state)
+    if hist["greeted"]:
+        state["greeted"] = True
+    if not state.get("topic") and hist["topics"]:
+        state["topic"] = hist["topics"][-1]
+    if hist["zones_asked"] and not state.get("stage"):
+        state["stage"] = "asked"
+
+    # Safety replies never depend on the model: same order as the
+    # script engine (escalations first, then closing, then learned).
+    if _contains_any(norm, ALARM_KEYWORDS):
+        return _wrap([URGENT_REPLY], dict(state, stage="escalated")) + (
+            "script-escalation",)
+    if _contains_any(norm, COMPLAINT_KEYWORDS):
+        return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated")) + (
+            "script-escalation",)
+    if _contains_any(norm, MEDICAL_KEYWORDS):
+        return _wrap([MEDICAL_REPLY], dict(state, stage="escalated")) + (
+            "script-escalation",)
+    if _contains_any(norm, ESCALATE_KEYWORDS):
+        return _wrap([HUMAN_REPLY], dict(state, stage="escalated")) + (
+            "script-escalation",)
+    if "foto" in norm.split():
+        return _wrap([PHOTO_REPLY], dict(state, stage="escalated")) + (
+            "script-escalation",)
+    if norm.strip() in ("gracias", "muchas gracias", "listo",
+                        "listo muchas gracias", "muchas gracias listo",
+                        "vale gracias", "perfecto gracias",
+                        "genial gracias", "ok gracias"):
+        return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
+                     dict(state, stage="done")) + ("script-escalation",)
+    learned = _learned_match(norm)
+    if learned:
+        return _wrap([learned], state) + ("script-learned",)
+
+    raw = _claude_call(_claude_system_prompt(state, text), text)
+    messages, unknown = _claude_parse(raw)
+    if unknown is not None:
+        if sender:
+            _queue_unknown(sender, unknown)
+        return _wrap([HOLDING_REPLY], dict(state, stage="asked")) + (
+            "claude-unknown",)
+    if not messages:
+        raise RuntimeError("Anthropic reply had no usable messages")
+    topics = _detect_topics(norm)
+    if topics:
+        state["topic"] = topics[-1]
+        state["stage"] = "informed"
+    replies, state = _wrap(messages, state)
+    return replies, state, "claude"
+
+
+def _generate_replies_routed(text, state, sender):
+    """Reply routing: Claude first when ANTHROPIC_API_KEY is set,
+    script engine otherwise, and script engine as fallback on any
+    Claude error. Returns (texts, new_state, engine)."""
+    if not _claude_enabled():
+        texts, state = generate_replies(text, state, sender=sender)
+        return texts, state, "script"
+    try:
+        return generate_replies_claude(text, state, sender=sender)
+    except Exception as exc:
+        try:
+            with open(LOG_FILE, "a") as f:
+                f.write(json.dumps(
+                    {"claude_fallback": str(exc)[:300], "sender": sender},
+                    ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        texts, state = generate_replies(text, state, sender=sender)
+        return texts, state, "script-fallback"
+
 _lock = threading.Lock()
 _deliveries = []
 _next_id = 1
@@ -2755,7 +3127,8 @@ def _flush_batch_locked(sender):
     # the few seconds the check takes. If the check fails, the
     # conversation falls back to treating them as a new patient.
     state = _ensure_docfav_checked(sender, state)
-    texts, state = generate_replies(combined, state, sender=sender)
+    texts, state, engine = _generate_replies_routed(
+        combined, state, sender=sender)
     state["last_activity"] = _now_iso()
     # Keep the full conversation transcript: every patient message
     # and every bot reply goes into the persisted history, so the
@@ -2773,6 +3146,7 @@ def _flush_batch_locked(sender):
         "texts": texts,
         "text": "\n\n".join(texts),
         "sent": True,
+        "engine": engine,
         "dry_run": _env("DRY_RUN") == "1",
         "message_ids": [],
     }

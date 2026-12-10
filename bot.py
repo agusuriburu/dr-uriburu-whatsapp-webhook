@@ -2352,6 +2352,28 @@ def dispatch_post(path, query, raw):
                 {"ok": False, "error": "unknown id"}).encode()
         return 200, "application/json", json.dumps(
             {"ok": True, "record": rec}, ensure_ascii=False).encode()
+    if path == "/resume":
+        # Reactivate the bot for one conversation: body
+        # {"number": "<digits, country code, no +>"}.
+        # Clears a manual-takeover pause (Agustin replied by hand) and
+        # resets the conversation so the patient's next message starts
+        # fresh, with the greeting once. Only used when Agustin asks
+        # for it, e.g. a patient restarted the conversation.
+        expected = _queue_key()
+        given = query.get("key", [""])[0]
+        if not expected or given != expected:
+            return 401, "text/plain", b"unauthorized"
+        number = str(data.get("number") or "").lstrip("+").strip()
+        if not number.isdigit():
+            return 400, "application/json", json.dumps(
+                {"ok": False, "error": "need {\"number\": digits}"}).encode()
+        state = _get_state(number)
+        state["takeover_until"] = None
+        state["last_activity"] = None
+        state["greeted"] = False
+        _set_state(number, state)
+        return 200, "application/json", json.dumps(
+            {"ok": True, "number": number}, ensure_ascii=False).encode()
     if path == "/ack":
         expected = _queue_key()
         given = query.get("key", [""])[0]

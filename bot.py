@@ -179,6 +179,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -848,6 +849,50 @@ GREETING_TEXT = ("Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente "
 GREETING_PREFIX = ("Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente "
                    "del doctor. ")
 
+
+def _greeting_text(state):
+    """The fresh-conversation greeting. A known patient is greeted
+    by first name (Agustin, 10 December 2026) - never as a stranger."""
+    name = state.get("patient_name") if state.get("is_patient") else None
+    if name:
+        return ("Hola %s, qué tal, cómo estás 😊 Soy Rumba, el asistente "
+                "del doctor. ¿En qué te puedo ayudar?" % name)
+    return GREETING_TEXT
+
+
+def _greeting_prefix(state):
+    """The greeting prepended to the first reply, with the name when
+    the patient is known."""
+    name = state.get("patient_name") if state.get("is_patient") else None
+    if name:
+        return ("Hola %s, qué tal, cómo estás 😊 Soy Rumba, el asistente "
+                "del doctor. " % name)
+    return GREETING_PREFIX
+
+
+_MONTHS_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
+              "julio", "agosto", "septiembre", "octubre", "noviembre",
+              "diciembre")
+
+
+def _format_date_es(iso_date):
+    """'2026-11-27' -> '27 de noviembre'."""
+    try:
+        year, month, day = (int(p) for p in iso_date.split("-"))
+        return "%d de %s" % (day, _MONTHS_ES[month - 1])
+    except (ValueError, IndexError):
+        return iso_date
+
+
+def _days_since(iso_date):
+    """Days from an ISO date until today, or None."""
+    try:
+        year, month, day = (int(p) for p in iso_date.split("-"))
+        when = datetime(year, month, day, tzinfo=timezone.utc)
+        return (_now() - when).days
+    except (ValueError, TypeError):
+        return None
+
 # Holding reply while an unknown question is researched and approved.
 # PROPOSED wording - Agustin to approve. It must never be the banned
 # phrase "Te confirmo eso con la clínica y te digo".
@@ -880,7 +925,10 @@ def _fresh_state():
     return {"greeted": False, "topic": None, "stage": None,
             "gender": None, "zones": [], "result": None,
             "pending_topic": None, "booking_for": None, "part": None,
-            "last_activity": None, "takeover_until": None}
+            "last_activity": None, "takeover_until": None,
+            "patient_checked": False, "is_patient": False,
+            "patient_name": None, "last_service": None,
+            "last_date": None}
 
 
 def _save_states():
@@ -940,6 +988,165 @@ def _set_state(sender, state):
     with _lock:
         _states[sender] = dict(state)
     _save_states()
+
+
+# --- Docfav patient check (Agustin, 10 December 2026) -------------------
+# BEFORE starting a conversation with someone who writes, check their
+# phone number in Docfav: are they already a patient or not, and what
+# was their last treatment and when. A regular patient must never be
+# treated as a stranger: the bot greets them by name and uses the
+# history to find out the reason for the visit - a treatment about
+# 15 days ago is probably a revisión, 2 months or more is probably a
+# new treatment. Needs DOCFAV_API_KEY in the Render environment (the
+# Docfav X-Api-Key); without it the check is skipped and the bot
+# behaves as before, never blocking or delaying a reply on it.
+DOCFAV_BASE = "https://www.docfav.com/api-connector/v1"
+DOCFAV_CLINIC_ID = "00f926d6-bbaa-47e9-84b5-0ac2650ea238"
+
+
+def _docfav_get(path):
+    """One Docfav API read. Returns the parsed JSON or None."""
+    key = _env("DOCFAV_API_KEY")
+    if not key:
+        return None
+    clinic = _env("DOCFAV_CLINIC_ID") or DOCFAV_CLINIC_ID
+    url = DOCFAV_BASE + path.replace("{clinic}", clinic)
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "User-Agent": "Muse-Docfav-Connector/1.0",
+        "X-Api-Key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def _docfav_find_client(sender):
+    """The Docfav client whose phone matches the sender, or None.
+
+    The clients endpoint caps limit at 100, so all pages are fetched
+    in parallel; a match on any page returns immediately."""
+    want = re.sub(r"\D", "", sender or "")[-9:]
+    if len(want) < 9:
+        return None
+
+    def fetch(offset):
+        data = _docfav_get(
+            "/backofficeclinics/{clinic}/clients?limit=100&offset=%d"
+            % offset)
+        if not data:
+            return []
+        return (data.get("data") or {}).get("clients") or []
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(fetch, off)
+                   for off in range(0, 1300, 100)]
+        for done in as_completed(futures):
+            for client in done.result():
+                phone = re.sub(r"\D", "", client.get("phone") or "")
+                if phone[-9:] == want:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    return client
+    return None
+
+
+def _docfav_last_appointment(client_id):
+    """Most recent past TREATMENT appointment for the client.
+
+    Looks back ~90 days. The availability endpoint allows at most
+    7 days per call, so the range is fetched in weekly chunks, in
+    parallel. Valoración and revisión appointments do not count as
+    the last treatment; cancelled ones are skipped."""
+    today = _now().date()
+    chunks = []
+    end = today
+    for _ in range(13):  # ~91 days back
+        start = end - timedelta(days=6)
+        chunks.append((start, end))
+        end = start - timedelta(days=1)
+
+    def fetch(span):
+        start, end = span
+        path = ("/backofficeclinics/{clinic}/availability?"
+                "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
+                "result_type=appointments&local_start_date=%s&"
+                "local_end_date=%s"
+                % ((start - timedelta(days=1)).isoformat(),
+                   end.isoformat(), start.isoformat(), end.isoformat()))
+        data = _docfav_get(path)
+        if not data:
+            return []
+        return (data.get("data") or {}).get("appointments") or []
+
+    best = None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for appts in pool.map(fetch, chunks):
+            for appt in appts:
+                if appt.get("client_id") != client_id:
+                    continue
+                if appt.get("status") == "cancelled":
+                    continue
+                service = (appt.get("service_name") or "").strip()
+                if not service:
+                    continue
+                low = _norm(service)
+                if "valoracion" in low or "revision" in low:
+                    continue
+                booked_from = appt.get("booked_from") or ""
+                if not booked_from:
+                    continue
+                if best is None or booked_from > best["booked_from"]:
+                    best = appt
+    if best is None:
+        return None
+    return {"service": best["service_name"].strip().rstrip("."),
+            "date": best["booked_from"][:10]}
+
+
+def _docfav_patient_lookup(sender):
+    """What Docfav knows about the sender: patient or not, name, and
+    last treatment + date. Returns None when it could not be checked
+    (no key configured, Docfav unreachable)."""
+    if not _env("DOCFAV_API_KEY"):
+        return None
+    client = _docfav_find_client(sender)
+    if not client:
+        return {"is_patient": False}
+    info = {"is_patient": True,
+            "patient_name": (client.get("firstname") or "").strip()
+            or None}
+    appt = _docfav_last_appointment(client.get("id"))
+    if appt:
+        info["last_service"] = appt["service"]
+        info["last_date"] = appt["date"]
+    return info
+
+
+def _start_docfav_lookup(sender):
+    """Start the Docfav check in the background, at the moment the
+    patient writes, so it usually finishes during the 3-second batch
+    wait - before the bot answers. Never blocks or delays a reply:
+    if the result is not ready yet, it lands in the state for the
+    next message."""
+    if not _env("DOCFAV_API_KEY"):
+        return
+    if _get_state(sender).get("patient_checked"):
+        return
+
+    def run():
+        try:
+            info = _docfav_patient_lookup(sender)
+        except Exception:
+            info = None
+        if info is None:
+            return  # not checked: a later message retries
+        state = _get_state(sender)
+        state.update(info)
+        state["patient_checked"] = True
+        _set_state(sender, state)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 # --- Learned answers (approved by Agustin) -------------------------------
@@ -1519,6 +1726,61 @@ def _reserva_reply(norm, state, text):
     return (None, state)
 
 
+def _motive_reply(norm, state, text):
+    """Answer to the motive question for a known patient (Docfav
+    check): are they here for a revisión of their last treatment, or
+    for something new? A confirmed revisión is booked by asking
+    mornings/afternoons first, then the day - never claiming a slot
+    exists."""
+    state = dict(state)
+    stage = state.get("stage")
+    service = state.get("last_service") or "el tratamiento"
+    name = state.get("patient_name") or ""
+    by_name = (", %s" % name) if name else ""
+    if stage == "motive":
+        padded = " " + norm + " "
+        if _contains_any(norm, ("revision", "revisar", "control")) or \
+                any(w in padded for w in (" si ", " sí ", " claro ",
+                                          " vale ", " exacto ", " eso ",
+                                          " asi es ", " correcto ")):
+            state["stage"] = "motive_part"
+            state["topic"] = "revision"
+            return ("Perfecto. ¿Prefieres por las mañanas o por las "
+                    "tardes para la revisión?", state)
+        if any(w in padded for w in (" no ",)) or \
+                _contains_any(norm, ("nuevo", "nueva", "otra cosa",
+                                     "otro tratamiento")):
+            state["stage"] = None
+            state["topic"] = None
+            return ("Vale, ¿qué tratamiento nuevo tenías en mente%s?"
+                    % by_name, state)
+        return ("¿Es por la revisión de %s o por un tratamiento "
+                "nuevo%s?" % (service, by_name), state)
+    if stage == "motive_part":
+        part = _part_of_day(norm)
+        if part:
+            state["stage"] = "motive_day"
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien para la "
+                    "revisión?", state)
+        return ("¿Prefieres por las mañanas o por las tardes para la "
+                "revisión?", state)
+    if stage == "motive_day":
+        part = _part_of_day(norm)
+        if part:
+            state["part"] = part
+            return ("Perfecto. ¿Qué día te vendría bien para la "
+                    "revisión?", state)
+        reply = ("Perfecto. Le paso al equipo que quieres venir %s por "
+                 "la %s para la revisión de %s y te confirman el hueco."
+                 % (text.strip(), state.get("part") or "mañana",
+                    service))
+        state["stage"] = "done"
+        state["topic"] = None
+        return (reply, state)
+    return (None, state)
+
+
 def _switch_reply(norm, state, text):
     """Topic switch: the patient raised a new treatment mid-conversation.
 
@@ -1583,12 +1845,13 @@ def _wrap(replies, state):
     if not state.get("greeted"):
         state = dict(state)
         state["greeted"] = True
-        if replies and replies[0] == GREETING_TEXT:
+        greet = _greeting_text(state)
+        if replies and replies[0] in (GREETING_TEXT, greet):
             return replies, state
         if replies and replies[0] == URGENT_REPLY:
             return replies, state
         if replies:
-            replies = [GREETING_PREFIX + replies[0]] + replies[1:]
+            replies = [_greeting_prefix(state) + replies[0]] + replies[1:]
     return replies, state
 
 
@@ -1646,6 +1909,16 @@ def generate_replies(text, state=None, sender=None):
         return _wrap([reply], state)
 
     topics = _detect_topics(norm)
+
+    # 3b. A motive question is pending (Docfav patient check): the
+    # patient was asked whether they come for a revisión of their
+    # last treatment or for something new. A named treatment in the
+    # answer wins over this - it goes to the normal topic flow.
+    if state.get("stage") in ("motive", "motive_part", "motive_day") \
+            and not topics:
+        reply, state = _motive_reply(norm, state, text)
+        if reply is not None:
+            return _wrap([reply], state)
 
     # 4. Booking in progress - but only when the message names no
     # treatment topic. A new treatment raised mid-booking (e.g.
@@ -1770,7 +2043,7 @@ def generate_replies(text, state=None, sender=None):
     if _is_greeting(norm) and not _asks_about_treatment(norm):
         if state.get("greeted"):
             return _wrap(["¿En qué te puedo ayudar?"], state)
-        return _wrap([GREETING_TEXT], dict(state, stage="greeted"))
+        return _wrap([_greeting_text(state)], dict(state, stage="greeted"))
 
     # 11. A specific question the bot does not know: queue it for
     # research + Agustin's approval, and tell the patient something
@@ -1779,6 +2052,28 @@ def generate_replies(text, state=None, sender=None):
         if sender:
             _queue_unknown(sender, text)
         return _wrap([HOLDING_REPLY], dict(state, stage="asked"))
+
+    # 12a. Known patient, no topic yet: use the Docfav history to
+    # find out the reason for the visit, instead of asking again which
+    # treatment. A treatment about 15 days ago is probably a revisión;
+    # 2 months or more is probably a new treatment.
+    if state.get("is_patient") and state.get("last_service") \
+            and state.get("last_date") and not state.get("topic"):
+        days = _days_since(state["last_date"])
+        name = state.get("patient_name") or ""
+        by_name = (", %s" % name) if name else ""
+        service = state["last_service"]
+        date_es = _format_date_es(state["last_date"])
+        if days is not None and days <= 30:
+            return _wrap(["¿Es por la revisión de %s que te hiciste el "
+                          "%s%s?" % (service, date_es, by_name)],
+                         dict(state, stage="motive"))
+        if days is not None and days >= 60:
+            return _wrap(["¿Qué tratamiento nuevo tenías en mente%s?"
+                          % by_name], state)
+        return _wrap(["¿Vienes por una revisión o por un tratamiento "
+                      "nuevo%s?" % by_name],
+                     dict(state, stage="motive"))
 
     # 12. Vague / anything else - BUT never ask which treatment when
     # the conversation already has one. The bot must read the whole
@@ -2262,6 +2557,12 @@ def _process_delivery(entry):
         state = _get_state(sender)
         state["last_activity"] = now.isoformat()
         _set_state(sender, state)
+        # Docfav patient check (Agustin, 10 December 2026): when a
+        # patient writes, look up their number in Docfav before the
+        # conversation starts, so a regular patient is greeted by
+        # name and never treated as a stranger. Runs in the
+        # background during the batch wait; never delays the reply.
+        _start_docfav_lookup(sender)
         if _is_human_takeover(sender):
             reply = {
                 "to": sender,

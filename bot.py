@@ -28,10 +28,28 @@ own mechanism and active ingredient only, never mixed. When the
 patient names several treatments at once, the bot answers EVERY one,
 each in its own short message, in order. When the patient raises a
 new treatment mid-conversation, the bot asks whether to talk about
-it now or leave it for the valoración. Availability is never claimed
-without checking Docfav (the bot cannot check live): it asks
-mornings or afternoons first, then the day, then passes the
-preference to the team. Unknown questions are queued for research +
+it now or leave it for the valoración. Booking (Agustin, voice
+call 10 December 2026): the bot TAKES appointments. It checks
+real Docfav availability before offering any slot (GET
+/available-slots, the only endpoint that knows the working hours
+AND what is free), offers only free slots, and if the patient's
+preferred time is busy offers the nearest free alternatives
+instead of confirming it. Once the patient confirms a day and
+time AND Docfav availability is verified, the bot asks for the
+full name only when it is not already known (known Docfav
+patients are greeted by name and never asked again). With full
+name + the WhatsApp phone number, it books in Docfav: it creates
+the client first when the number is not a Docfav client yet,
+then the appointment. It never uses force=true and never invents
+availability: if Docfav is unreachable it passes the booking to
+the team and creates nothing. After creating, it re-reads Docfav
+to verify the appointment exists before confirming it to the
+patient. The confirmation states the exact day/time in
+Europe/Madrid wording and, for a valoración, the 30 EUR seña
+with the approved wording (the valoración is free; the 30 EUR is
+only a reservation deposit, returned on attending if they do
+nothing, deducted from the treatment if they do it). Unknown
+questions are queued for research +
 Agustin's approval (GET /pending-approvals, POST /approve) and the
 approved answer is saved permanently in learned-answers.json.
 
@@ -192,13 +210,16 @@ Reply rules (Agustin, 9 December 2026, voice simulation):
     rostro te gustaría trabajar o qué cosas te están molestando? Por
     ejemplo: frente, entrecejo o patas de gallo." Never say
     "arrugas" in that question.
-  - Availability flow (Agustin, 9 December 2026): when the patient
-    says which month or day they want, ask "¿Prefieres por las
+  - Availability flow (Agustin, 9 December 2026, updated 10
+    December 2026 with the booking flow): when the patient says
+    which month or day they want, ask "¿Prefieres por las
     mañanas o por las tardes?" BEFORE offering days or times. Only
     after they pick mornings or afternoons, ask which day suits
-    them; the bot cannot check Docfav live, so once day and
-    morning/afternoon are known it passes the preference to the team
-    to confirm the slot. Never offer a specific day or time itself.
+    them; then check Docfav availability live (GET
+    /available-slots) and offer ONLY real free slots for that day
+    and part. If the patient's preferred time is busy, offer the
+    nearest free alternatives instead of confirming it. Never
+    invent a slot and never use force=true.
   - Per-sender context: a price-only message ("¿me podrías decir el
     precio por favor?") or a follow-up ("vale", "en qué consiste?")
     is answered in the context of the treatment already discussed,
@@ -231,9 +252,10 @@ import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import quote, urlparse, parse_qs
+from zoneinfo import ZoneInfo
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -922,9 +944,12 @@ _APPROVAL_WORDS = (
 #   in its own short message, in order, never one long reply and
 #   never only the first topic.
 # - Availability: never claim "Sí, tenemos disponibilidad" or "tenemos
-#   huecos" - the bot cannot check Docfav live. Ask mornings or
-#   afternoons first, then the day, then pass the preference to the
-#   team to confirm the slot.
+#   huecos" without checking. Ask mornings or afternoons first, then
+#   the day, then check Docfav availability live (GET
+#   /available-slots) and offer ONLY real free slots; if the
+#   patient's preferred time is busy, offer the nearest free
+#   alternatives. If Docfav cannot be reached, pass the preference
+#   to the team and create nothing.
 # - Unknown questions: never invent, never the banned phrase. The
 #   question is queued for approval (see _queue_unknown), the patient
 #   gets the holding reply, and the approved answer is saved
@@ -988,15 +1013,16 @@ HOLDING_REPLY = (
     "en un momento con la respuesta exacta."
 )
 
-# Valoración cost (Agustin, voice simulation 9 December 2026): the
-# valoración is free, only a 30 EUR deposit to book, returned when
-# the patient comes if they do nothing, deducted from the treatment
-# if they do it.
+# Valoración cost (Agustin, voice call 10 December 2026, EXACT
+# approved wording): the valoración is FREE; the 30 euros are only
+# a reservation deposit for the appointment - returned when they
+# attend and do nothing, deducted from the treatment if they do
+# one. NEVER present 30 euros as the price of the valoración.
+# Used for every cost question and in the booking confirmation.
 VALORACION_REPLY = (
-    "La valoración es gratuita, y solo se abonan 30 euros de seña "
-    "para reservar la cita. Ese importe se te devuelve cuando vienes "
-    "si no te realizas nada, o se descuenta del tratamiento si decides "
-    "hacerlo."
+    "La valoración es gratuita, lo que se abonan son 30 euros de "
+    "reserva de cita. Se devuelven cuando acudes si no te realizas "
+    "nada, o se descuentan del tratamiento en el caso de realizarlo."
 )
 
 # Investigate-first question for a vague interest in a treatment
@@ -1012,13 +1038,14 @@ ZONES_QUESTION = (
 
 # Offer for a patient who has not decided and wants a valoración
 # (Fati, 10 December 2026): the valoración is free, only the 30 EUR
-# seña, and mornings/afternoons are asked FIRST, before any day.
+# seña (approved wording, Agustin 10 December 2026), and
+# mornings/afternoons are asked FIRST, before any day.
 VALORACION_OFFER = (
-    "Perfecto, la valoración es gratuita y dura unos 30 minutos. Solo "
-    "se abonan 30 euros de seña para reservar la cita, que se te "
-    "devuelven cuando vienes si no te realizas nada, o se descuentan "
-    "del tratamiento si decides hacerlo. ¿Prefieres por las mañanas o "
-    "por las tardes?")
+    "Perfecto, la valoración es gratuita y dura unos 30 minutos. Lo "
+    "que se abonan son 30 euros de reserva de cita. Se devuelven "
+    "cuando acudes si no te realizas nada, o se descuentan del "
+    "tratamiento en el caso de realizarlo. ¿Prefieres por las "
+    "mañanas o por las tardes?")
 
 STATE_FILE = os.path.join(STATE_DIR, "conversations.json")
 LEARNED_FILE = os.path.join(STATE_DIR, "learned-answers.json")
@@ -1036,7 +1063,15 @@ def _fresh_state():
             "last_activity": None, "takeover_until": None,
             "patient_checked": False, "is_patient": False,
             "patient_name": None, "last_service": None,
-            "last_date": None, "history": []}
+            "last_date": None, "client_id": None,
+            # Booking (Agustin, 10 December 2026): the confirmed
+            # slot and the slots currently offered to the patient.
+            "booking_date": None, "booking_time": None,
+            "booking_slots": [], "booking_service_id": None,
+            "booking_service_name": None, "booking_duration": 30,
+            "booking_fullname": None, "booking_firstname": None,
+            "booking_lastname": None, "booking_client_id": None,
+            "history": []}
 
 
 def _save_states():
@@ -1292,7 +1327,8 @@ def _docfav_patient_lookup(sender):
         return {"is_patient": False}
     info = {"is_patient": True,
             "patient_name": (client.get("firstname") or "").strip()
-            or None}
+            or None,
+            "client_id": client.get("id")}
     appt = _docfav_last_appointment(client.get("id"))
     if appt:
         info["last_service"] = appt["service"]
@@ -1358,6 +1394,508 @@ def _ensure_docfav_checked(sender, state):
     state["patient_checked"] = True
     state.pop("patient_check_failed_at", None)
     return state
+
+
+# --- Docfav booking (Agustin, voice call 10 December 2026) --------------
+# The bot TAKES appointments: it checks real availability in Docfav
+# before offering any slot, books the appointment, and confirms it.
+#   - Availability comes ONLY from GET /available-slots
+#     (calendar_name=Dr. Uriburu): the only endpoint that knows the
+#     real working hours AND what is free. The appointments endpoint
+#     only lists what is booked, and working hours vary by day
+#     (e.g. Thursday 17 December 2026 runs 15:30-20:00 Madrid,
+#     Tuesday 15 December 2026 runs 10:30-20:00), so no slot is ever
+#     guessed from the booked list alone.
+#   - Slots are 15 minutes; a 30-minute appointment needs two
+#     consecutive free slots. In the response "from" is the Madrid
+#     wall-clock time (mislabeled with a Z); "from_utc" is the real
+#     UTC instant and is what the appointment is created with.
+#   - Never force=true. Never invent availability: if Docfav cannot
+#     be read, the booking is passed to the team and nothing is
+#     created.
+#   - After creating, the appointment is re-read from Docfav and
+#     only confirmed to the patient when it is found there.
+MADRID_TZ = ZoneInfo("Europe/Madrid")
+DOCFAV_STAFF_CALENDAR_ID = "583a55b6-d4e5-42c5-9b80-2caf24cb923b"
+DOCFAV_CALENDAR_NAME = "Dr. Uriburu"
+# Docfav service ids (verified 8 December 2026). Botox 1 zona has no
+# verified id - it falls back to the valoración (Agustin to confirm).
+SERVICE_VALORACION = "c287fc4c-d9c4-44b7-973e-51d780d20c08"
+SERVICE_REVISION = "bc774985-6ddb-473a-aa3d-f42147d23b32"
+SERVICE_BOTOX_2 = "ac010362-2024-4e1c-bc4f-d4fe2c1a6ec6"
+SERVICE_BOTOX_3 = "d4f38508-02f6-465b-bd99-9be3649cdc4a"
+SERVICE_LABIOS = "456da927-0b12-474a-9e55-a085e1bcea5f"
+SERVICE_POLINUCLEOTIDOS = "35ff44fc-b960-493c-ba57-9b0426ef9eff"
+BOOKING_SLOT_STEP_MINUTES = 15
+BOOKING_OFFER_COUNT = 3
+BOOKING_SAME_DAY_MIN_AHEAD = 30
+BOOKING_LOOKAHEAD_DAYS = 4
+BOOKING_PART_SPLIT_HOUR = 14  # mañana < 14:00, tarde >= 14:00 Madrid
+BOOKING_DEFAULT_DURATION = 30
+BOOKING_REVISION_DURATION = 20
+
+
+def _madrid_now():
+    return _now().astimezone(MADRID_TZ)
+
+
+def _parse_utc(iso):
+    """An ISO timestamp -> aware UTC datetime, or None."""
+    try:
+        when = datetime.fromisoformat((iso or "").replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return when
+    except ValueError:
+        return None
+
+
+def _docfav_post(path, payload):
+    """One Docfav API write (create client / appointment). Returns
+    the parsed JSON, or None on any failure. Never raises."""
+    key = _env("DOCFAV_API_KEY")
+    if not key:
+        return None
+    url = DOCFAV_BASE + path.replace("{clinic}", DOCFAV_CLINIC_ID)
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Muse-Docfav-Connector/1.0",
+        "X-Api-Key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def _docfav_day_slots(day):
+    """Docfav's 15-minute slots for one Madrid date: a list of
+    {"from_utc": iso, "time": "HH:MM" Madrid, "available": bool},
+    or None when Docfav could not be read (no key, unreachable, bad
+    response). Only slots inside working hours are returned - the
+    day's working hours come from Docfav itself, they are never
+    guessed here."""
+    if not _env("DOCFAV_API_KEY"):
+        return None
+    cal = quote(_env("DOCFAV_CALENDAR_NAME") or DOCFAV_CALENDAR_NAME)
+    path = ("/backofficeclinics/{clinic}/available-slots?"
+            "calendar_name=%s&start_date=%s&end_date=%s"
+            % (cal, day.isoformat(), day.isoformat()))
+    data = _docfav_get(path)
+    if not data:
+        return None
+    out = []
+    for staff in data.get("data") or []:
+        for item in staff.get("available_slots") or []:
+            if item.get("date") != day.isoformat():
+                continue
+            for slot in item.get("slots") or []:
+                start = _parse_utc(slot.get("from_utc")
+                                   or slot.get("from"))
+                if start is None:
+                    continue
+                local = start.astimezone(MADRID_TZ)
+                out.append({"from_utc": slot.get("from_utc"),
+                            "time": local.strftime("%H:%M"),
+                            "available": bool(slot.get("available"))})
+    out.sort(key=lambda s: s["from_utc"] or "")
+    return out
+
+
+def _starts_from_slots(slots, day, duration_min, part):
+    """Bookable start times ("HH:MM" Madrid) from one day's slots:
+    starts where `duration_min` fits in consecutive free 15-minute
+    slots, in the requested part ("mañana" before 14:00, "tarde"
+    from 14:00, None = the whole day). Same-day starts less than
+    30 minutes away are skipped. [] means nothing fits."""
+    need = max(1, -(-duration_min // BOOKING_SLOT_STEP_MINUTES))
+    now_madrid = _madrid_now()
+    starts = []
+    for i in range(len(slots) - need + 1):
+        window = slots[i:i + need]
+        if not all(s["available"] for s in window):
+            continue
+        first = _parse_utc(window[0]["from_utc"])
+        last = _parse_utc(window[-1]["from_utc"])
+        if first is None or last is None:
+            continue
+        if (last - first) != timedelta(
+                minutes=BOOKING_SLOT_STEP_MINUTES * (need - 1)):
+            continue  # gap in the grid: not really consecutive
+        local = first.astimezone(MADRID_TZ)
+        if local.date() != day:
+            continue
+        hour = int(local.strftime("%H"))
+        if part == "mañana" and hour >= BOOKING_PART_SPLIT_HOUR:
+            continue
+        if part == "tarde" and hour < BOOKING_PART_SPLIT_HOUR:
+            continue
+        if day == now_madrid.date() and local <= now_madrid + timedelta(
+                minutes=BOOKING_SAME_DAY_MIN_AHEAD):
+            continue
+        starts.append(local.strftime("%H:%M"))
+    return starts
+
+
+def _spaced_starts(starts):
+    """Keep start times at least 30 minutes apart (for offers):
+    offering 15:00 and 15:15 for a 30-minute appointment is the
+    same slot twice. The patient can still name any exact time and
+    it is checked in Docfav."""
+    out = []
+    for t in starts:
+        if out:
+            last_h, last_m = (int(x) for x in out[-1].split(":"))
+            h, m = (int(x) for x in t.split(":"))
+            if (h * 60 + m) - (last_h * 60 + last_m) < 30:
+                continue
+        out.append(t)
+    return out
+
+
+def _docfav_offer_slots(day, part, duration_min):
+    """Slots to offer the patient: a list of {"date": iso,
+    "time": "HH:MM"} (Madrid), at most BOOKING_OFFER_COUNT, or None
+    when Docfav could not be read. Order: the requested day and
+    part first, then the other part the same day, then the requested
+    part on the next days (up to BOOKING_LOOKAHEAD_DAYS), then the
+    other part on those days - the nearest free slots. [] means
+    nothing free in that window (not a Docfav failure)."""
+    other = "tarde" if part == "mañana" else "mañana"
+    parts = [part, other] if part in ("mañana", "tarde") else [None]
+    offered = []
+    for offset in range(BOOKING_LOOKAHEAD_DAYS + 1):
+        d = day + timedelta(days=offset)
+        slots = _docfav_day_slots(d)
+        if slots is None:
+            return None
+        for p in parts:
+            for t in _spaced_starts(
+                    _starts_from_slots(slots, d, duration_min, p)):
+                offered.append({"date": d.isoformat(), "time": t})
+                if len(offered) >= BOOKING_OFFER_COUNT:
+                    return offered
+    return offered
+
+
+def _docfav_is_start_free(day, time_str, duration_min):
+    """Is this exact start (Madrid date + "HH:MM") bookable?
+    True/False, or None when Docfav could not be read."""
+    slots = _docfav_day_slots(day)
+    if slots is None:
+        return None
+    return time_str in _starts_from_slots(slots, day, duration_min, None)
+
+
+_WEEKDAYS_ES = ("lunes", "martes", "miercoles", "jueves", "viernes",
+                "sabado", "domingo")
+_TIME_WORDS_ES = {"una": 1, "dos": 2, "tres": 3, "cuatro": 4,
+                  "cinco": 5, "seis": 6, "siete": 7, "ocho": 8,
+                  "nueve": 9, "diez": 10, "once": 11, "doce": 12}
+
+
+def _resolve_day(text, norm):
+    """The concrete Madrid date the patient named, or None.
+    "hoy", "mañana", "pasado mañana", a weekday name (the nearest
+    one, today included), "el 16" (the next 16th) or "el 16 de
+    diciembre". "por la mañana"/"por la tarde" are the part of the
+    day, not the day itself, and are ignored here."""
+    today = _madrid_now().date()
+    stripped = norm.replace("por la manana", "").replace("por la tarde", "")
+    # Times are not days: "a las 15:30" arrives in the norm as
+    # "a las 15 30" (no punctuation) and must not resolve to the 30th.
+    stripped = re.sub(r"\ba las \d{1,2}( \d{2})?\b", "", stripped)
+    stripped = re.sub(r"\blas \d{1,2}( \d{2})?\b", "", stripped)
+    stripped = re.sub(r"\b\d{1,2} \d{2}\b", "", stripped)
+    if "pasado manana" in stripped:
+        return today + timedelta(days=2)
+    if re.search(r"\bmanana\b", stripped):
+        return today + timedelta(days=1)
+    if re.search(r"\bhoy\b", stripped):
+        return today
+    # A day number beats a weekday name ("el jueves 17" is the 17th,
+    # not the nearest Thursday).
+    m = re.search(r"\b(\d{1,2})\s+de\s+([a-z]+)", stripped)
+    if m and m.group(2) in _MONTHS_ES:
+        month = _MONTHS_ES.index(m.group(2)) + 1
+        try:
+            cand = date(today.year, month, int(m.group(1)))
+        except ValueError:
+            return None
+        if cand < today:
+            try:
+                cand = date(today.year + 1, month, int(m.group(1)))
+            except ValueError:
+                return None
+        return cand
+    m = re.search(r"\b(\d{1,2})\b", stripped)
+    if m:
+        want = int(m.group(1))
+        for delta in range(0, 62):
+            cand = today + timedelta(days=delta)
+            if cand.day == want:
+                return cand
+    for i, name in enumerate(_WEEKDAYS_ES):
+        if re.search(r"\b" + name + r"\b", stripped):
+            return today + timedelta(days=(i - today.weekday()) % 7)
+    return None
+
+
+def _parse_time_in_text(norm):
+    """An explicit time in the message ("a las 16:00", "las 16",
+    "las cuatro"), as "HH:MM" (Madrid), or None. The norm has no
+    punctuation: "16:00" arrives as "16 00"."""
+    m = re.search(r"\b(\d{1,2}) (\d{2})\b", norm)
+    if m:
+        return "%02d:%s" % (int(m.group(1)), m.group(2))
+    m = re.search(r"\ba las (\d{1,2})\b", norm)
+    if m:
+        return "%02d:00" % int(m.group(1))
+    m = re.search(r"\blas ([a-z]+)\b", norm)
+    if m and m.group(1) in _TIME_WORDS_ES:
+        return "%02d:00" % _TIME_WORDS_ES[m.group(1)]
+    return None
+
+
+def _join_es(items):
+    """["a", "b", "c"] -> "a, b y c"."""
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + " y " + items[-1]
+
+
+def _format_day_es(day):
+    """date -> "el jueves 17 de diciembre"."""
+    return "el %s %s" % (_WEEKDAYS_ES[day.weekday()],
+                         _format_date_es(day.isoformat()))
+
+
+def _format_slot_es(slot):
+    """{"date": iso, "time": "HH:MM"} -> "el jueves 17 de diciembre
+    a las 16:00"."""
+    return "%s a las %s" % (_format_day_es(
+        date.fromisoformat(slot["date"])), slot["time"])
+
+
+def _format_slot_options(offered):
+    """The offered slots as one short phrase: "el jueves 17 a las
+    16:00, 16:30 y 17:00" (grouped by day)."""
+    by_day = {}
+    for slot in offered:
+        by_day.setdefault(slot["date"], []).append(slot["time"])
+    parts = []
+    for day_iso, times in by_day.items():
+        day = date.fromisoformat(day_iso)
+        parts.append("el %s %s a las %s" % (
+            _WEEKDAYS_ES[day.weekday()],
+            _format_date_es(day_iso), _join_es(times)))
+    return _join_es(parts)
+
+
+def _team_booking_reply(state):
+    """Honest reply when Docfav cannot be reached or a booking
+    fails: the team confirms the slot, nothing is invented."""
+    day_iso = state.get("booking_date")
+    part = state.get("part")
+    when = ""
+    if day_iso:
+        try:
+            when = " " + _format_day_es(date.fromisoformat(day_iso))
+        except ValueError:
+            when = ""
+    elif part:
+        when = " por la %s" % ("mañana" if part == "mañana" else "tarde")
+    return ("Perdona, ahora mismo no puedo consultar la agenda. Le "
+            "paso al equipo que quieres venir%s y te confirman el "
+            "hueco." % when)
+
+
+def _booking_service_for(state):
+    """(service_id, service_name, duration_min) for this booking.
+    New patient / unknown topic: the valoración (30 min). Retoque:
+    the treatment's service when known. A topic with no known
+    Docfav service id falls back to the valoración - the doctor
+    decides in the visit (flagged for Agustin to confirm)."""
+    booking_for = state.get("booking_for")
+    topic = state.get("topic")
+    zones = set(state.get("zones") or [])
+    if booking_for == "revision" or topic == "revision":
+        return (SERVICE_REVISION, "revisión", BOOKING_REVISION_DURATION)
+    if booking_for == "retoque":
+        zone = state.get("booking_zone")
+        if zone == "labios":
+            return (SERVICE_LABIOS, "retoque de labios",
+                    BOOKING_DEFAULT_DURATION)
+        return (SERVICE_BOTOX_3, "retoque", BOOKING_DEFAULT_DURATION)
+    if booking_for == "labios" or topic == "labios":
+        return (SERVICE_LABIOS, "labios", BOOKING_DEFAULT_DURATION)
+    if booking_for == "botox" or topic == "botox":
+        if zones == {"entrecejo", "frente"}:
+            return (SERVICE_BOTOX_2, "Botox 2 zonas",
+                    BOOKING_DEFAULT_DURATION)
+        if len(zones) >= 3:
+            return (SERVICE_BOTOX_3, "Botox 3 zonas",
+                    BOOKING_DEFAULT_DURATION)
+        return (SERVICE_VALORACION, "valoración",
+                BOOKING_DEFAULT_DURATION)
+    if booking_for == "Polinucleótidos" or topic == "Polinucleótidos":
+        return (SERVICE_POLINUCLEOTIDOS, "polinucleótidos",
+                BOOKING_DEFAULT_DURATION)
+    return (SERVICE_VALORACION, "valoración", BOOKING_DEFAULT_DURATION)
+
+
+def _docfav_create_client(firstname, lastname, phone):
+    """Create a Docfav client. Returns the client id, or None."""
+    body = {"firstname": firstname, "lastname": lastname,
+            "phone": phone, "country_code": "ES"}
+    data = _docfav_post("/backofficeclinics/{clinic}/clients", body)
+    if not data:
+        return None
+    created = data.get("data") or {}
+    return created.get("id")
+
+
+def _docfav_create_appointment(client_id, service_id, start_utc,
+                               end_utc):
+    """Create a confirmed appointment. Body shape verified 8
+    December 2026 (helper docfav.py). Never force=true.
+    Returns the appointment id, or None."""
+    body = {"client": client_id, "timezone": "Europe/Madrid",
+            "appointments": [{"service": service_id,
+                              "back_office_staff_calendar":
+                                  DOCFAV_STAFF_CALENDAR_ID,
+                              "from": start_utc, "to": end_utc}],
+            "send_reminder": True, "behaviour": "confirmed"}
+    data = _docfav_post("/backofficeclinics/{clinic}/appointments",
+                        body)
+    if not data:
+        return None
+    created = data.get("data") or {}
+    appts = created.get("appointments") or []
+    if appts and isinstance(appts[0], dict):
+        return appts[0].get("id")
+    return created.get("id")
+
+
+def _docfav_verify_appointment(client_id, start_utc):
+    """Re-read Docfav and check the appointment exists: the day's
+    appointments for this client, matching the start instant.
+    True/False, or None when the read itself failed."""
+    start = _parse_utc(start_utc)
+    if start is None:
+        return False
+    day = start.astimezone(MADRID_TZ).date()
+    path = ("/backofficeclinics/{clinic}/availability?"
+            "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
+            "result_type=appointments&local_start_date=%s&"
+            "local_end_date=%s"
+            % ((day - timedelta(days=1)).isoformat(), day.isoformat(),
+               day.isoformat(), day.isoformat()))
+    data = _docfav_get(path)
+    if data is None:
+        return None
+    for appt in (data.get("data") or {}).get("appointments") or []:
+        if appt.get("client_id") != client_id:
+            continue
+        if _parse_utc(appt.get("booked_from") or "") == start:
+            return True
+    return False
+
+
+def _book_appointment(state, sender):
+    """Create the Docfav appointment for the confirmed slot.
+    Returns (status, text, state):
+      "booked" - created and verified in Docfav; text confirms.
+      "taken"  - the slot was taken meanwhile; state has fresh
+                 booking_slots and stage "slots" with the
+                 alternatives text.
+      "failed" - Docfav unreachable or creation failed; nothing is
+                 confirmed, the reply passes it to the team.
+    Never claims a booking that did not happen."""
+    state = dict(state)
+    service_id, service_name, duration = _booking_service_for(state)
+    day_iso = state.get("booking_date")
+    time_str = state.get("booking_time")
+    if not day_iso or not time_str:
+        return ("failed",
+                "Perdona, no tengo el día y la hora apuntados. ¿Me "
+                "dices qué día y a qué hora te viene bien?", state)
+    try:
+        day = date.fromisoformat(day_iso)
+    except ValueError:
+        return ("failed", _team_booking_reply(state), state)
+    start_local = datetime(day.year, day.month, day.day,
+                           int(time_str[:2]), int(time_str[3:5]),
+                           tzinfo=MADRID_TZ)
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = start_utc + timedelta(minutes=duration)
+    start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Final availability check right before creating: the slot may
+    # have been taken between the offer and the confirmation.
+    free = _docfav_is_start_free(day, time_str, duration)
+    if free is None:
+        return ("failed", _team_booking_reply(state), state)
+    if not free:
+        offered = _docfav_offer_slots(day, state.get("part"), duration)
+        if offered is None:
+            return ("failed", _team_booking_reply(state), state)
+        if not offered:
+            state["stage"] = "done"
+            state["topic"] = None
+            return ("failed",
+                    "Perdona, ese hueco se acaba de ocupar y no queda "
+                    "ninguno libre en los próximos días. Le paso al "
+                    "equipo que quieres venir y te confirman.", state)
+        state["booking_slots"] = offered
+        state["stage"] = "slots"
+        return ("taken",
+                "Perdona, ese hueco se acaba de ocupar. Lo más "
+                "cercano que hay es %s. ¿Te viene bien alguno?"
+                % _format_slot_options(offered), state)
+    # Client: the known Docfav client, or the one just created.
+    client_id = state.get("booking_client_id") or state.get("client_id")
+    if not client_id:
+        # Make sure the patient really is not in Docfav before
+        # creating a client (the first check may have failed).
+        state = _ensure_docfav_checked(sender, state)
+        client_id = state.get("client_id")
+    if not client_id:
+        if not state.get("patient_checked"):
+            return ("failed", _team_booking_reply(state), state)
+        firstname = state.get("booking_firstname") or ""
+        lastname = state.get("booking_lastname") or ""
+        phone = sender if sender and sender.startswith("+") else (
+            "+" + sender if sender else "")
+        client_id = _docfav_create_client(firstname, lastname, phone)
+        if not client_id:
+            return ("failed", _team_booking_reply(state), state)
+        state["booking_client_id"] = client_id
+    appt_id = _docfav_create_appointment(client_id, service_id,
+                                         start_iso, end_iso)
+    if not appt_id:
+        return ("failed", _team_booking_reply(state), state)
+    verified = _docfav_verify_appointment(client_id, start_iso)
+    if verified is False:
+        # Created but not found on re-read: do not confirm a booking
+        # that cannot be seen in Docfav.
+        return ("failed", _team_booking_reply(state), state)
+    # verified True, or None (re-read failed but creation returned
+    # an id): the booking exists as far as Docfav reported it.
+    name = state.get("patient_name") or state.get("booking_firstname")
+    confirm = "Listo%s, tu %s queda reservada para %s." % (
+        ", " + name if name else "", service_name,
+        _format_slot_es({"date": day_iso, "time": time_str}))
+    if service_id == SERVICE_VALORACION:
+        confirm += " " + VALORACION_REPLY
+    state["stage"] = "done"
+    state["topic"] = None
+    state["booking_for"] = None
+    return ("booked", confirm, state)
 
 
 # --- Learned answers (approved by Agustin) -------------------------------
@@ -1591,10 +2129,17 @@ def _botox_explanation(norm):
 
 
 def _part_of_day(norm):
-    """'mañana' or 'tarde' when the patient picks mornings/afternoons."""
+    """'mañana' or 'tarde' when the patient picks mornings/afternoons.
+
+    The bare word "mañana" means tomorrow, not the morning: only
+    "por la mañana"/"por las mañanas" (and similar) count as the
+    morning part. "tarde" on its own is the afternoon (in the
+    booking context "más tarde" also means later in the day)."""
     if "tarde" in norm:
         return "tarde"
-    if "manana" in norm:
+    if "por la manana" in norm or "por las mananas" in norm or \
+            "a la manana" in norm or "de manana" in norm or \
+            "mananas" in norm:
         return "mañana"
     return None
 
@@ -1930,25 +2475,215 @@ def _booking_for_text(norm, state):
         if not zone and state.get("booking_zone"):
             zone = " de " + state["booking_zone"]
         return " para el retoque%s" % zone
+    if state.get("booking_for") == "revision":
+        return " para la revisión"
     booking_for = state.get("booking_for")
     if booking_for:
         return " para la valoración de %s" % booking_for
     return " para la valoración"
 
 
-def _reserva_reply(norm, state, text):
-    """Booking flow. The bot NEVER claims a slot exists: it asks
-    mornings/afternoons first, then the day, then passes the
-    preference to the team to confirm the slot."""
+def _prefers_last(norm):
+    """True when the patient wants the latest slot ("a última hora",
+    "lo más tarde")."""
+    return _contains_any(norm, ("ultima hora", "lo mas tarde",
+                                "ultima cita"))
+
+
+def _offer_day_slots(state, day, sender, prefer_last=False):
+    """Check Docfav for the day (+part) and offer real free slots.
+    Returns (reply, state). Docfav failure or no free slots: the
+    booking is passed to the team, stage done. prefer_last ("a
+    última hora") offers the latest free slots of the day and part,
+    not the earliest."""
+    state = dict(state)
+    service_id, service_name, duration = _booking_service_for(state)
+    state["booking_service_id"] = service_id
+    state["booking_service_name"] = service_name
+    state["booking_duration"] = duration
+    state["booking_date"] = day.isoformat()
+    offered = _docfav_offer_slots(day, state.get("part"), duration)
+    if offered is None:
+        state["stage"] = "done"
+        state["topic"] = None
+        return (_team_booking_reply(state), state)
+    if prefer_last:
+        slots = _docfav_day_slots(day)
+        if slots is None:
+            state["stage"] = "done"
+            state["topic"] = None
+            return (_team_booking_reply(state), state)
+        starts = _spaced_starts(_starts_from_slots(
+            slots, day, duration, state.get("part")))
+        last = starts[-BOOKING_OFFER_COUNT:]
+        if last:
+            offered = [{"date": day.isoformat(), "time": t}
+                       for t in last]
+    if not offered:
+        state["stage"] = "done"
+        state["topic"] = None
+        return ("Perdona, no queda ningún hueco libre en los próximos "
+                "días. Le paso al equipo que quieres venir y te "
+                "confirman.", state)
+    state["booking_slots"] = offered
+    state["stage"] = "slots"
+    if offered[0]["date"] == day.isoformat():
+        # The offer may have fallen back to the other part of the
+        # day (no morning slots, so an afternoon one): say so, never
+        # present an afternoon slot as if it were a morning one.
+        part = state.get("part")
+        first_hour = int(offered[0]["time"].split(":")[0])
+        first_part = ("mañana" if first_hour < BOOKING_PART_SPLIT_HOUR
+                      else "tarde")
+        if part in ("mañana", "tarde") and first_part != part:
+            return ("Por la %s no queda hueco libre. Lo más cercano "
+                    "que hay es %s. ¿Te viene bien alguno?"
+                    % (part, _format_slot_options(offered)), state)
+        return ("Perfecto, tienes hueco %s. ¿Cuál te viene mejor?"
+                % _format_slot_options(offered), state)
+    return ("Para %s no queda hueco libre. Lo más cercano que hay es "
+            "%s. ¿Te viene bien alguno?"
+            % (_format_day_es(day), _format_slot_options(offered)), state)
+
+
+def _after_slot_chosen(state, slot, sender):
+    """The patient picked a slot: ask the full name when it is not
+    known, otherwise book straight away."""
+    state = dict(state)
+    state["booking_date"] = slot["date"]
+    state["booking_time"] = slot["time"]
+    state["booking_slots"] = []
+    if state.get("is_patient") and state.get("patient_name"):
+        return _finish_booking(state, sender)
+    if state.get("booking_fullname"):
+        return _finish_booking(state, sender)
+    state["stage"] = "name"
+    return ("Perfecto, te lo apunto para %s. ¿Me dices tu nombre "
+            "completo para dejar la cita a tu nombre?"
+            % _format_slot_es(slot), state)
+
+
+def _finish_booking(state, sender):
+    """Create the appointment in Docfav and confirm it."""
+    status, text, state = _book_appointment(state, sender)
+    if status == "booked":
+        state["stage"] = "done"
+        state["topic"] = None
+        state["booking_for"] = None
+    elif status == "taken":
+        state["stage"] = "slots"
+    else:
+        state["stage"] = "done"
+        state["topic"] = None
+    return (text, state)
+
+
+def _slots_reply(norm, state, text, sender):
+    """The patient is choosing between the offered slots."""
+    state = dict(state)
+    offered = state.get("booking_slots") or []
+    service_id, service_name, duration = _booking_service_for(state)
+    # A different day named: re-offer for that day.
+    day = _resolve_day(text, norm)
+    if day is not None and day.isoformat() != state.get("booking_date"):
+        part = _part_of_day(norm) or state.get("part")
+        if part:
+            state["part"] = part
+        return _offer_day_slots(state, day, sender,
+                                _prefers_last(norm))
+    # An exact time named: check it in Docfav, even if it was not
+    # in the offer (the offer only showed three).
+    want = _parse_time_in_text(norm)
+    if want:
+        if day is None:
+            try:
+                day = date.fromisoformat(state.get("booking_date"))
+            except (TypeError, ValueError):
+                day = None
+        if day is not None:
+            free = _docfav_is_start_free(day, want, duration)
+            if free is None:
+                return (_team_booking_reply(state), state)
+            if free:
+                return _after_slot_chosen(
+                    state, {"date": day.isoformat(), "time": want},
+                    sender)
+            offered = _docfav_offer_slots(day, state.get("part"),
+                                          duration)
+            if offered is None:
+                return (_team_booking_reply(state), state)
+            if not offered:
+                state["stage"] = "done"
+                state["topic"] = None
+                return ("Perdona, a esa hora no hay hueco y no queda "
+                        "ninguno libre en los próximos días. Le paso "
+                        "al equipo que quieres venir y te confirman.",
+                        state)
+            state["booking_slots"] = offered
+            state["stage"] = "slots"
+            return ("A las %s no queda hueco. Lo más cercano que hay "
+                    "es %s. ¿Te viene bien alguno?"
+                    % (want, _format_slot_options(offered)), state)
+    # "la primera" / "la segunda" / yes to a single offered slot.
+    for word, idx in (("primera", 0), ("primero", 0),
+                      ("segunda", 1), ("segundo", 1),
+                      ("tercera", 2), ("tercero", 2)):
+        if word in norm.split() and len(offered) > idx:
+            return _after_slot_chosen(state, offered[idx], sender)
+    if len(offered) == 1 and _contains_any(
+            norm, ("si", "vale", "perfecto", "de acuerdo", "genial",
+                   "me viene bien", "me va bien")):
+        return _after_slot_chosen(state, offered[0], sender)
+    if _contains_any(norm, ("no me viene", "no puedo", "otro dia",
+                            "otra hora", "mas tarde", "mas temprano")):
+        state["stage"] = "day"
+        return ("Vale, ¿qué otro día te vendría bien?", state)
+    # Unclear: clarify once with the offered times.
+    if offered:
+        return ("¿Cuál te viene mejor de esos huecos? %s."
+                % _format_slot_options(offered), state)
+    return ("¿Qué día y a qué hora te viene bien?", state)
+
+
+def _name_reply(norm, state, text, sender):
+    """The patient gave their full name (stage "name")."""
+    state = dict(state)
+    name = (text or "").strip()
+    for prefix in ("me llamo", "soy", "mi nombre es"):
+        if _norm(name).startswith(prefix):
+            name = name[len(prefix):].strip()
+    if not name or _mentions_day(norm) or _parse_time_in_text(norm) \
+            or norm.strip() in ("si", "vale", "ok", "de acuerdo"):
+        return ("¿Me dices tu nombre completo, nombre y apellidos?",
+                state)
+    parts = name.split()
+    if len(parts) < 2 and not state.get("booking_name_asked_once"):
+        state["booking_name_asked_once"] = True
+        return ("¿Me dices tu nombre completo, con nombre y "
+                "apellidos?", state)
+    state["booking_firstname"] = parts[0]
+    state["booking_lastname"] = " ".join(parts[1:])
+    state["booking_fullname"] = name
+    return _finish_booking(state, sender)
+
+
+def _reserva_reply(norm, state, text, sender=None):
+    """Booking flow (Agustin, voice call 10 December 2026). The bot
+    checks real Docfav availability before offering any slot, asks
+    for the full name only when it is not already known, and books
+    the appointment in Docfav. Stages: part -> day -> slots ->
+    name -> done."""
     state = dict(state)
     stage = state.get("stage")
     if _contains_any(norm, ("ya nos conocemos", "nos conocemos")):
         # Acknowledgement, not an answer to the pending question:
         # acknowledge warmly and ask the pending question once, in
-        # context, instead of repeating the same line flatly. This
-        # counts as asking the mornings/afternoons question.
+        # context, instead of repeating the same line flatly.
         if stage == "day":
             return ("¡Claro! ¿Qué día te vendría bien?", state)
+        if stage == "slots":
+            return ("¡Claro! ¿Cuál de los huecos te viene mejor?",
+                    state)
         state["part_asked"] = True
         return ("¡Claro! ¿Por la mañana o por la tarde te viene "
                 "mejor?", state)
@@ -1956,7 +2691,7 @@ def _reserva_reply(norm, state, text):
                             "precio", "seña", "cuanto vale",
                             "hay que pagar")):
         # Cost of the valoración, asked mid-booking: answer it with
-        # the seña wording and keep the booking stage.
+        # the approved seña wording and keep the booking stage.
         return (VALORACION_REPLY, state)
     if stage == "part":
         part = _part_of_day(norm)
@@ -1965,69 +2700,57 @@ def _reserva_reply(norm, state, text):
             state["part"] = part
             return ("Perfecto. ¿Qué día te vendría bien?", state)
         # The patient answers with a day directly ("el 16 a última
-        # hora"): take it as the booking request instead of repeating
+        # hora"): check Docfav for that day instead of repeating
         # the mornings/afternoons question.
-        if _mentions_day(norm):
-            reply = ("Perfecto. Le paso al equipo que quieres venir "
-                     "%s%s y te confirman el hueco."
-                     % (_extract_day(text, norm),
-                        _booking_for_text(norm, state)))
-            state["stage"] = "done"
-            state["topic"] = None
-            return (reply, state)
+        day = _resolve_day(text, norm)
+        if day is not None:
+            return _offer_day_slots(state, day, sender,
+                                    _prefers_last(norm))
         # Agustin (voice, 10 December 2026): never repeat the same
         # question twice in a conversation. The mornings/afternoons
         # question was already asked once and the patient did not
         # answer it: do not ask it again, let them say when it suits
-        # them and pass that to the team.
+        # them and the bot checks it in Docfav.
         if state.get("part_asked"):
             state["stage"] = "day"
-            return ("Dime tú qué día y a qué hora te viene bien y se "
-                    "lo paso al equipo para que te confirmen el "
-                    "hueco.", state)
+            return ("Dime tú qué día y a qué hora te viene bien y "
+                    "miro qué huecos libres hay.", state)
         state["part_asked"] = True
         return ("¿Prefieres por las mañanas o por las tardes?", state)
     if stage == "day":
-        # Day and part together ("El 17 por la tarde"): confirm
-        # directly, do not ask the day again.
-        if _mentions_day(norm):
+        # Day and part together ("El 17 por la tarde"): check
+        # Docfav directly, do not ask the day again.
+        day = _resolve_day(text, norm)
+        if day is None:
             part = _part_of_day(norm)
             if part:
                 state["part"] = part
-            reply = ("Perfecto. Le paso al equipo que quieres venir "
-                     "%s por la %s%s y te confirman el hueco."
-                     % (_extract_day(text, norm),
-                        state.get("part") or "mañana",
-                        _booking_for_text(norm, state)))
-            booking_for = state.get("booking_for")
-            if booking_for and booking_for != "retoque":
-                state["topic"] = booking_for
-                state["stage"] = "informed"
-                state["booking_for"] = None
-            else:
-                state["stage"] = "done"
-                state["topic"] = None
-            return (reply, state)
-        part = _part_of_day(norm)
+                return ("Perfecto. ¿Qué día te vendría bien?", state)
+            # Acknowledgement ("vale", "ok"): the day question is
+            # still pending, ask it. Anything else falls through to
+            # the normal flow instead of confirming a non-day.
+            if norm.strip() in ("vale", "ok", "perfecto", "si", "claro",
+                                "vale gracias", "de acuerdo"):
+                return ("¿Qué día te vendría bien?", state)
+            return (None, state)
+        part = _part_of_day(norm) or state.get("part")
         if part:
             state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien?", state)
-        # Acknowledgement ("vale", "ok"): the day question is still
-        # pending, ask it. Anything else falls through to the normal
-        # flow instead of confirming a non-day as a day.
-        if norm.strip() in ("vale", "ok", "perfecto", "si", "claro",
-                            "vale gracias", "de acuerdo"):
-            return ("¿Qué día te vendría bien?", state)
-        return (None, state)
+        return _offer_day_slots(state, day, sender,
+                                _prefers_last(norm))
+    if stage == "slots":
+        return _slots_reply(norm, state, text, sender)
+    if stage == "name":
+        return _name_reply(norm, state, text, sender)
     return (None, state)
 
 
-def _motive_reply(norm, state, text):
+def _motive_reply(norm, state, text, sender=None):
     """Answer to the motive question for a known patient (Docfav
     check): are they here for a revisión of their last treatment, or
-    for something new? A confirmed revisión is booked by asking
-    mornings/afternoons first, then the day - never claiming a slot
-    exists."""
+    for something new? A confirmed revisión is booked like any
+    other appointment: mornings/afternoons first, then the day,
+    then real Docfav availability - never claiming a slot exists."""
     state = dict(state)
     stage = state.get("stage")
     service = state.get("last_service") or "el tratamiento"
@@ -2067,13 +2790,14 @@ def _motive_reply(norm, state, text):
             state["part"] = part
             return ("Perfecto. ¿Qué día te vendría bien para la "
                     "revisión?", state)
-        reply = ("Perfecto. Le paso al equipo que quieres venir %s por "
-                 "la %s para la revisión de %s y te confirman el hueco."
-                 % (text.strip(), state.get("part") or "mañana",
-                    service))
-        state["stage"] = "done"
-        state["topic"] = None
-        return (reply, state)
+        day = _resolve_day(text, norm)
+        if day is None:
+            return ("¿Qué día te vendría bien para la revisión?",
+                    state)
+        state["topic"] = "reserva"
+        state["booking_for"] = "revision"
+        return _offer_day_slots(state, day, sender,
+                                _prefers_last(norm))
     return (None, state)
 
 
@@ -2192,6 +2916,66 @@ def _wrap(replies, state):
     return replies, state
 
 
+def _booking_in_progress(norm, state, text, sender, topics):
+    """Booking already in progress (motive stages, or topic
+    "reserva"): handle the message with the booking state machine.
+    Returns (reply|None, state). None means the message is not a
+    booking step (a named treatment wins over the motive question;
+    a new treatment mid-booking falls through to the switch logic)
+    and the caller should answer it another way. Shared by the
+    script engine and the Claude engine so both behave the same."""
+    state = dict(state)
+    if state.get("stage") in ("motive", "motive_part", "motive_day") \
+            and not topics:
+        reply, state = _motive_reply(norm, state, text, sender)
+        return (reply, state) if reply is not None else (None, state)
+    if state.get("topic") == "reserva" and (
+            not topics or topics == [state.get("booking_for")] or
+            (state.get("booking_for") == "retoque" and topics and
+             topics[0] in ("botox", "labios"))):
+        reply, state = _reserva_reply(norm, state, text, sender)
+        return (reply, state) if reply is not None else (None, state)
+    return (None, state)
+
+
+def _booking_intent(norm, state, text, topics):
+    """The patient wants to book (availability/day named, or "pedir
+    cita"/"reservar"): mornings/afternoons first. Returns
+    (reply|None, state). Shared by the script engine and the Claude
+    engine so both behave the same."""
+    state = dict(state)
+    if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
+                            "huecos", "cuando puedo", "cuando podria",
+                            "que dias", "que dia", "agenda", "pedir cita",
+                            "pedir una cita", "quiero pedir",
+                            "me gustaria pedir", "quisiera pedir",
+                            "quiero cita", "quiero una cita", "reservar",
+                            "reservar una cita", "pedir hora",
+                            "sacar cita", "sacar una cita", "agendar",
+                            "agendar una cita", "necesito una cita",
+                            "necesito cita", "cita para",
+                            "quiero reservar")) \
+            or _mentions_day(norm):
+        if "retoque" in norm:
+            # A touch-up is a retoque, not a valoración: remember it
+            # (and its zone) so the confirmation says so.
+            state["booking_for"] = "retoque"
+            zones = _named_zones(norm)
+            if not zones and "labios" in norm:
+                zones = ["labios"]
+            state["booking_zone"] = zones[0] if zones else None
+        elif topics:
+            state["booking_for"] = topics[0]
+        elif state.get("topic") not in (None, "reserva"):
+            state["booking_for"] = state["topic"]
+        state["topic"] = "reserva"
+        state["stage"] = "part"
+        state["part_asked"] = True
+        return ("¿Prefieres por las mañanas o por las tardes? Así te "
+                "busco un hueco libre.", state)
+    return (None, state)
+
+
 def generate_replies(text, state=None, sender=None):
     """Main entry point. Returns (list_of_reply_texts, new_state).
 
@@ -2201,9 +2985,12 @@ def generate_replies(text, state=None, sender=None):
       1. Escalations (alarm / complaint / medical / human / photo)
       2. Closing ("gracias", "listo")
       3. Topic switch pending (stage "switch")
-      4. Booking in progress (topic "reserva")
+      4. Booking in progress (topic "reserva" / motive stages):
+         real Docfav availability, offer only free slots, ask the
+         full name only when unknown, book in Docfav and confirm
       5. Answer to the investigate-first question (stage "asked")
-      6. Availability / month / day named -> mornings-afternoons first
+      6. Availability / month / day named -> mornings-afternoons
+         first (then the booking flow above)
       7. Topics named: one message per topic, in order
       8. Follow-up in the current topic (price / duration / "en qué
          consiste" / acknowledgement), from state, never the fallback
@@ -2285,28 +3072,15 @@ def generate_replies(text, state=None, sender=None):
 
     topics = _detect_topics(norm)
 
-    # 3b. A motive question is pending (Docfav patient check): the
-    # patient was asked whether they come for a revisión of their
-    # last treatment or for something new. A named treatment in the
-    # answer wins over this - it goes to the normal topic flow.
-    if state.get("stage") in ("motive", "motive_part", "motive_day") \
-            and not topics:
-        reply, state = _motive_reply(norm, state, text)
-        if reply is not None:
-            return _wrap([reply], state)
-
-    # 4. Booking in progress - but only when the message names no
-    # treatment topic. A new treatment raised mid-booking (e.g.
-    # ojeras after labios) falls through to the switch logic below.
-    # A zone named mid-booking for a retoque (e.g. "frente" while
-    # booking a retoque de frente) still belongs to the booking.
-    if state.get("topic") == "reserva" and (
-            not topics or topics == [state.get("booking_for")] or
-            (state.get("booking_for") == "retoque" and topics and
-             topics[0] in ("botox", "labios"))):
-        reply, state = _reserva_reply(norm, state, text)
-        if reply is not None:
-            return _wrap([reply], state)
+    # 3b+4. Booking in progress (motive question pending, or a
+    # reserva already open) - shared with the Claude engine, see
+    # _booking_in_progress. A named treatment in the answer wins
+    # over the motive question, and a new treatment raised
+    # mid-booking falls through to the switch logic below.
+    reply, state = _booking_in_progress(norm, state, text, sender,
+                                        topics)
+    if reply is not None:
+        return _wrap([reply], state)
 
     # 5. The bot asked its investigate-first question and this message
     # answers it: stay in that topic, even if the answer contains a
@@ -2330,36 +3104,15 @@ def generate_replies(text, state=None, sender=None):
 
     # 6. Availability, or a month/day named: the patient already
     # showed interest in booking, so now it is right to ask for a
-    # day - but mornings/afternoons FIRST, and never claim a slot
-    # exists: the bot cannot check Docfav live. Same when the patient
-    # says outright they want to book ("pedir cita", "reservar"): the
-    # booking intent wins over the topic, so a "cita para retoque de
-    # frente" gets mornings/afternoons, never a treatment info dump.
-    if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
-                            "huecos", "cuando puedo", "cuando podria",
-                            "que dias", "que dia", "agenda", "pedir cita",
-                            "quiero cita", "quiero una cita", "reservar",
-                            "pedir hora", "sacar cita", "agendar",
-                            "quiero reservar")) \
-            or _mentions_day(norm):
-        if "retoque" in norm:
-            # A touch-up is a retoque, not a valoración: remember it
-            # (and its zone) so the confirmation says so.
-            state["booking_for"] = "retoque"
-            zones = _named_zones(norm)
-            if not zones and "labios" in norm:
-                zones = ["labios"]
-            state["booking_zone"] = zones[0] if zones else None
-        elif topics:
-            state["booking_for"] = topics[0]
-        elif state.get("topic") not in (None, "reserva"):
-            state["booking_for"] = state["topic"]
-        state["topic"] = "reserva"
-        state["stage"] = "part"
-        state["part_asked"] = True
-        return _wrap(["¿Prefieres por las mañanas o por las tardes? "
-                      "Así le paso al equipo el hueco que buscas y te "
-                      "confirman."], state)
+    # day - but mornings/afternoons FIRST. Same when the patient
+    # says outright they want to book ("pedir cita", "reservar"):
+    # the booking intent wins over the topic, so a "cita para
+    # retoque de frente" gets mornings/afternoons, never a
+    # treatment info dump. The bot then checks real Docfav
+    # availability and offers only free slots (see _booking_intent).
+    reply, state = _booking_intent(norm, state, text, topics)
+    if reply is not None:
+        return _wrap([reply], state)
 
     # 6b. Same-day question (Florencia, 10 December 2026, Agustin):
     # yes, the treatments can be done the same day. Answer in the
@@ -2568,10 +3321,11 @@ CLAUDE_TIMEOUT_SECONDS = 20
 # any other price. Claude may ONLY use these prices.
 _CLAUDE_PRICE_TABLE = """\
 PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
-- Valoración: gratuita, 30 min. Reserva 30 €: se devuelve al asistir
-  si no se hace nada, o se descuenta del tratamiento si se hace.
-  Pago por enlace o Bizum. Si se decide, el tratamiento casi siempre
-  puede hacerse el mismo día.
+- Valoración: gratuita, 30 min. Lo que se abonan son 30 euros de
+  reserva de cita. Se devuelven cuando acudes si no te realizas nada,
+  o se descuentan del tratamiento en el caso de realizarlo. Pago por
+  enlace o Bizum. Si se decide, el tratamiento casi siempre puede
+  hacerse el mismo día.
 - Toxina botulínica (Azzalure, Galderma), arrugas: mujeres 1 zona
   220 €, 2 zonas 270 €, 3 zonas 320 €; hombres 1 zona 250 €, 2 zonas
   300 €, 3 zonas 350 €. Zonas: 1 = patas de gallo; 2 = entrecejo y
@@ -2673,7 +3427,8 @@ def _claude_system_prompt(state, text):
         "- Responde EXACTAMENTE a lo que te preguntan, ni más ni "
         "menos: si piden una cita o un retoque, NO expliques el "
         "tratamiento, pregunta directamente por las mañanas o por las "
-        "tardes y luego el día (el equipo confirma el hueco). Si piden "
+        "tardes y luego el día (el sistema comprueba la disponibilidad "
+        "real en Docfav y ofrece solo huecos libres). Si piden "
         "información de un tratamiento, explica solo ese tratamiento, "
         "sin volcar toda la ficha. Si la pregunta es corta y concreta, "
         "la respuesta también.\n"
@@ -2715,15 +3470,20 @@ def _claude_system_prompt(state, text):
         "mezclarlos. Si cambia de tema a mitad de conversación, "
         "pregunta si quiere hablar de eso ahora o dejarlo para la "
         "valoración.\n"
-        "- La valoración es gratuita (30 min) y solo se abonan 30 € "
-        "de seña, que se devuelven al asistir si no se hace nada o se "
-        "descuentan del tratamiento. No la ofrezcas en el primer "
-        "mensaje. Cuando el paciente muestra interés en reservar, "
-        "pregunta primero \"¿Prefieres por las mañanas o por las "
-        "tardes?\" y solo después el día. NUNCA ofrezcas un día u "
-        "hora concretos: no puedes comprobar la agenda, el equipo "
-        "confirma el hueco. Los tratamientos casi siempre pueden "
-        "hacerse el mismo día de la valoración.\n"
+        "- La valoración es gratuita (30 min). Lo que se abonan son "
+        "30 euros de reserva de cita. Se devuelven cuando acudes si "
+        "no te realizas nada, o se descuentan del tratamiento en el "
+        "caso de realizarlo. NUNCA presentes los 30 € como el precio "
+        "de la valoración: la valoración es gratuita, los 30 € son "
+        "solo la reserva. No la ofrezcas en el primer mensaje. Cuando "
+        "el paciente muestra interés en reservar, pregunta primero "
+        "\"¿Prefieres por las mañanas o por las tardes?\" y solo "
+        "después el día. NUNCA inventes un día ni una hora ni "
+        "confirmes una cita por tu cuenta: el sistema comprueba la "
+        "disponibilidad real en Docfav y ofrece solo huecos libres, y "
+        "la cita se crea en Docfav cuando el paciente confirma. Los "
+        "tratamientos casi siempre pueden hacerse el mismo día de la "
+        "valoración.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
@@ -2818,12 +3578,12 @@ def _claude_call(system_prompt, user_text):
 def generate_replies_claude(text, state=None, sender=None):
     """Claude reply path. Returns (list_of_reply_texts, new_state,
     engine), where engine is "claude", "claude-unknown",
-    "script-escalation" or "script-learned".
+    "script-escalation", "script-learned" or "script-booking".
 
-    Escalations, closings and learned answers are answered by the
-    script engine before Claude is called. Raises RuntimeError when
-    the Claude call fails, so the caller falls back to
-    generate_replies."""
+    Escalations, closings, learned answers and the booking state
+    machine are answered by the script engine before Claude is
+    called. Raises RuntimeError when the Claude call fails, so the
+    caller falls back to generate_replies."""
     state = dict(state or _fresh_state())
     norm = _norm(text)
     if _is_male(norm):
@@ -2864,6 +3624,20 @@ def generate_replies_claude(text, state=None, sender=None):
     learned = _learned_match(norm)
     if learned:
         return _wrap([learned], state) + ("script-learned",)
+
+    # Booking: the same state machine as the script engine, so the
+    # bot takes appointments with real Docfav availability in both
+    # engines. A booking in progress, or a new booking intent, is
+    # handled here and never reaches Claude (Claude must never
+    # invent a day or time, and never confirm a booking itself).
+    topics = _detect_topics(norm)
+    reply, state = _booking_in_progress(norm, state, text, sender,
+                                        topics)
+    if reply is not None:
+        return _wrap([reply], state) + ("script-booking",)
+    reply, state = _booking_intent(norm, state, text, topics)
+    if reply is not None:
+        return _wrap([reply], state) + ("script-booking",)
 
     raw = _claude_call(_claude_system_prompt(state, text), text)
     messages, unknown = _claude_parse(raw)
@@ -2996,39 +3770,68 @@ def _load_last_activity_from_log():
     Also restores bot-sent ids and manual takeovers, so a restart
     does not mistake the bot's own messages for manual replies, and
     a manual takeover survives a restart (when the log survives).
+
+    TWO PASSES, on purpose. Pass 1 collects EVERY bot-sent id from
+    the whole log before anything else is evaluated. Pass 2 then
+    restores activity and takeovers. The old single-pass version
+    processed lines in file order, adding a line's reply ids and
+    then evaluating that same line's statuses - so a status line
+    that landed in the log BEFORE the reply line recording its
+    message id was read as a manual human reply. That is exactly
+    what happened to Agustin's own test number on 10 December
+    2026: the bot answered him at 19:41-19:42 CET, the service
+    restarted for a deploy at 19:43:58, and the replay set a
+    takeover for him from a status whose reply line came later in
+    the file - his next four messages (19:46-19:50) were all
+    skipped as "human_takeover". A status can precede its reply
+    line because the reply line is written only after the whole
+    batch flush finishes, while a status for the first text of a
+    multi-text reply can arrive while the later texts are still
+    being sent. With two passes the order in the file no longer
+    matters: every bot-sent id is known before any status is
+    judged.
     """
     try:
         with open(LOG_FILE) as f:
             lines = f.readlines()
     except OSError:
         return
+    records = []
     for line in lines:
         try:
-            record = json.loads(line)
+            records.append(json.loads(line))
         except ValueError:
             continue
-        # Restore bot-sent ids FIRST, from every line type. The log
-        # has two line shapes: delivery lines (with "delivery", reply
-        # still null when written) and reply lines ({"id", "reply"}
-        # appended after a batch flush, NO "delivery"). The old code
-        # only looked at delivery lines for reply["message_id"] - a
-        # field that does not even exist (the real field is the list
-        # "message_ids") - so after ANY restart _bot_sent_ids was
-        # empty and the next status webhook (delivered/read) for one
-        # of the bot's own messages looked like a manual human reply:
-        # the bot then ignored that patient for 24h. That is exactly
-        # what happened to Agustin's own test number on 10 December
-        # 2026: his four test messages were all skipped as
-        # "human_takeover" because opening the chat sent read
-        # receipts for the bot's 16:26 replies, whose ids the restart
-        # had forgotten.
-        reply = record.get("reply")
-        if isinstance(reply, dict):
-            with _lock:
-                if reply.get("message_id"):
-                    _bot_sent_ids.add(reply["message_id"])
-                for mid in reply.get("message_ids") or []:
-                    _bot_sent_ids.add(mid)
+    # Pass 1: every bot-sent id in the whole log, from every line
+    # shape. The log has two line shapes: delivery lines (with
+    # "delivery", reply still null when written) and reply lines
+    # ({"id", "reply"} appended after a batch flush, NO
+    # "delivery"). The real id field is the list "message_ids"
+    # (the old code looked for reply["message_id"], a field that
+    # does not even exist, so after ANY restart _bot_sent_ids was
+    # empty and the next status webhook for one of the bot's own
+    # messages looked like a manual human reply).
+    def _collect_ids(reply):
+        if not isinstance(reply, dict):
+            return
+        with _lock:
+            if reply.get("message_id"):
+                _bot_sent_ids.add(reply["message_id"])
+            for mid in reply.get("message_ids") or []:
+                _bot_sent_ids.add(mid)
+
+    for record in records:
+        _collect_ids(record.get("reply"))
+        data = record.get("delivery")
+        if isinstance(data, dict):
+            _collect_ids(data.get("reply"))
+            for r in data.get("replies") or []:
+                _collect_ids(r)
+    # Pass 2: restore last activity and manual takeovers. With
+    # _bot_sent_ids fully loaded above, statuses for the bot's own
+    # messages are correctly ignored here (see
+    # _extract_human_takeovers), whatever order the lines are in.
+    for record in records:
         data = record.get("delivery")
         if not isinstance(data, dict):
             continue
@@ -3053,9 +3856,6 @@ def _load_last_activity_from_log():
             state["last_activity"] = when.isoformat()
             state["greeted"] = True
             _set_state(sender, state)
-        # Restore manual takeovers from the log. With _bot_sent_ids
-        # restored above, statuses for the bot's own messages are
-        # correctly ignored here (see _extract_human_takeovers).
         for customer in _extract_human_takeovers(data):
             state = _get_state(customer)
             until = when + RESET_AFTER

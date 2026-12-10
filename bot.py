@@ -1007,9 +1007,8 @@ VALORACION_REPLY = (
 # reply, never "¿Por qué tratamiento preguntas?" in an ongoing
 # conversation. Same wording as the Botox zones question.
 ZONES_QUESTION = (
-    "Vale, perfecto, ¿qué zonas del rostro te gustaría trabajar o "
-    "qué cosas te están molestando? Por ejemplo: frente, entrecejo "
-    "o patas de gallo.")
+    "Vale, perfecto, ¿en qué parte del rostro te gustaría trabajar o "
+    "qué cosas te gustaría mejorar?")
 
 # Offer for a patient who has not decided and wants a valoración
 # (Fati, 10 December 2026): the valoración is free, only the 30 EUR
@@ -1150,7 +1149,8 @@ def _history_context(state):
                 if topic not in topics:
                     topics.append(topic)
         elif entry.get("role") == "bot":
-            if "que zonas del rostro te gustaria trabajar" in norm:
+            if "que zonas del rostro te gustaria trabajar" in norm or \
+                    "en que parte del rostro te gustaria trabajar" in norm:
                 zones_asked = True
             if "la valoracion es gratuita" in norm or \
                     "prefieres por las mananas o por las tardes" in norm:
@@ -1623,10 +1623,12 @@ def _mentions_day(norm):
 def _is_greeting(norm):
     if "que tal" in norm:
         return True
-    return any(
-        word in norm.split()
-        for word in ("hola", "buenas", "buenos", "tardes", "dias")
-    )
+    # Tolerant matching: patients write "holaaa", "buenass", ...
+    for word in norm.split():
+        if word.startswith(("hola", "buena", "bueno")) or word in (
+                "tardes", "dias"):
+            return True
+    return False
 
 
 def _asks_about_treatment(norm):
@@ -1709,12 +1711,12 @@ def _botox_reply_for(norm, state):
                     "con el doctor, que es gratuita. ¿Te viene mejor por la "
                     "mañana o por la tarde?", state)
         return (None, state)
-    # No zones named yet: ask which zones first, never the price list.
-    # Agustin (voice simulation): do NOT say "arrugas" here.
+    # No zones named yet: ask which part of the face first, never
+    # the price list. Agustin (voice, 10 December 2026): no examples
+    # of zones, no extra information.
     state["stage"] = "asked"
-    return ("Vale, perfecto, ¿qué zonas del rostro te gustaría trabajar o "
-            "qué cosas te están molestando? Por ejemplo: frente, entrecejo "
-            "o patas de gallo.", state)
+    return ("Vale, perfecto, ¿en qué parte del rostro te gustaría "
+            "trabajar o qué cosas te gustaría mejorar?", state)
 
 
 def _labios_reply_for(norm, state):
@@ -1897,12 +1899,59 @@ def _detect_topics(norm):
             topics.append(topic)
     return topics
 
+def _extract_day(text, norm):
+    """The day the patient named, as a short expression ("el 16",
+    "mañana", "el lunes") - never the whole raw message echoed back
+    ("Pues el 16 a ultima hora que tal?")."""
+    low = (text or "").strip()
+    m = re.search(r"el\s+\d{1,2}(?:\s+de\s+[a-záéíóú]+)?",
+                  norm)
+    if m:
+        return m.group(0)
+    for word in ("pasado mañana", "mañana", "lunes", "martes",
+                 "miércoles", "jueves", "viernes", "sábado", "domingo"):
+        if word in norm:
+            return word
+    m = re.search(r"\b\d{1,2}\b", norm)
+    if m:
+        return "el " + m.group(0)
+    return low
+
+
+def _booking_for_text(norm, state):
+    """What the booking is for, in the confirmation wording: a
+    retoque is a retoque, not a valoración."""
+    if "retoque" in norm or state.get("booking_for") == "retoque":
+        zone = ""
+        for z in ("frente", "entrecejo", "patas de gallo", "labios"):
+            if z in norm:
+                zone = " de " + z
+                break
+        if not zone and state.get("booking_zone"):
+            zone = " de " + state["booking_zone"]
+        return " para el retoque%s" % zone
+    booking_for = state.get("booking_for")
+    if booking_for:
+        return " para la valoración de %s" % booking_for
+    return " para la valoración"
+
+
 def _reserva_reply(norm, state, text):
     """Booking flow. The bot NEVER claims a slot exists: it asks
     mornings/afternoons first, then the day, then passes the
     preference to the team to confirm the slot."""
     state = dict(state)
     stage = state.get("stage")
+    if _contains_any(norm, ("ya nos conocemos", "nos conocemos")):
+        # Acknowledgement, not an answer to the pending question:
+        # acknowledge warmly and ask the pending question once, in
+        # context, instead of repeating the same line flatly. This
+        # counts as asking the mornings/afternoons question.
+        if stage == "day":
+            return ("¡Claro! ¿Qué día te vendría bien?", state)
+        state["part_asked"] = True
+        return ("¡Claro! ¿Por la mañana o por la tarde te viene "
+                "mejor?", state)
     if _contains_any(norm, ("gratis", "gratuita", "gratuito", "cuesta",
                             "precio", "seña", "cuanto vale",
                             "hay que pagar")):
@@ -1915,25 +1964,61 @@ def _reserva_reply(norm, state, text):
             state["stage"] = "day"
             state["part"] = part
             return ("Perfecto. ¿Qué día te vendría bien?", state)
+        # The patient answers with a day directly ("el 16 a última
+        # hora"): take it as the booking request instead of repeating
+        # the mornings/afternoons question.
+        if _mentions_day(norm):
+            reply = ("Perfecto. Le paso al equipo que quieres venir "
+                     "%s%s y te confirman el hueco."
+                     % (_extract_day(text, norm),
+                        _booking_for_text(norm, state)))
+            state["stage"] = "done"
+            state["topic"] = None
+            return (reply, state)
+        # Agustin (voice, 10 December 2026): never repeat the same
+        # question twice in a conversation. The mornings/afternoons
+        # question was already asked once and the patient did not
+        # answer it: do not ask it again, let them say when it suits
+        # them and pass that to the team.
+        if state.get("part_asked"):
+            state["stage"] = "day"
+            return ("Dime tú qué día y a qué hora te viene bien y se "
+                    "lo paso al equipo para que te confirmen el "
+                    "hueco.", state)
+        state["part_asked"] = True
         return ("¿Prefieres por las mañanas o por las tardes?", state)
     if stage == "day":
+        # Day and part together ("El 17 por la tarde"): confirm
+        # directly, do not ask the day again.
+        if _mentions_day(norm):
+            part = _part_of_day(norm)
+            if part:
+                state["part"] = part
+            reply = ("Perfecto. Le paso al equipo que quieres venir "
+                     "%s por la %s%s y te confirman el hueco."
+                     % (_extract_day(text, norm),
+                        state.get("part") or "mañana",
+                        _booking_for_text(norm, state)))
+            booking_for = state.get("booking_for")
+            if booking_for and booking_for != "retoque":
+                state["topic"] = booking_for
+                state["stage"] = "informed"
+                state["booking_for"] = None
+            else:
+                state["stage"] = "done"
+                state["topic"] = None
+            return (reply, state)
         part = _part_of_day(norm)
         if part:
             state["part"] = part
             return ("Perfecto. ¿Qué día te vendría bien?", state)
-        booking_for = state.get("booking_for")
-        for_text = (" para la valoración de %s" % booking_for
-                    if booking_for else " para la valoración")
-        reply = ("Perfecto. Le paso al equipo que quieres venir %s por la %s%s "
-                 "y te confirman el hueco."
-                 % (text.strip(), state.get("part") or "mañana", for_text))
-        if booking_for:
-            state["topic"] = booking_for
-            state["stage"] = "informed"
-            state["booking_for"] = None
-        else:
-            state["stage"] = "done"
-        return (reply, state)
+        # Acknowledgement ("vale", "ok"): the day question is still
+        # pending, ask it. Anything else falls through to the normal
+        # flow instead of confirming a non-day as a day.
+        if norm.strip() in ("vale", "ok", "perfecto", "si", "claro",
+                            "vale gracias", "de acuerdo"):
+            return ("¿Qué día te vendría bien?", state)
+        return (None, state)
     return (None, state)
 
 
@@ -2177,6 +2262,22 @@ def generate_replies(text, state=None, sender=None):
         return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
                      dict(state, stage="done"))
 
+    # 2b. Correction escape hatch (Agustin, 10 December 2026): the
+    # patient says the bot's reply had nothing to do with what they
+    # asked. NEVER repeat the previous question: drop any booking /
+    # topic state and ask what they actually wanted. This is what
+    # stops the "¿Prefieres por las mañanas o por las tardes?" loop.
+    if _contains_any(norm, (
+            "nada que ver", "no es eso", "no estoy preguntando",
+            "no te pregunte", "te pregunte otra", "no tiene nada que ver",
+            "no es lo que pregunte", "no quiero eso", "no me preguntes",
+            "esta mal", "eso no es lo que", "me estas preguntando otra",
+            "no es lo que te pregunte")):
+        state = dict(state, topic=None, stage=None, booking_for=None,
+                     part=None)
+        return _wrap(["Tienes razón, perdona. ¿Qué es lo que me querías "
+                      "preguntar?"], state)
+
     # 3. A topic switch is waiting for an answer.
     if state.get("stage") == "switch":
         reply, state = _switch_reply(norm, state, text)
@@ -2197,8 +2298,12 @@ def generate_replies(text, state=None, sender=None):
     # 4. Booking in progress - but only when the message names no
     # treatment topic. A new treatment raised mid-booking (e.g.
     # ojeras after labios) falls through to the switch logic below.
+    # A zone named mid-booking for a retoque (e.g. "frente" while
+    # booking a retoque de frente) still belongs to the booking.
     if state.get("topic") == "reserva" and (
-            not topics or topics == [state.get("booking_for")]):
+            not topics or topics == [state.get("booking_for")] or
+            (state.get("booking_for") == "retoque" and topics and
+             topics[0] in ("botox", "labios"))):
         reply, state = _reserva_reply(norm, state, text)
         if reply is not None:
             return _wrap([reply], state)
@@ -2226,17 +2331,32 @@ def generate_replies(text, state=None, sender=None):
     # 6. Availability, or a month/day named: the patient already
     # showed interest in booking, so now it is right to ask for a
     # day - but mornings/afternoons FIRST, and never claim a slot
-    # exists: the bot cannot check Docfav live.
+    # exists: the bot cannot check Docfav live. Same when the patient
+    # says outright they want to book ("pedir cita", "reservar"): the
+    # booking intent wins over the topic, so a "cita para retoque de
+    # frente" gets mornings/afternoons, never a treatment info dump.
     if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
                             "huecos", "cuando puedo", "cuando podria",
-                            "que dias", "que dia", "agenda")) \
+                            "que dias", "que dia", "agenda", "pedir cita",
+                            "quiero cita", "quiero una cita", "reservar",
+                            "pedir hora", "sacar cita", "agendar",
+                            "quiero reservar")) \
             or _mentions_day(norm):
-        if topics:
+        if "retoque" in norm:
+            # A touch-up is a retoque, not a valoración: remember it
+            # (and its zone) so the confirmation says so.
+            state["booking_for"] = "retoque"
+            zones = _named_zones(norm)
+            if not zones and "labios" in norm:
+                zones = ["labios"]
+            state["booking_zone"] = zones[0] if zones else None
+        elif topics:
             state["booking_for"] = topics[0]
         elif state.get("topic") not in (None, "reserva"):
             state["booking_for"] = state["topic"]
         state["topic"] = "reserva"
         state["stage"] = "part"
+        state["part_asked"] = True
         return _wrap(["¿Prefieres por las mañanas o por las tardes? "
                       "Así le paso al equipo el hueco que buscas y te "
                       "confirman."], state)
@@ -2337,16 +2457,15 @@ def generate_replies(text, state=None, sender=None):
     # lo revise con el doctor" is banned by Agustin) and NEVER gets
     # "¿Por qué tratamiento preguntas?" in an ongoing conversation.
     # Ask the investigate-first question instead - unless it was
-    # already asked in this conversation (the history says so) and
-    # the patient still has not named a zone: never ask the same
-    # question twice, offer the valoración, where the doctor
-    # orients them.
+    # already asked in this conversation (the history says so): then
+    # do NOT repeat it and do NOT jump to the valoración offer
+    # (Agustin, 10 December 2026: "pedí información y me mandó
+    # cualquier cosa") - ask openly what they want to know about.
     if _is_vague_interest(norm):
         if hist["zones_asked"]:
-            state["topic"] = "reserva"
-            state["stage"] = "part"
-            state["booking_for"] = None
-            return _wrap([VALORACION_OFFER], state)
+            return _wrap(["Claro, ¿qué es lo que te gustaría saber? "
+                          "¿Hay algún tratamiento o alguna zona del "
+                          "rostro que te preocupe más?"], state)
         return _wrap([ZONES_QUESTION], dict(state, stage="asked"))
 
     # 11. A specific question the bot does not know: queue it for
@@ -2390,9 +2509,16 @@ def generate_replies(text, state=None, sender=None):
     # unknown question: it NEVER gets the holding reply ("déjame que
     # lo revise con el doctor" is banned) and NEVER gets "¿Por qué
     # tratamiento preguntas?" again. It gets the investigate-first
-    # zones question. Nothing is queued for Agustin here - there is
-    # no question to approve.
+    # zones question - unless that question was already asked in
+    # this conversation (Agustin, voice, 10 December 2026: never
+    # repeat the same question twice): then ask openly what they
+    # want to know about. Nothing is queued for Agustin here - there
+    # is no question to approve.
     if state.get("topic") or state.get("greeted"):
+        if hist["zones_asked"] or state.get("stage") == "asked":
+            return _wrap(["Claro, ¿qué es lo que te gustaría saber? "
+                          "¿Hay algún tratamiento o alguna zona del "
+                          "rostro que te preocupe más?"], state)
         return _wrap([ZONES_QUESTION], dict(state, stage="asked"))
     return _wrap(["¿Por qué tratamiento preguntas?"], state)
 
@@ -2544,6 +2670,19 @@ def _claude_system_prompt(state, text):
         "CONTEXTO DOCFAV: %s\n\n"
         "%s\n\n"
         "REGLAS DE AGUSTIN (obligatorias):\n"
+        "- Responde EXACTAMENTE a lo que te preguntan, ni más ni "
+        "menos: si piden una cita o un retoque, NO expliques el "
+        "tratamiento, pregunta directamente por las mañanas o por las "
+        "tardes y luego el día (el equipo confirma el hueco). Si piden "
+        "información de un tratamiento, explica solo ese tratamiento, "
+        "sin volcar toda la ficha. Si la pregunta es corta y concreta, "
+        "la respuesta también.\n"
+        "- Nunca repitas la misma pregunta dos veces seguidas. Si el "
+        "paciente no responde a tu pregunta, no la repitas igual: "
+        "cambia de enfoque y pregúntale qué quiere.\n"
+        "- Si el paciente te dice que tu respuesta no tiene que ver "
+        "con lo que preguntó, discúlpate en una frase y pregúntale qué "
+        "quería saber exactamente, sin repetir la pregunta anterior.\n"
         "- Responde solo con la información de la base de conocimiento "
         "y de Docfav. NUNCA inventes precios, horarios ni servicios. "
         "Si no sabes la respuesta, devuelve exactamente "
@@ -2555,10 +2694,11 @@ def _claude_system_prompt(state, text):
         "pregunta y haz preguntas para conocer su caso.\n"
         "- No asumas el tratamiento antes de que el paciente lo diga. "
         "Si habla de arrugas sin decir la zona, pregunta primero en "
-        "qué zonas del rostro desea trabajar (frente, entrecejo, "
-        "patas de gallo), sin mencionar la valoración en esa respuesta. "
-        "Si habla de labios, pregunta primero qué resultado busca "
-        "(hidratación, altura, volumen) antes de informar.\n"
+        "qué parte del rostro quiere trabajar o qué quiere mejorar, "
+        "sin dar ejemplos de zonas y sin mencionar la valoración en "
+        "esa respuesta. Si habla de labios, pregunta primero qué "
+        "resultado busca (hidratación, altura, volumen) antes de "
+        "informar.\n"
         "- Cada tratamiento se explica con SU propio mecanismo y "
         "producto, nunca mezclado con otro: toxina Azzalure relaja "
         "los músculos; ácido hialurónico Teoxane/Vivacy da volumen, "
@@ -3335,6 +3475,31 @@ def dispatch_get(path, query):
                        if r.get("status") == "pending"]
         return 200, "application/json", json.dumps(
             {"pending": pending}, ensure_ascii=False).encode()
+    if path == "/claude-status":
+        # Debug: why Claude is not answering. Same queue key as
+        # /messages. Never returns the key value, only whether one is
+        # set and the last fallback errors recorded in the log.
+        expected = _queue_key()
+        given = query.get("key", [""])[0]
+        if not expected or given != expected:
+            return 401, "text/plain", b"unauthorized"
+        errors = []
+        try:
+            with open(LOG_FILE) as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(rec, dict) and "claude_fallback" in rec:
+                        errors.append(rec)
+        except OSError:
+            pass
+        return 200, "application/json", json.dumps(
+            {"key_set": _claude_enabled(), "model": _claude_model(),
+             "paused": _env("BOT_PAUSED"),
+             "last_fallbacks": errors[-5:]},
+            ensure_ascii=False).encode()
     return 404, "text/plain", b"not found"
 
 

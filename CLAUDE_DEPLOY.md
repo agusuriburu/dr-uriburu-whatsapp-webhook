@@ -87,3 +87,27 @@ connected GitHub app, so pushing to GitHub does nothing by itself:
   fell back to the script engine, alarm message stayed
   script-handled. Test script: `/tmp/test_claude.py` (ephemeral,
   not part of the deploy).
+
+## Fix 10 December 2026, ~16:40 CET (local only, not yet deployed)
+
+Test 16:26 CET: Claude never answered once - every reply was engine
+"script-fallback". Root cause still unknown; the exact Anthropic
+error is written to the bot log (incoming-messages.jsonl) as
+claude_fallback. New `GET /claude-status?key=QUEUE_KEY` endpoint
+returns key_set, model, paused and the last fallback errors (never
+the key value) so the cause can be read after deploy.
+
+Script-engine safety net (Agustin's voice rules, 10 Dec 2026):
+answer exactly what the patient asks, keep the thread/context,
+never send information not asked for, never repeat the same
+question twice in a conversation. Zones question has NO examples
+any more: "¿en qué parte del rostro te gustaría trabajar o qué
+cosas te gustaría mejorar?". Correction escape hatch ("nada que
+ver", "no estoy preguntando", "está mal" -> apology + "¿Qué es lo
+que me querías preguntar?", state reset). "Pedir cita"/"reservar"
+goes straight to booking (mornings/afternoons first). Booking
+accepts a day directly ("el 16 a última hora" -> "el 16 para el
+retoque de frente"). Vague "información" after the zones question
+no longer jumps to the valoración offer. Greeting tolerant
+("Holaaa"). Claude system prompt: same specificity rules, zones
+question without examples.

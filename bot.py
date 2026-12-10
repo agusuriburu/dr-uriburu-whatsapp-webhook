@@ -12,12 +12,12 @@ exact result or duration, never diagnoses, and never invents prices,
 hours or services. Brands: hyaluronic acid Teoxane and Vivacy,
 botulinum toxin Azzalure, from Galderma. No other brands are named.
 
-Human delay rule (Agustin, 9 December 2026): never reply to a patient
-instantly. Always wait a few seconds before sending, so it looks human
-and not like a robot. The bot waits a random 5 to 12 seconds before
-sending each reply, in the background thread, before _send_whatsapp.
-Set REPLY_DELAY_SECONDS in the environment to override the delay for
-testing only (for example 0 in DRY_RUN tests).
+Human delay rule (Agustin, 9 December 2026, updated 10 December
+2026): never reply to a patient instantly, but reply in about
+10-15 seconds. The bot waits 12 seconds after the patient's last
+message (batching their short messages together) before sending
+one reply, so it looks human and not like a robot, and not so
+slow that the conversation has moved on.
 
 24-hour conversation reset and human takeover (Agustin, 9 December
 2026): if a patient has not written for 24 hours, the next
@@ -1563,15 +1563,18 @@ def _batch_wait_seconds():
     each one separately spams them with one reply per message. Instead
     the bot collects all messages from a sender for this long after
     their last message, then sends ONE reply based on all of them.
-    Default 120 seconds (2 minutes); override with BATCH_WAIT_SECONDS.
+    Agustin, 10 December 2026: replies should arrive in about 10-15
+    seconds, so the wait is 12 seconds (was 2 minutes, which was too
+    slow and made replies arrive after the conversation had moved on).
+    Override with BATCH_WAIT_SECONDS.
     """
     override = _env("BATCH_WAIT_SECONDS")
     if override:
         try:
-            return max(10.0, float(override))
+            return max(5.0, float(override))
         except ValueError:
             pass
-    return 120.0
+    return 12.0
 
 
 # Pending message batches, one per sender: {"texts": [...],

@@ -1315,6 +1315,10 @@ _next_id = 1
 _seen_message_ids = set()
 _last_activity = {}
 _human_takeover_until = {}
+# Message ids the bot itself sent (wamid...). A status webhook for one
+# of these is the bot's own message, not a manual reply. Anything else
+# in a status webhook is a manual reply from Agustin / the team.
+_bot_sent_ids = set()
 
 
 def _now():
@@ -1395,6 +1399,43 @@ def _load_last_activity_from_log():
             with _lock:
                 if sender not in _last_activity or when > _last_activity[sender]:
                     _last_activity[sender] = when
+        # Restore bot-sent ids and manual takeovers from the log, so a
+        # restart does not mistake the bot's own messages for manual
+        # replies, and a manual takeover survives a restart (when the
+        # log file survives on disk).
+        reply = record.get("reply")
+        if isinstance(reply, dict) and reply.get("message_id"):
+            with _lock:
+                _bot_sent_ids.add(reply["message_id"])
+        for customer in _extract_human_takeovers(data):
+            with _lock:
+                until = when + RESET_AFTER
+                if _human_takeover_until.get(customer) is None or until > _human_takeover_until[customer]:
+                    _human_takeover_until[customer] = until
+
+
+def _load_manual_takeovers_from_env():
+    """Seed takeovers from env vars MANUAL_TAKEOVER_<number>=ISO time.
+
+    Used when a manual reply is known (e.g. Agustin replied to a
+    patient before the bot was (re)started) and the webhook that
+    proves it will not arrive again. The number is never in the
+    code/repo, only in the host's environment.
+    """
+    for name, value in os.environ.items():
+        if not name.startswith("MANUAL_TAKEOVER_"):
+            continue
+        number = name[len("MANUAL_TAKEOVER_"):].lstrip("+")
+        if not number.isdigit():
+            continue
+        try:
+            until = datetime.fromisoformat(value.strip())
+        except ValueError:
+            continue
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        with _lock:
+            _human_takeover_until[number] = until
 
 
 def _send_whatsapp(to, text):
@@ -1426,6 +1467,8 @@ def _send_whatsapp(to, text):
             data = json.loads(resp.read().decode())
         messages = data.get("messages") or []
         if messages and messages[0].get("id"):
+            with _lock:
+                _bot_sent_ids.add(messages[0]["id"])
             return True, messages[0]["id"]
         return False, "unexpected response from Meta"
     except urllib.error.HTTPError as e:
@@ -1462,16 +1505,24 @@ def _extract_text_messages(data):
 
 
 # Restore conversation state from the log file after import, once
-# _extract_text_messages exists. See _load_last_activity_from_log.
-_load_last_activity_from_log()
+# _extract_text_messages and _extract_human_takeovers exist.
+# (Moved here: _load_last_activity_from_log also restores takeovers.)
 
 
 def _extract_human_takeovers(data):
     """Yield customer numbers where the business replied manually.
 
-    A message in the webhook whose sender is the business number itself
-    means Agustin (or the team) replied manually in that conversation.
-    The customer is taken from the contacts list of the same change.
+    Two ways Meta tells the bot about a manual reply:
+    1. A message in the webhook whose sender is the business number
+       itself. The customer is taken from the contacts list.
+    2. A status webhook (sent/delivered/read) for an outgoing
+       message. Agustin replying in the WhatsApp app / Web does NOT
+       produce a message event, only status events for his messages,
+       so this is the signal that actually arrives in practice
+       (this is what happened with Noelia on 2026-12-10: her
+       conversation was already being handled manually, the bot only
+       saw status events for Agustin's messages and replied anyway).
+       A status for a message id the bot itself sent is ignored.
     """
     try:
         entries = data.get("entry") or []
@@ -1490,6 +1541,19 @@ def _extract_human_takeovers(data):
                 sender = (msg.get("from") or "").lstrip("+")
                 if sender == BUSINESS_NUMBER and customer:
                     yield customer
+            for status in value.get("statuses") or []:
+                wamid = status.get("id") or ""
+                recipient = (status.get("recipient_id") or "").lstrip("+")
+                if not recipient or not wamid:
+                    continue
+                with _lock:
+                    is_bot = wamid in _bot_sent_ids
+                if not is_bot:
+                    yield recipient
+
+
+_load_last_activity_from_log()
+_load_manual_takeovers_from_env()
 
 
 def _batch_wait_seconds():
@@ -1540,6 +1604,22 @@ def _flush_batch_locked(sender):
     with _lock:
         batch = _pending_batches.pop(sender, None)
     if not batch or not batch["texts"]:
+        return
+    # If Agustin took over this conversation while the batch was
+    # waiting (he replied manually in the 2-minute window), do NOT
+    # send: the conversation is his for 24h.
+    if _is_human_takeover(sender):
+        entry = batch["entry"]
+        reply = {
+            "to": sender,
+            "text": None,
+            "sent": False,
+            "skipped": "human_takeover",
+            "dry_run": _env("DRY_RUN") == "1",
+        }
+        with _lock:
+            entry.setdefault("replies", []).append(reply)
+            entry["reply"] = reply
         return
     combined = " ".join(batch["texts"])
     # A fresh conversation (24h reset) starts with no context.
@@ -1592,6 +1672,11 @@ def _process_delivery(entry):
     for customer in _extract_human_takeovers(data):
         with _lock:
             _human_takeover_until[customer] = now + RESET_AFTER
+            # Cancel any reply already waiting for this customer:
+            # Agustin is handling the conversation now.
+            batch = _pending_batches.pop(customer, None)
+        if batch is not None and batch.get("timer") is not None:
+            batch["timer"].cancel()
     if _env("BOT_PAUSED") == "1":
         for sender, msg_id, text in _extract_text_messages(data):
             with _lock:

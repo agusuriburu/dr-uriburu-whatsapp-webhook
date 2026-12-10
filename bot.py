@@ -580,13 +580,12 @@ SERVICES = [
         "keywords": ["armonizacion facial", "full face", "rejuvenecimiento completo", "tratamiento integral"],
         "ask": "¿Qué es lo que más te gustaría cambiar en tu rostro?",
         "info": (
-            "La armonización facial equilibra y mejora el rostro en "
-            "conjunto (pómulos, mentón, mandíbula, nariz, labios...), "
-            "siempre de forma personalizada. La idea es que te veas más "
-            "descansada/o y armónica/o, sin cambiar tu cara. En la "
-            "valoración el doctor estudia tu caso y te da un presupuesto "
-            "cerrado. A veces se hace en una sesión y otras se reparte "
-            "en 2 o más sesiones."
+            "La armonización facial es un conjunto de tratamientos en el "
+            "que se evalúan diferentes zonas del rostro según la anatomía "
+            "de cada uno. Es un tratamiento completamente individualizado, "
+            "en el que se evalúan proporciones y ángulos, y en la valoración "
+            "se determina qué puntos vamos a tratar y qué cantidades vamos "
+            "a colocar. Y en base a eso se formula un presupuesto."
         ),
         "price": (
             "La armonización facial empieza desde 580 €, por 2 viales de "

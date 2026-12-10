@@ -1694,6 +1694,24 @@ def generate_replies(text, state=None, sender=None):
                       "Así le paso al equipo el hueco que buscas y te "
                       "confirman."], state)
 
+    # 6b. Same-day question (Florencia, 10 December 2026, Agustin):
+    # yes, the treatments can be done the same day. Answer in the
+    # context of the treatments already discussed, and leave the final
+    # confirmation to the doctor in the valoración.
+    if "mismo dia" in norm and _contains_any(
+            norm, ("se puede", "se pueden", "puedo", "podemos",
+                   "hacer", "hacerme", "realizar", "todo")):
+        topics_here = state.get("topic") and [state["topic"]] or topics
+        names = {"botox": "el Botox se puede hacer",
+                 "labios": "los labios se pueden hacer",
+                 "bruxismo": "el bruxismo se puede hacer"}.get(
+                     topics_here[0] if topics_here else "",
+                     "los tratamientos se pueden hacer")
+        return _wrap(["Sí, se pueden hacer el mismo día 😊 En tu caso, "
+                      "%s en la misma visita, y el "
+                      "doctor te lo confirma en la valoración, viendo "
+                      "cómo te queda mejor." % names], state)
+
     # 7. Topics named in this message (the one already being booked
     # is not a new topic - it was handled by the booking step above).
     topics = [t for t in topics if t != state.get("booking_for")]

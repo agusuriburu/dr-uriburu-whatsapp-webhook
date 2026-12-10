@@ -1780,7 +1780,19 @@ def generate_replies(text, state=None, sender=None):
             _queue_unknown(sender, text)
         return _wrap([HOLDING_REPLY], dict(state, stage="asked"))
 
-    # 12. Vague / anything else.
+    # 12. Vague / anything else - BUT never ask which treatment when
+    # the conversation already has one. The bot must read the whole
+    # open conversation FIRST and answer in that context (Florencia,
+    # 10 December 2026: she was already talking about two
+    # treatments, asked a question the bot could not answer, and the
+    # bot asked again "¿para qué tratamiento?" instead of answering
+    # in context). An unanswered message in an ongoing conversation
+    # is queued for Agustin, never answered with the treatment
+    # question.
+    if state.get("topic") or state.get("greeted"):
+        if sender:
+            _queue_unknown(sender, text)
+        return _wrap([HOLDING_REPLY], dict(state, stage="asked"))
     return _wrap(["¿Por qué tratamiento preguntas?"], state)
 
 
@@ -2373,10 +2385,15 @@ def dispatch_post(path, query, raw):
     if path == "/resume":
         # Reactivate the bot for one conversation: body
         # {"number": "<digits, country code, no +>"}.
-        # Clears a manual-takeover pause (Agustin replied by hand) and
-        # resets the conversation so the patient's next message starts
-        # fresh, with the greeting once. Only used when Agustin asks
+        # Clears ONLY a manual-takeover pause (Agustin replied by
+        # hand). It NEVER wipes the conversation: the topic, stage,
+        # greeted flag and last activity stay, so the bot reads the
+        # whole open conversation and continues it instead of
+        # greeting again and re-asking what the patient already said
+        # (Florencia, 10 December 2026). Only used when Agustin asks
         # for it, e.g. a patient restarted the conversation.
+        # Optional seed fields restore context lost in a redeploy:
+        # {"topic": "botox", "stage": "informed", "greeted": true}.
         expected = _queue_key()
         given = query.get("key", [""])[0]
         if not expected or given != expected:
@@ -2387,8 +2404,12 @@ def dispatch_post(path, query, raw):
                 {"ok": False, "error": "need {\"number\": digits}"}).encode()
         state = _get_state(number)
         state["takeover_until"] = None
-        state["last_activity"] = None
-        state["greeted"] = False
+        if isinstance(data.get("topic"), str) and data["topic"]:
+            state["topic"] = data["topic"]
+        if isinstance(data.get("stage"), str) and data["stage"]:
+            state["stage"] = data["stage"]
+        if data.get("greeted") is True:
+            state["greeted"] = True
         _set_state(number, state)
         return 200, "application/json", json.dumps(
             {"ok": True, "number": number}, ensure_ascii=False).encode()

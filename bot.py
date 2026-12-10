@@ -3007,6 +3007,28 @@ def _load_last_activity_from_log():
             record = json.loads(line)
         except ValueError:
             continue
+        # Restore bot-sent ids FIRST, from every line type. The log
+        # has two line shapes: delivery lines (with "delivery", reply
+        # still null when written) and reply lines ({"id", "reply"}
+        # appended after a batch flush, NO "delivery"). The old code
+        # only looked at delivery lines for reply["message_id"] - a
+        # field that does not even exist (the real field is the list
+        # "message_ids") - so after ANY restart _bot_sent_ids was
+        # empty and the next status webhook (delivered/read) for one
+        # of the bot's own messages looked like a manual human reply:
+        # the bot then ignored that patient for 24h. That is exactly
+        # what happened to Agustin's own test number on 10 December
+        # 2026: his four test messages were all skipped as
+        # "human_takeover" because opening the chat sent read
+        # receipts for the bot's 16:26 replies, whose ids the restart
+        # had forgotten.
+        reply = record.get("reply")
+        if isinstance(reply, dict):
+            with _lock:
+                if reply.get("message_id"):
+                    _bot_sent_ids.add(reply["message_id"])
+                for mid in reply.get("message_ids") or []:
+                    _bot_sent_ids.add(mid)
         data = record.get("delivery")
         if not isinstance(data, dict):
             continue
@@ -3031,11 +3053,9 @@ def _load_last_activity_from_log():
             state["last_activity"] = when.isoformat()
             state["greeted"] = True
             _set_state(sender, state)
-        # Restore bot-sent ids and manual takeovers from the log.
-        reply = record.get("reply")
-        if isinstance(reply, dict) and reply.get("message_id"):
-            with _lock:
-                _bot_sent_ids.add(reply["message_id"])
+        # Restore manual takeovers from the log. With _bot_sent_ids
+        # restored above, statuses for the bot's own messages are
+        # correctly ignored here (see _extract_human_takeovers).
         for customer in _extract_human_takeovers(data):
             state = _get_state(customer)
             until = when + RESET_AFTER

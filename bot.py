@@ -3206,9 +3206,38 @@ def _extract_human_takeovers(data):
                     yield recipient
 
 
+def _load_external_sent_ids():
+    """Seed _bot_sent_ids with message ids sent OUTSIDE the bot.
+
+    Confirmations and manual replies sent via the API helper produce
+    status webhooks too. Without their ids, a restart makes those
+    statuses look like manual human replies and pauses the patient's
+    conversation for 24h (Leo Funes, 10 December 2026: his template
+    confirmation's status set a takeover, his "Hola! Que tal?" was
+    skipped). The ids live in external-sent-ids.json next to this
+    file; add every new externally-sent id there. Must run BEFORE
+    _load_last_activity_from_log so the log replay already knows
+    these ids. A missing or broken file is not fatal.
+    """
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "external-sent-ids.json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list):
+        return
+    with _lock:
+        for mid in ids:
+            if isinstance(mid, str) and mid:
+                _bot_sent_ids.add(mid)
+
+
 _load_states()
 _load_learned_answers()
 _load_pending_approvals()
+_load_external_sent_ids()
 _load_last_activity_from_log()
 _load_manual_takeovers_from_env()
 

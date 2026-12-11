@@ -1643,6 +1643,31 @@ def _resolve_day(text, norm):
     return None
 
 
+def _vague_week_start(norm):
+    """Start date for a vague week answer in the booking flow
+    ("esta semana", "la próxima semana", "cualquier día"), or None.
+    Agustin (11 December 2026, Vanessa case): when the patient is
+    booking, the bot must CLOSE the booking with real availability
+    instead of drifting to another topic - a vague week is enough
+    to offer the nearest free slots. "esta semana" / "cualquier
+    día" start today (same-day starts need a 30-minute lead, which
+    _starts_from_slots already enforces); "la próxima semana"
+    starts next Monday."""
+    if _contains_any(norm, ("la proxima semana",
+                            "la semana que viene",
+                            "la semana proxima")):
+        today = _madrid_now().date()
+        delta = (7 - today.weekday()) % 7
+        return today + timedelta(days=delta or 7)
+    if _contains_any(norm, ("esta semana", "esta misma semana",
+                            "cualquier dia", "cuando sea",
+                            "cuando quieras", "cuando puedas",
+                            "me da igual", "el dia que sea",
+                            "lo antes posible", "cualquier momento")):
+        return _madrid_now().date()
+    return None
+
+
 def _parse_time_in_text(norm):
     """An explicit time in the message ("a las 16:00", "las 16",
     "las cuatro"), as "HH:MM" (Madrid), or None. The norm has no
@@ -2706,6 +2731,14 @@ def _reserva_reply(norm, state, text, sender=None):
         if day is not None:
             return _offer_day_slots(state, day, sender,
                                     _prefers_last(norm))
+        # A vague week ("esta semana", "cualquier día") is also a
+        # day answer: offer the nearest real free slots instead of
+        # asking again (Agustin, 11 December 2026: close the
+        # booking first, never drift to another topic).
+        week_start = _vague_week_start(norm)
+        if week_start is not None:
+            return _offer_day_slots(state, week_start, sender,
+                                    _prefers_last(norm))
         # Agustin (voice, 10 December 2026): never repeat the same
         # question twice in a conversation. The mornings/afternoons
         # question was already asked once and the patient did not
@@ -2722,6 +2755,19 @@ def _reserva_reply(norm, state, text, sender=None):
         # Docfav directly, do not ask the day again.
         day = _resolve_day(text, norm)
         if day is None:
+            # Vague week ("esta semana", "cualquier día", "la
+            # próxima semana"): offer the nearest real free slots
+            # instead of dropping out of the booking flow (Agustin,
+            # 11 December 2026: when booking, close the booking
+            # first - never drift to another topic before the
+            # appointment is confirmed).
+            week_start = _vague_week_start(norm)
+            if week_start is not None:
+                part = _part_of_day(norm) or state.get("part")
+                if part:
+                    state["part"] = part
+                return _offer_day_slots(state, week_start, sender,
+                                        _prefers_last(norm))
             part = _part_of_day(norm)
             if part:
                 state["part"] = part
@@ -3487,6 +3533,15 @@ def _claude_system_prompt(state, text):
         "la cita se crea en Docfav cuando el paciente confirma. Los "
         "tratamientos casi siempre pueden hacerse el mismo día de la "
         "valoración.\n"
+        "- Cuando la conversación está pactando una cita (el paciente "
+        "ya pidió disponibilidad, día u hora, o está eligiendo entre "
+        "huecos), la PRIORIDAD es cerrar la cita: no cambies de tema, "
+        "no preguntes por tratamientos ni por qué quiere mejorar, no "
+        "añadas un segundo mensaje de otro tema, y NUNCA digas que "
+        "vas a mirar huecos libres (eso lo hace el sistema, que "
+        "ofrece solo huecos reales de Docfav). Pide solo el dato que "
+        "falta (día u hora) hasta que la cita se confirme. Una vez "
+        "cerrada la cita, sí puedes seguir con el otro tema.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "

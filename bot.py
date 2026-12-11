@@ -1025,6 +1025,31 @@ VALORACION_REPLY = (
     "nada, o se descuentan del tratamiento en el caso de realizarlo."
 )
 
+# Docfav "Confirmacion de cita 2" (Notificaciones › Recordatorios,
+# canal Whatsapp Manual), copied verbatim 10 December 2026. Agustin
+# (11 December 2026, Paula case): once an appointment is closed,
+# the bot sends THIS pre-confirmation message, with {name} (first
+# name) and {fecha_larga} filled in.
+DOCFAV_CONFIRM_TEXT = (
+    "Gracias {name} por confiar en nosotros.\n"
+    "Tu cita es:\n\n"
+    "{fecha_larga}\n\n"
+    "Recordamos que, en caso de no poder asistir a su cita, es "
+    "importante avisarnos con antelación para que podamos ofrecer "
+    "ese horario a otro paciente.\n"
+    "Para cualquier duda o consulta, no dude en ponerse en contacto "
+    "con nosotros. Estaremos encantados de ayudarle.\n\n"
+    "Nueva dirección:\n"
+    "Carrer de Saragossa, 58, Sarrià-Sant Gervasi, 08006 Barcelona.\n"
+    "Te dejo cómo llegar:\n"
+    "https://maps.app.goo.gl/wnkQdUCvNTnL5tK18\n\n"
+    "Parkings cercanos:\n"
+    "https://maps.app.goo.gl/hAQit1BmDARADJSS8?g_st=ic\n"
+    "https://maps.app.goo.gl/dZNYAcbTuvTk7i2XA?g_st=ic\n"
+    "https://maps.app.goo.gl/9b7vqBuQW3UpAx1d7?g_st=ic\n\n"
+    "¡Muchas gracias por su comprensión y colaboración!"
+)
+
 # Investigate-first question for a vague interest in a treatment
 # (Agustin, voice simulation 9 December 2026): never assume the
 # treatment, ask which zones of the face they would like to work on
@@ -1431,6 +1456,10 @@ BOOKING_OFFER_COUNT = 3
 BOOKING_SAME_DAY_MIN_AHEAD = 30
 BOOKING_LOOKAHEAD_DAYS = 4
 BOOKING_PART_SPLIT_HOUR = 14  # mañana < 14:00, tarde >= 14:00 Madrid
+# Same-day cutoff (Agustin, 11 December 2026): from 17:00 Madrid the
+# clinic closes at 20:00, so same-day slots are no longer offered -
+# availability is searched from the next day with open agenda.
+BOOKING_SAME_DAY_CUTOFF_HOUR = 17
 BOOKING_DEFAULT_DURATION = 30
 BOOKING_REVISION_DURATION = 20
 
@@ -1566,7 +1595,14 @@ def _docfav_offer_slots(day, part, duration_min):
     other = "tarde" if part == "mañana" else "mañana"
     parts = [part, other] if part in ("mañana", "tarde") else [None]
     offered = []
-    for offset in range(BOOKING_LOOKAHEAD_DAYS + 1):
+    # Agustin (11 December 2026): from 17:00 Madrid the clinic
+    # closes at 20:00, so same-day slots are no longer offered -
+    # start from the next day with open agenda.
+    start_offset = 0
+    if day == _madrid_now().date() and \
+            _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR:
+        start_offset = 1
+    for offset in range(start_offset, BOOKING_LOOKAHEAD_DAYS + 1):
         d = day + timedelta(days=offset)
         slots = _docfav_day_slots(d)
         if slots is None:
@@ -1697,6 +1733,19 @@ def _format_day_es(day):
     """date -> "el jueves 17 de diciembre"."""
     return "el %s %s" % (_WEEKDAYS_ES[day.weekday()],
                          _format_date_es(day.isoformat()))
+
+
+def _format_fecha_larga(day_iso, time_str):
+    """("2026-12-16", "18:30") -> "miércoles, 16 de diciembre de
+    2026 a las 18:30": the Docfav Fecha_larga for the confirmation
+    message. Weekdays here carry their accent (miércoles, sábado),
+    unlike the short _WEEKDAYS_ES used in offers."""
+    _weekdays_accented = ("lunes", "martes", "miércoles", "jueves",
+                          "viernes", "sábado", "domingo")
+    day = date.fromisoformat(day_iso)
+    return "%s, %d de %s de %d a las %s" % (
+        _weekdays_accented[day.weekday()], day.day,
+        _MONTHS_ES[day.month - 1], day.year, time_str)
 
 
 def _format_slot_es(slot):
@@ -1911,12 +1960,20 @@ def _book_appointment(state, sender):
         return ("failed", _team_booking_reply(state), state)
     # verified True, or None (re-read failed but creation returned
     # an id): the booking exists as far as Docfav reported it.
-    name = state.get("patient_name") or state.get("booking_firstname")
-    confirm = "Listo%s, tu %s queda reservada para %s." % (
-        ", " + name if name else "", service_name,
-        _format_slot_es({"date": day_iso, "time": time_str}))
+    # Agustin (11 December 2026, Paula case): once the appointment
+    # is closed, send the Docfav pre-confirmation message
+    # ("Confirmacion de cita 2") with the patient's name and the
+    # long date. For a valoración the seña wording still follows,
+    # so the 30 EUR is never presented as the price of the
+    # valoración.
+    name = (state.get("patient_name")
+            or state.get("booking_firstname")
+            or (state.get("booking_fullname") or "").split(" ")[0])
+    confirm = DOCFAV_CONFIRM_TEXT.format(
+        name=name or "",
+        fecha_larga=_format_fecha_larga(day_iso, time_str))
     if service_id == SERVICE_VALORACION:
-        confirm += " " + VALORACION_REPLY
+        confirm += "\n\n" + VALORACION_REPLY
     state["stage"] = "done"
     state["topic"] = None
     state["booking_for"] = None
@@ -2289,6 +2346,40 @@ def _botox_reply_for(norm, state):
             "trabajar o qué cosas te gustaría mejorar?", state)
 
 
+_LABIOS_RESULT_DETAIL = ("labio", "labios", "arriba", "abajo",
+                         "grande", "sutil", "leve", "natural", "volumen",
+                         "altura", "forma", "definido", "definir",
+                         "contorno", "simetria")
+_LABIOS_NO_STEER = ("duele", "dolor", "riesgo", "alergia", "embarazo",
+                    "lactancia", "medicacion", "enfermedad")
+
+
+def _labios_steer_to_booking(norm, state):
+    """Labios result detail after investigating (Agustin, 11 December
+    2026, Paula case): a couple of investigate questions is enough -
+    when the patient keeps describing the result she wants, steer
+    to closing the appointment instead of asking more. Returns
+    (reply, state) or (None, state). Questions and medical words
+    never steer: they get an answer first."""
+    if state.get("topic") != "labios" or \
+            state.get("stage") not in ("informed", "priced"):
+        return (None, state)
+    if not _contains_any(norm, _LABIOS_RESULT_DETAIL):
+        return (None, state)
+    if not _contains_any(norm, ("me gusta", "quiero", "prefiero",
+                                "busco", "gustaria", "encanta")):
+        return (None, state)
+    if _contains_any(norm, _LABIOS_NO_STEER):
+        return (None, state)
+    state = dict(state)
+    state["topic"] = "reserva"
+    state["stage"] = "part"
+    state["part_asked"] = True
+    return ("Perfecto, con eso el doctor ya se hace una idea. "
+            "¿Prefieres por las mañanas o por las tardes para la "
+            "cita?", state)
+
+
 def _labios_reply_for(norm, state):
     state = dict(state)
     if _asks_duration(norm):
@@ -2355,6 +2446,12 @@ def _labios_reply_for(norm, state):
             state["stage"] = "day"
             state["part"] = part
             return ("Perfecto. ¿Qué día te vendría bien?", state)
+        # Still describing the result she wants (Agustin, 11 December
+        # 2026, Paula case): steer to closing the appointment
+        # instead of asking more.
+        reply, state = _labios_steer_to_booking(norm, state)
+        if reply is not None:
+            return (reply, state)
         return (None, state)
     # First mention, or an answer to the result question with no
     # result in it: ask what result they want. Never mention prices,
@@ -2405,6 +2502,35 @@ def _service_reply_for(norm, service, state):
     state["stage"] = "informed"
     return (service["info"] + " ¿Quieres que te cuente más, o te paso "
             "el presupuesto?", state)
+
+
+_THIRD_PERSON_WORDS = ("mi amiga", "mi amigo", "mi hermana",
+                       "mi hermano", "mi madre", "mi padre", "mi novio",
+                       "mi novia", "mi marido", "mi mujer", "mi hija",
+                       "mi hijo", "mi prima", "mi primo", "una amiga",
+                       "un amigo", "mi cuñada", "mi cuñado")
+
+
+def _third_person_reply(norm, state):
+    """The patient talks about another person mid-conversation
+    (Agustin, 11 December 2026, Paula case): do NOT investigate
+    that person's case - the doctor sees it with them in
+    consultation - and steer back to closing the patient's own
+    appointment. Returns (reply, state) or (None, state). Only
+    applies once the patient's own case was already investigated
+    (stage "informed"/"priced"); a first message mentioning a
+    friend still gets the investigate-first question."""
+    if state.get("stage") not in ("informed", "priced"):
+        return (None, state)
+    if not _contains_any(norm, _THIRD_PERSON_WORDS):
+        return (None, state)
+    state = dict(state)
+    state["topic"] = "reserva"
+    state["stage"] = "part"
+    state["part_asked"] = True
+    return ("Eso lo ve el doctor con esa persona en consulta, sin "
+            "problema. Para tu cita, ¿prefieres por las mañanas o por "
+            "las tardes?", state)
 
 
 def _handle_topic(topic, norm, state, text):
@@ -2527,12 +2653,16 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     state["booking_service_name"] = service_name
     state["booking_duration"] = duration
     state["booking_date"] = day.isoformat()
+    # Agustin (11 December 2026): from 17:00 Madrid the clinic
+    # closes at 20:00, so same-day slots are no longer offered.
+    cutoff_today = (day == _madrid_now().date() and
+                    _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR)
     offered = _docfav_offer_slots(day, state.get("part"), duration)
     if offered is None:
         state["stage"] = "done"
         state["topic"] = None
         return (_team_booking_reply(state), state)
-    if prefer_last:
+    if prefer_last and not cutoff_today:
         slots = _docfav_day_slots(day)
         if slots is None:
             state["stage"] = "done"
@@ -2552,6 +2682,12 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
                 "confirman.", state)
     state["booking_slots"] = offered
     state["stage"] = "slots"
+    if cutoff_today:
+        # Same-day offers stopped at the cutoff: say so plainly and
+        # offer from tomorrow on (Agustin, 11 December 2026).
+        return ("Por hoy ya es tarde, así que te busco a partir de "
+                "mañana. Lo más cercano que hay es %s. ¿Te viene bien "
+                "alguno?" % _format_slot_options(offered), state)
     if offered[0]["date"] == day.isoformat():
         # The offer may have fallen back to the other part of the
         # day (no morning slots, so an afternoon one): say so, never
@@ -3128,6 +3264,16 @@ def generate_replies(text, state=None, sender=None):
     if reply is not None:
         return _wrap([reply], state)
 
+    # 4b. Third person, and Labios result detail after investigating
+    # (Agustin, 11 December 2026, Paula case): deflect the other
+    # person's case and steer to closing this patient's appointment.
+    reply, state = _third_person_reply(norm, state)
+    if reply is not None:
+        return _wrap([reply], state)
+    reply, state = _labios_steer_to_booking(norm, state)
+    if reply is not None:
+        return _wrap([reply], state)
+
     # 5. The bot asked its investigate-first question and this message
     # answers it: stay in that topic, even if the answer contains a
     # word that is also another treatment's keyword (e.g. "ojeras"
@@ -3542,6 +3688,14 @@ def _claude_system_prompt(state, text):
         "ofrece solo huecos reales de Docfav). Pide solo el dato que "
         "falta (día u hora) hasta que la cita se confirme. Una vez "
         "cerrada la cita, sí puedes seguir con el otro tema.\n"
+        "- Después de un par de preguntas para indagar qué quiere la "
+        "paciente y qué resultado busca, no sigas preguntando: ve a "
+        "cerrar la cita (qué día le viene bien, cuándo puede). Si "
+        "habla de otra persona (una amiga, un familiar), no indagues "
+        "su caso: dile que el doctor lo ve con esa persona en "
+        "consulta y vuelve a la cita de la paciente. A partir de las "
+        "17:00 no ofrezcas huecos para hoy (la consulta cierra a las "
+        "20:00): busca desde el próximo día con agenda.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
@@ -3694,6 +3848,18 @@ def generate_replies_claude(text, state=None, sender=None):
     if reply is not None:
         return _wrap([reply], state) + ("script-booking",)
     reply, state = _booking_intent(norm, state, text, topics)
+    if reply is not None:
+        return _wrap([reply], state) + ("script-booking",)
+
+    # Third person, and Labios result detail after investigating
+    # (Agustin, 11 December 2026, Paula case): same deterministic
+    # steer as the script engine, so Claude cannot drift to another
+    # person's case or keep investigating instead of closing the
+    # appointment.
+    reply, state = _third_person_reply(norm, state)
+    if reply is not None:
+        return _wrap([reply], state) + ("script-booking",)
+    reply, state = _labios_steer_to_booking(norm, state)
     if reply is not None:
         return _wrap([reply], state) + ("script-booking",)
 

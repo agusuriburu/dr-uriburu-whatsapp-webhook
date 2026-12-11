@@ -53,11 +53,13 @@ questions are queued for research +
 Agustin's approval (GET /pending-approvals, POST /approve) and the
 approved answer is saved permanently in learned-answers.json.
 
-Reply speed (Agustin, 10 December 2026): respond as fast as
-possible. The bot waits 3 seconds after the patient's last message
-(just enough to group short messages sent in one burst) and then
-sends immediately, with no extra delay. Override with
-BATCH_WAIT_SECONDS / REPLY_DELAY_SECONDS. Exception: when the bot
+Reply speed (Agustin, 11 December 2026): replies must NOT be
+instant - a human-feeling pause, so a reply lands roughly 15 to 30
+seconds after the patient's last message. The bot waits 3 seconds
+after the last message (just enough to group short messages sent
+in one burst), then waits a random 12 to 27 seconds before
+sending. Override the random delay with REPLY_DELAY_SECONDS, the
+batch wait with BATCH_WAIT_SECONDS. Exception: when the bot
 needs to check data before replying - the Docfav patient check on
 the first message - the reply waits the few seconds that check
 takes, and only then goes out.
@@ -2371,6 +2373,13 @@ def _labios_steer_to_booking(norm, state):
         return (None, state)
     if _contains_any(norm, _LABIOS_NO_STEER):
         return (None, state)
+    # Agustin, 11 December 2026 (voice): only steer when the
+    # conversation leads to closing the appointment - if the patient
+    # is asking for information, resolve the information first.
+    if _contains_any(norm, ("cuanto", "que es", "como funciona",
+                            "en que consiste", "es normal", "se nota",
+                            "queda natural", "cuanto tiempo")):
+        return (None, state)
     state = dict(state)
     state["topic"] = "reserva"
     state["stage"] = "part"
@@ -3136,7 +3145,10 @@ def _booking_intent(norm, state, text, topics):
                             "sacar cita", "sacar una cita", "agendar",
                             "agendar una cita", "necesito una cita",
                             "necesito cita", "cita para",
-                            "quiero reservar")) \
+                            "quiero reservar", "acordar", "acordemos",
+                            "acordar una cita", "acordemos una cita",
+                            "concertar", "concertemos",
+                            "concertar una cita")) \
             or _mentions_day(norm):
         if "retoque" in norm:
             # A touch-up is a retoque, not a valoración: remember it
@@ -3689,13 +3701,15 @@ def _claude_system_prompt(state, text):
         "falta (día u hora) hasta que la cita se confirme. Una vez "
         "cerrada la cita, sí puedes seguir con el otro tema.\n"
         "- Después de un par de preguntas para indagar qué quiere la "
-        "paciente y qué resultado busca, no sigas preguntando: ve a "
-        "cerrar la cita (qué día le viene bien, cuándo puede). Si "
-        "habla de otra persona (una amiga, un familiar), no indagues "
-        "su caso: dile que el doctor lo ve con esa persona en "
-        "consulta y vuelve a la cita de la paciente. A partir de las "
-        "17:00 no ofrezcas huecos para hoy (la consulta cierra a las "
-        "20:00): busca desde el próximo día con agenda.\n"
+        "paciente y qué resultado busca, si la conversación lleva a "
+        "cerrar la cita, ve a cerrarla (qué día le viene bien, cuándo "
+        "puede) en vez de seguir preguntando. Pero no siempre: si la "
+        "paciente está preguntando información, primero resuelve la "
+        "información. Si habla de otra persona (una amiga, un "
+        "familiar), no indagues su caso: dile que el doctor lo ve con "
+        "esa persona en consulta y vuelve a la cita de la paciente. A "
+        "partir de las 17:00 no ofrezcas huecos para hoy (la consulta "
+        "cierra a las 20:00): busca desde el próximo día con agenda.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
@@ -3941,10 +3955,12 @@ def _human_delay_seconds():
             return max(0.0, float(override))
         except ValueError:
             pass
-    # Agustin, 10 December 2026: respond as fast as possible. The old
-    # 5-12s "human" delay is gone; replies go out as soon as the batch
-    # is ready.
-    return 0.0
+    # Agustin, 11 December 2026: replies must NOT be instant - a
+    # human-feeling pause before each reply, so a reply lands
+    # roughly 15 to 30 seconds after the patient's last message
+    # (3s batch wait + this delay). This replaces the 10 December
+    # "respond as fast as possible" rule (delay 0).
+    return random.uniform(12.0, 27.0)
 
 
 def _is_new_conversation(sender):
@@ -4273,10 +4289,11 @@ def _batch_wait_seconds():
     each one separately spams them with one reply per message. Instead
     the bot collects all messages from a sender for this long after
     their last message, then sends ONE reply based on all of them.
-    Agustin, 10 December 2026: respond as fast as possible. The wait
-    is now 3 seconds after the last message - just enough to group
-    messages sent in one burst, and the reply goes out immediately
-    after that, with no extra delay. Override with BATCH_WAIT_SECONDS.
+    Agustin, 10 December 2026: the wait is 3 seconds after the last
+    message - just enough to group messages sent in one burst. The
+    reply then waits the human delay (roughly 15-30 seconds after
+    the last message in total, Agustin 11 December 2026) before
+    going out. Override with BATCH_WAIT_SECONDS.
     """
     override = _env("BATCH_WAIT_SECONDS")
     if override:

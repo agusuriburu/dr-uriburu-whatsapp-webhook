@@ -808,6 +808,40 @@ MEDICAL_REPLY = (
 HUMAN_REPLY = (
     "Claro, te paso con el equipo para que te atiendan. En un momento te escriben. 😊"
 )
+# Agustin, 12 December 2026 (Svetlana case): a patient who already
+# has an appointment and asks about it - bringing a friend, adding
+# another treatment the same day, whether there is time - must NOT
+# be put into the booking flow (no mornings/afternoons question,
+# she already has her cita). The bot hands it to the team so
+# Agustin sees it and answers himself.
+EXISTING_APPT_KEYWORDS = [
+    "tenia programada", "tengo programada", "programada la visita",
+    "tengo cita", "tengo una cita", "mi cita", "la visita para",
+    "mi visita", "cita de revision", "dara tiempo",
+    "hay tiempo para", "en la misma visita",
+]
+TEAM_HANDOFF_REPLY = (
+    "Dame unos minutos, le pasamos al equipo para que lo vea y te comentan."
+)
+
+
+def _existing_appointment_question(norm):
+    """True when the patient already has an appointment and is
+    asking about it (bringing someone, adding a treatment, whether
+    there is time), rather than asking to book a new one."""
+    if _contains_any(norm, ("quiero pedir", "quiero una cita",
+                            "pedir cita", "quiero reservar",
+                            "reservar una cita", "sacar cita",
+                            "sacar una cita")):
+        return False
+    if _contains_any(norm, EXISTING_APPT_KEYWORDS):
+        return True
+    bringing = _contains_any(norm, ("venir con", "viene mi amiga",
+                                    "viene una amiga", "con mi amiga",
+                                    "con una amiga", "traer a mi"))
+    addon = _contains_any(norm, ("tiempo", "tambien", "mismo dia",
+                                 "misma visita"))
+    return bringing and addon
 PHOTO_REPLY = (
     "Gracias por la foto, se la paso al doctor para una primera orientación. El plan y "
     "el presupuesto exacto se dan en la valoración presencial."
@@ -3231,6 +3265,14 @@ def generate_replies(text, state=None, sender=None):
         return _wrap([MEDICAL_REPLY], dict(state, stage="escalated"))
     if _contains_any(norm, ESCALATE_KEYWORDS):
         return _wrap([HUMAN_REPLY], dict(state, stage="escalated"))
+    if _existing_appointment_question(norm):
+        # Already has a cita and asks about it (Svetlana case):
+        # never the booking flow - hand it to the team and queue it
+        # so Agustin sees it.
+        if sender:
+            _queue_unknown(sender, text)
+        return _wrap([TEAM_HANDOFF_REPLY],
+                     dict(state, stage="escalated"))
     if "foto" in norm.split():
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated"))
 
@@ -3621,7 +3663,9 @@ def _claude_system_prompt(state, text):
         "de España, con trato de 'tú', cálido y profesional, como una "
         "persona del equipo, nunca como un robot. NUNCA digas que eres "
         "el doctor, ni te presentes: no saludes ni digas quién eres, "
-        "el saludo lo añade el sistema aparte cuando toca. "
+        "el saludo lo añade el sistema aparte cuando toca. Nunca "
+        "empieces tu respuesta con «Hola» ni saludando por el "
+        "nombre, el saludo ya va aparte. "
         "CONVERSACIÓN ABIERTA (léela entera antes de responder; cada "
         "respuesta tiene en cuenta todo lo ya hablado, no solo el "
         "último mensaje):\n%s\n\n"
@@ -3719,6 +3763,14 @@ def _claude_system_prompt(state, text):
         "quieren una cita de valoración y si se lo han realizado "
         "anteriormente o sería su primera vez, y sigue el flujo desde "
         "ahí. No saltes directamente a pedir mañana o tarde.\n"
+        "- Si la paciente ya tiene una cita (se ve en sus datos de "
+        "Docfav o ella misma lo dice) y pregunta por esa cita - si "
+        "puede venir con una amiga, si da tiempo a hacer otro "
+        "tratamiento el mismo día, o cualquier duda sobre su visita "
+        "ya programada - NUNCA le preguntes mañana o tarde ni "
+        "inicies una reserva nueva. Responde solo: \"Dame unos "
+        "minutos, le pasamos al equipo para que lo vea y te "
+        "comentan.\" y nada más.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
@@ -3846,6 +3898,15 @@ def generate_replies_claude(text, state=None, sender=None):
             "script-escalation",)
     if _contains_any(norm, ESCALATE_KEYWORDS):
         return _wrap([HUMAN_REPLY], dict(state, stage="escalated")) + (
+            "script-escalation",)
+    if _existing_appointment_question(norm):
+        # Already has a cita and asks about it (Svetlana case):
+        # never the booking flow - hand it to the team and queue it
+        # so Agustin sees it.
+        if sender:
+            _queue_unknown(sender, text)
+        return _wrap([TEAM_HANDOFF_REPLY],
+                     dict(state, stage="escalated")) + (
             "script-escalation",)
     if "foto" in norm.split():
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated")) + (

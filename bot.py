@@ -824,6 +824,20 @@ TEAM_HANDOFF_REPLY = (
     "Dame unos minutos, le pasamos al equipo para que lo vea y te comentan."
 )
 
+# Agustin, 12 December 2026 (Brenda example): his own answer when a
+# patient asks about financing. No financing company, but the
+# patient can split the payment with their credit card or bank.
+FINANCIACION_KEYWORDS = [
+    "financiar", "financiacion", "pagar a plazos", "a plazos",
+    "en cuotas", "fraccionar el pago", "pagar en partes",
+]
+FINANCIACION_REPLIES = [
+    "Actualmente no cuento con empresa de financiación, porque todas "
+    "piden un porcentaje muy elevado a los pacientes.",
+    "Pero si tienes tarjeta de crédito puedes fraccionar el pago con "
+    "eso, o fraccionar el pago con tu banco con débito.",
+]
+
 
 def _existing_appointment_question(norm):
     """True when the patient already has an appointment and is
@@ -3273,6 +3287,8 @@ def generate_replies(text, state=None, sender=None):
             _queue_unknown(sender, text)
         return _wrap([TEAM_HANDOFF_REPLY],
                      dict(state, stage="escalated"))
+    if _contains_any(norm, FINANCIACION_KEYWORDS):
+        return _wrap(FINANCIACION_REPLIES, state)
     if "foto" in norm.split():
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated"))
 
@@ -3771,6 +3787,9 @@ def _claude_system_prompt(state, text):
         "inicies una reserva nueva. Responde solo: \"Dame unos "
         "minutos, le pasamos al equipo para que lo vea y te "
         "comentan.\" y nada más.\n"
+        "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
+        "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
+        "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
@@ -3908,6 +3927,8 @@ def generate_replies_claude(text, state=None, sender=None):
         return _wrap([TEAM_HANDOFF_REPLY],
                      dict(state, stage="escalated")) + (
             "script-escalation",)
+    if _contains_any(norm, FINANCIACION_KEYWORDS):
+        return _wrap(FINANCIACION_REPLIES, state) + ("script-learned",)
     if "foto" in norm.split():
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated")) + (
             "script-escalation",)

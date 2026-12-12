@@ -3699,7 +3699,7 @@ def _claude_base_url():
 
 def _claude_max_tokens():
     try:
-        return max(1, int(_env("ANTHROPIC_MAX_TOKENS") or 600))
+        return max(1, int(_env("ANTHROPIC_MAX_TOKENS") or 2000))
     except ValueError:
         return 600
 
@@ -3888,7 +3888,13 @@ def _claude_system_prompt(state, text):
         "\"Claro.\" o \"Perfecto.\" en mensajes seguidos. Suena a "
         "persona, no a plantilla. El nombre del paciente va con "
         "mayúscula inicial.\n"
-        "8. La pregunta de mañanas o tardes y la oferta de huecos "
+        "8. Si el paciente pregunta \"¿dónde?\" justo después de la "
+        "explicación de un tratamiento, pregunta dónde se trata o "
+        "dónde se aplica ese tratamiento, NO la dirección de la "
+        "clínica. Solo da la dirección si pregunta por la ubicación, "
+        "cómo llegar o dónde está la clínica, y nunca añadas el "
+        "teléfono si no lo pide.\n"
+        "9. La pregunta de mañanas o tardes y la oferta de huecos "
         "las hace el sistema de reservas, no tú: nunca ofrezcas días "
         "ni horas por tu cuenta.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
@@ -3973,6 +3979,8 @@ def _claude_call(system_prompt, user_text):
                            % (e.code, detail[:300]))
     except Exception as e:
         raise RuntimeError("Anthropic call failed: %s" % str(e)[:300])
+    if data.get("stop_reason") == "max_tokens":
+        raise RuntimeError("Anthropic reply truncated (max_tokens)")
     blocks = data.get("content") or []
     texts = [b.get("text", "") for b in blocks
              if isinstance(b, dict) and b.get("type") == "text"]

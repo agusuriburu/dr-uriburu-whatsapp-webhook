@@ -2052,10 +2052,14 @@ def _book_appointment(state, sender):
     if not appt_id:
         return ("failed", _team_booking_reply(state), state)
     verified = _docfav_verify_appointment(client_id, start_iso)
-    if verified is False:
-        # Created but not found on re-read: do not confirm a booking
-        # that cannot be seen in Docfav.
-        return ("failed", _team_booking_reply(state), state)
+    for _ in range(3):
+        if verified:
+            break
+        time.sleep(2)
+        verified = _docfav_verify_appointment(client_id, start_iso)
+    # Docfav returned a creation id: the cita exists even if the
+    # re-read lags. Confirm it; never pass a created booking to
+    # the team as unconfirmed.
     # verified True, or None (re-read failed but creation returned
     # an id): the booking exists as far as Docfav reported it.
     # Agustin (11 December 2026, Paula case): once the appointment
@@ -2817,7 +2821,11 @@ def _after_slot_chosen(state, slot, sender):
     state["booking_date"] = slot["date"]
     state["booking_time"] = slot["time"]
     state["booking_slots"] = []
-    if state.get("booking_fullname"):
+    # Known Docfav patient (checked when the conversation starts):
+    # never ask their data again, book straight away. Only a new
+    # patient is asked nombre y apellidos (Agustin, 12 Dec 2026).
+    state = _ensure_docfav_checked(sender, state)
+    if state.get("client_id") or state.get("booking_fullname"):
         return _finish_booking(state, sender)
     state["stage"] = "name"
     return ("Perfecto, te lo apunto para %s. ¿Me dices tu nombre "
@@ -2885,7 +2893,8 @@ def _slots_reply(norm, state, text, sender):
     # 3. A different day named: re-offer for that day. A bare number
     # was already handled above, so it never reaches day parsing.
     day = None if bare else _resolve_day(text, norm)
-    if day is not None and day.isoformat() != state.get("booking_date"):
+    if day is not None and not _parse_time_in_text(norm) and \
+            day.isoformat() != state.get("booking_date"):
         part = _part_of_day(norm) or state.get("part")
         if part:
             state["part"] = part

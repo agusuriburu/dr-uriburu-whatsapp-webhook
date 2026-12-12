@@ -3911,6 +3911,7 @@ def _claude_system_prompt(state, text):
         "quieren una cita de valoración y si se lo han realizado "
         "anteriormente o sería su primera vez, y sigue el flujo desde "
         "ahí. No saltes directamente a pedir mañana o tarde.\n"
+        "- Ejemplo formulario (Flavia, 12 de diciembre de 2026): llega por formulario, no sabe cómo funciona el tratamiento, quiere valoración, le molestan arrugas de expresión y principio de flacidez. El doctor respondió en mensajes cortos separados: saludo con su nombre (\"Hola Flavia! Qué tal?\"), \"Espero que te encuentres muy bien\", \"Te cuento un poco al respecto\", y la explicación: las arrugas de expresión se trabajan con toxina botulínica, relaja la musculatura para suavizar y prevenir arrugas de expresión, también puede utilizarse en bruxismo o hiperhidrosis, con el valor por zonas (1 zona 220 € patas de gallo, 2 zonas 270 € entrecejo o frente, 3 zonas 320 € entrecejo, frente y patas de gallo). Y aparte, en otro mensaje: \"El tema de flacidez, habría que valorar tu caso y ver cuál es el tratamiento indicado\". Así se responde un formulario: saludo personal, explicación breve de cada tema por separado, y lo que hay que valorar se dice así, sin inventar tratamiento.\n"
         "- Si la paciente ya tiene una cita (se ve en sus datos de "
         "Docfav o ella misma lo dice) y pregunta por esa cita - si "
         "puede venir con una amiga, si da tiempo a hacer otro "

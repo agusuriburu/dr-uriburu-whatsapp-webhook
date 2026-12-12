@@ -2840,6 +2840,18 @@ def _finish_booking(state, sender):
         state["stage"] = "done"
         state["topic"] = None
         state["booking_for"] = None
+        # Agustin (12 Dec 2026): once the confirmation is sent the
+        # bot closes the conversation and leaves it for a human,
+        # tagged "nueva cita" so he sees it. WhatsApp labels are
+        # not available through the Cloud API, so the tag lives in
+        # the state + the pending queue he is notified from.
+        state["takeover_until"] = (
+            datetime.now(timezone.utc) + RESET_AFTER).isoformat()
+        state["tag"] = "nueva cita"
+        _queue_unknown(sender, "NUEVA CITA: %s %s (%s)" % (
+            state.get("booking_date"), state.get("booking_time"),
+            state.get("patient_name")
+            or state.get("booking_fullname") or ""))
     elif status == "taken":
         state["stage"] = "slots"
     else:

@@ -1750,7 +1750,11 @@ def _vague_week_start(norm):
                             "cualquier dia", "cuando sea",
                             "cuando quieras", "cuando puedas",
                             "me da igual", "el dia que sea",
-                            "lo antes posible", "cualquier momento")):
+                            "lo antes posible", "cualquier momento",
+                            "proxima cita", "cita disponible",
+                            "primer hueco", "hueco disponible",
+                            "cuando haya hueco", "lo mas pronto",
+                            "primera cita", "hueco libre")):
         return _madrid_now().date()
     return None
 
@@ -1970,6 +1974,20 @@ def _book_appointment(state, sender):
     if free is None:
         return ("failed", _team_booking_reply(state), state)
     if not free:
+        own_id = state.get("booking_client_id") or state.get("client_id")
+        if own_id and _docfav_verify_appointment(own_id, start_iso):
+            name = (state.get("patient_name")
+                    or state.get("booking_firstname")
+                    or (state.get("booking_fullname") or "").split(" ")[0])
+            confirm = DOCFAV_CONFIRM_TEXT.format(
+                name=name or "",
+                fecha_larga=_format_fecha_larga(day_iso, time_str))
+            if service_id == SERVICE_VALORACION:
+                confirm += "\n\n" + VALORACION_REPLY
+            state["stage"] = "done"
+            state["topic"] = None
+            state["booking_for"] = None
+            return ("booked", confirm, state)
         offered = _docfav_offer_slots(day, state.get("part"), duration)
         if offered is None:
             return ("failed", _team_booking_reply(state), state)
@@ -4096,8 +4114,14 @@ def generate_replies_claude(text, state=None, sender=None):
             _queue_unknown(sender, unknown)
         return _wrap([HOLDING_REPLY], dict(state, stage="asked")) + (
             "claude-unknown",)
+    messages = [m for m in messages
+                if "mananas o por las tardes" not in _norm(m)]
     if not messages:
-        raise RuntimeError("Anthropic reply had no usable messages")
+        state = dict(state, topic="reserva", stage="part",
+                     part_asked=True)
+        return _wrap(["¿Prefieres por las mañanas o por las "
+                      "tardes? Así te busco un hueco libre."],
+                     state) + ("script-booking",)
     topics = _detect_topics(norm)
     if topics:
         state["topic"] = topics[-1]

@@ -1075,6 +1075,24 @@ VALORACION_REPLY = (
     "reserva de cita. Se devuelven cuando acudes si no te realizas "
     "nada, o se descuentan del tratamiento en el caso de realizarlo."
 )
+RESERVA_REPLY = (
+    "Para reservar la cita se abonan 30 euros de reserva. Se "
+    "devuelven cuando acudes si no te realizas nada, o se "
+    "descuentan del tratamiento en el caso de realizarlo."
+)
+
+
+def _cost_reply(state):
+    """Cost answer in context: a treatment booking is not a
+    valoración, so only the 30 EUR reserva is clarified."""
+    try:
+        service_id = _booking_service_for(state)[0]
+    except Exception:
+        service_id = None
+    if state.get("topic") == "reserva" and service_id and \
+            service_id != SERVICE_VALORACION:
+        return RESERVA_REPLY
+    return VALORACION_REPLY
 
 # Docfav "Confirmacion de cita 2" (Notificaciones › Recordatorios,
 # canal Whatsapp Manual), copied verbatim 10 December 2026. Agustin
@@ -2794,13 +2812,11 @@ def _after_slot_chosen(state, slot, sender):
     state["booking_date"] = slot["date"]
     state["booking_time"] = slot["time"]
     state["booking_slots"] = []
-    if state.get("is_patient") and state.get("patient_name"):
-        return _finish_booking(state, sender)
     if state.get("booking_fullname"):
         return _finish_booking(state, sender)
     state["stage"] = "name"
     return ("Perfecto, te lo apunto para %s. ¿Me dices tu nombre "
-            "completo para dejar la cita a tu nombre?"
+            "y apellidos para dejar la cita a tu nombre?"
             % _format_slot_es(slot), state)
 
 
@@ -2854,7 +2870,7 @@ def _slots_reply(norm, state, text, sender):
                                 "gratis", "gratuita", "gratuito",
                                 "seña", "cuanto vale", "hay que pagar",
                                 "cobran", "se paga")):
-            answer = VALORACION_REPLY
+            answer = _cost_reply(state)
         if answer:
             if offered:
                 answer += (" Y de los huecos que te pasé (%s), "
@@ -2989,7 +3005,7 @@ def _reserva_reply(norm, state, text, sender=None):
         # approved seña wording, then resume the pending booking
         # question once, in context. Never ignore the question and
         # never repeat the pending question as if nothing was asked.
-        reply = VALORACION_REPLY
+        reply = _cost_reply(state)
         if stage == "slots" and state.get("booking_slots"):
             reply += (" Y de los huecos que te pasé (%s), ¿cuál te "
                       "viene mejor?"
@@ -2998,6 +3014,9 @@ def _reserva_reply(norm, state, text, sender=None):
             reply += " ¿Qué día te vendría bien?"
         elif stage == "part":
             reply += " ¿Prefieres por las mañanas o por las tardes?"
+        elif stage == "name":
+            reply += (" ¿Me dices tu nombre y apellidos para dejar "
+                      "la cita a tu nombre?")
         return (reply, state)
     if stage == "part":
         part = _part_of_day(norm)

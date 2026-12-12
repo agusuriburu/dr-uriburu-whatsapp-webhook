@@ -1018,7 +1018,8 @@ def _greeting_text(state):
     name = state.get("patient_name") if state.get("is_patient") else None
     if name:
         return ("Hola %s, qué tal, cómo estás 😊 Soy Rumba, el asistente "
-                "del doctor. ¿En qué te puedo ayudar?" % name)
+                "del doctor. ¿En qué te puedo ayudar?"
+                % name.strip().capitalize())
     return GREETING_TEXT
 
 
@@ -1028,7 +1029,7 @@ def _greeting_prefix(state):
     name = state.get("patient_name") if state.get("is_patient") else None
     if name:
         return ("Hola %s, qué tal, cómo estás 😊 Soy Rumba, el asistente "
-                "del doctor. " % name)
+                "del doctor. " % name.strip().capitalize())
     return GREETING_PREFIX
 
 
@@ -1779,9 +1780,13 @@ def _join_es(items):
     return ", ".join(items[:-1]) + " y " + items[-1]
 
 
+_WEEKDAYS_ES_ACCENTED = ("lunes", "martes", "miércoles", "jueves",
+                         "viernes", "sábado", "domingo")
+
+
 def _format_day_es(day):
-    """date -> "el jueves 17 de diciembre"."""
-    return "el %s %s" % (_WEEKDAYS_ES[day.weekday()],
+    """date -> "el jueves 17 de diciembre" (accented, patient-facing)."""
+    return "el %s %s" % (_WEEKDAYS_ES_ACCENTED[day.weekday()],
                          _format_date_es(day.isoformat()))
 
 
@@ -1815,7 +1820,7 @@ def _format_slot_options(offered):
     for day_iso, times in by_day.items():
         day = date.fromisoformat(day_iso)
         parts.append("el %s %s a las %s" % (
-            _WEEKDAYS_ES[day.weekday()],
+            _WEEKDAYS_ES_ACCENTED[day.weekday()],
             _format_date_es(day_iso), _join_es(times)))
     return _join_es(parts)
 
@@ -2797,12 +2802,50 @@ def _finish_booking(state, sender):
 
 
 def _slots_reply(norm, state, text, sender):
-    """The patient is choosing between the offered slots."""
+    """The patient is choosing between the offered slots.
+
+    SPEC (Agustin, test 12 December 2026 - the grave error): the bot
+    offered "jueves 17 a las 16:00, 17:00 y 17:30", the patient
+    replied "16" meaning 16:00, and the bot read it as day 16 and
+    offered Wednesday 16 instead of closing the appointment. Order
+    of interpretation, never reorder:
+    1. A bare number that matches an offered time's hour IS that
+       offered slot: close the appointment.
+    2. An explicit time ("a las 16", "16:30") is checked in Docfav
+       for the offered day.
+    3. Only then, a different day named with day words (weekday,
+       month, "el NN" when NN is not an offered hour) re-offers.
+    A question asked while choosing ("¿Tiene coste la visita?") is
+    answered first, then the pending choice is resumed once - the
+    same question is never repeated verbatim."""
     state = dict(state)
     offered = state.get("booking_slots") or []
     service_id, service_name, duration = _booking_service_for(state)
-    # A different day named: re-offer for that day.
-    day = _resolve_day(text, norm)
+    # 1. Bare number matching an offered hour = that slot.
+    bare = re.fullmatch(r"\s*(\d{1,2})(?:\s*(?:hs|h|horas))?\s*",
+                        norm)
+    if bare:
+        hour = int(bare.group(1))
+        for slot in offered:
+            if int(slot["time"].split(":")[0]) == hour:
+                return _after_slot_chosen(state, slot, sender)
+    # A question while choosing: answer it, then resume the choice.
+    if _looks_like_question(text, norm) and not _parse_time_in_text(norm):
+        answer = None
+        if _contains_any(norm, ("coste", "costo", "cuesta", "precio",
+                                "gratis", "gratuita", "gratuito",
+                                "seña", "cuanto vale", "hay que pagar",
+                                "cobran", "se paga")):
+            answer = VALORACION_REPLY
+        if answer:
+            if offered:
+                answer += (" Y de los huecos que te pasé (%s), "
+                           "¿cuál te viene mejor?"
+                           % _format_slot_options(offered))
+            return (answer, state)
+    # 3. A different day named: re-offer for that day. A bare number
+    # was already handled above, so it never reaches day parsing.
+    day = None if bare else _resolve_day(text, norm)
     if day is not None and day.isoformat() != state.get("booking_date"):
         part = _part_of_day(norm) or state.get("part")
         if part:
@@ -2856,8 +2899,21 @@ def _slots_reply(norm, state, text, sender):
                             "otra hora", "mas tarde", "mas temprano")):
         state["stage"] = "day"
         return ("Vale, ¿qué otro día te vendría bien?", state)
-    # Unclear: clarify once with the offered times.
+    # Unclear: clarify with the offered times, but never repeat the
+    # same line twice (Agustin, 12 December 2026: the bot repeated
+    # "¿Cuál te viene mejor de esos huecos?" four times). After two
+    # clarifications without a choice, pass it to the team.
     if offered:
+        count = int(state.get("slots_clarify_count") or 0) + 1
+        state["slots_clarify_count"] = count
+        if count >= 3:
+            state["stage"] = "done"
+            state["topic"] = None
+            return (_team_booking_reply(state), state)
+        if count == 2:
+            return ("Si ninguno de esos te encaja, dime qué día y a "
+                    "qué hora te viene bien y miro qué hay libre.",
+                    state)
         return ("¿Cuál te viene mejor de esos huecos? %s."
                 % _format_slot_options(offered), state)
     return ("¿Qué día y a qué hora te viene bien?", state)
@@ -2907,10 +2963,24 @@ def _reserva_reply(norm, state, text, sender=None):
                 "mejor?", state)
     if _contains_any(norm, ("gratis", "gratuita", "gratuito", "cuesta",
                             "precio", "seña", "cuanto vale",
-                            "hay que pagar")):
-        # Cost of the valoración, asked mid-booking: answer it with
-        # the approved seña wording and keep the booking stage.
-        return (VALORACION_REPLY, state)
+                            "hay que pagar", "coste", "costo",
+                            "cobran", "se paga", "tiene coste")):
+        # Cost of the valoración, asked mid-booking ("¿Tiene coste
+        # la visita?", Agustin's test 12 December 2026 - "coste" was
+        # missing and the question was ignored): answer it with the
+        # approved seña wording, then resume the pending booking
+        # question once, in context. Never ignore the question and
+        # never repeat the pending question as if nothing was asked.
+        reply = VALORACION_REPLY
+        if stage == "slots" and state.get("booking_slots"):
+            reply += (" Y de los huecos que te pasé (%s), ¿cuál te "
+                      "viene mejor?"
+                      % _format_slot_options(state["booking_slots"]))
+        elif stage == "day":
+            reply += " ¿Qué día te vendría bien?"
+        elif stage == "part":
+            reply += " ¿Prefieres por las mañanas o por las tardes?"
+        return (reply, state)
     if stage == "part":
         part = _part_of_day(norm)
         if part:
@@ -3068,10 +3138,15 @@ def _switch_reply(norm, state, text):
                             "mas tarde", "otro dia")):
         state["stage"] = "informed"
         state["pending_topic"] = None
-        return ("Perfecto, lo dejamos para la valoración, sin mezclarlo "
-                "con lo que estábamos hablando.", state)
-    return ("¿Te gustaría que hablemos de eso ahora o prefieres "
-            "dejarlo para la valoración?", state)
+        return ("Perfecto, lo dejamos para la valoración.", state)
+    # Legacy stage from before 12 December 2026: never ask
+    # now-or-valoración, just handle the pending treatment.
+    if pending:
+        state["topic"] = pending
+        state["stage"] = None
+        state["pending_topic"] = None
+        return _handle_topic(pending, norm, state, text)
+    return (None, state)
 
 
 _QUESTION_STARTERS = ("que ", "cuanto", "cuanta", "como ", "cuando",
@@ -3398,24 +3473,14 @@ def generate_replies(text, state=None, sender=None):
     # is not a new topic - it was handled by the booking step above).
     topics = [t for t in topics if t != state.get("booking_for")]
     if topics:
-        # One new topic while another is already informed/priced:
-        # ask first whether to switch, never mix them.
-        if len(topics) == 1 and state.get("topic") \
-                and topics[0] != state.get("topic") \
-                and state.get("stage") in ("informed", "priced",
-                                           "part", "day"):
-            old = (state.get("booking_for")
-                   if state.get("topic") == "reserva"
-                   else state.get("topic"))
-            old_phrase = {"botox": "lo del Botox",
-                          "labios": "lo de los labios"}.get(
-                              old, "lo de " + str(old).lower())
-            state["pending_topic"] = topics[0]
-            state["stage"] = "switch"
-            return _wrap(["Entiendo, eso ya es otro tema, sin mezclarlo "
-                          "con %s. ¿Te gustaría que hablemos de eso "
-                          "ahora o prefieres dejarlo para la valoración?"
-                          % old_phrase], state)
+        # SPEC (Agustin, test 12 December 2026): NEVER deflect a new
+        # treatment with "eso ya es otro tema, sin mezclarlo" or
+        # "¿hablamos de eso ahora o lo dejamos para la valoración?".
+        # If the patient names a treatment and asks about it, answer
+        # it: for botox without a zone, the only question is which
+        # zone; with the zone already clarified, send the
+        # information. Several treatments in one batch: one message
+        # per treatment, all of them answered.
         # One message per topic, in the order the patient named them.
         # Each topic gets its own investigate-first question or its
         # own explanation - never one long mixed reply, never only
@@ -3699,9 +3764,11 @@ def _claude_system_prompt(state, text):
         "- Nunca repitas la misma pregunta dos veces seguidas. Si el "
         "paciente no responde a tu pregunta, no la repitas igual: "
         "cambia de enfoque y pregúntale qué quiere.\n"
-        "- Si el paciente te dice que tu respuesta no tiene que ver "
-        "con lo que preguntó, discúlpate en una frase y pregúntale qué "
-        "quería saber exactamente, sin repetir la pregunta anterior.\n"
+        "- NUNCA digas \"perdona, me he liado\", \"me he confundido\" "
+        "ni \"¿qué quieres saber exactamente?\". Si el paciente te "
+        "corrige o repite su pregunta, responde directamente a lo que "
+        "preguntó, sin disculpas largas y sin volver a preguntar lo "
+        "que ya te dijo.\n"
         "- Responde solo con la información de la base de conocimiento "
         "y de Docfav. NUNCA inventes precios, horarios ni servicios. "
         "Si no sabes la respuesta, devuelve exactamente "
@@ -3733,10 +3800,12 @@ def _claude_system_prompt(state, text):
         "explicación no lleva precio y termina con \"¿Quieres que te "
         "cuente más, o te paso el presupuesto?\"\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "
-        "responde a TODOS, cada uno en su propio mensaje, sin "
-        "mezclarlos. Si cambia de tema a mitad de conversación, "
-        "pregunta si quiere hablar de eso ahora o dejarlo para la "
-        "valoración.\n"
+        "responde a TODOS, cada uno en su propio mensaje, en el orden "
+        "en que los nombró, sin mezclarlos y sin dejar ninguno sin "
+        "responder. Si cambia de tema a mitad de conversación, "
+        "responde directamente al tema nuevo: NUNCA digas \"eso ya es "
+        "otro tema\", \"sin mezclarlo\" ni \"¿hablamos de eso ahora "
+        "o lo dejamos para la valoración?\".\n"
         "- La valoración es gratuita (30 min). Lo que se abonan son "
         "30 euros de reserva de cita. Se devuelven cuando acudes si "
         "no te realizas nada, o se descuentan del tratamiento en el "
@@ -3790,6 +3859,38 @@ def _claude_system_prompt(state, text):
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
+        "ESPECIFICACIÓN PASO A PASO (Agustin, prueba del 12 de "
+        "diciembre de 2026; cada paso es obligatorio):\n"
+        "1. Lee TODOS los mensajes del paciente como un solo bloque: "
+        "puede escribir varias preguntas seguidas (botox, labios, "
+        "surco nasogeniano). Responde a cada una, un mensaje por "
+        "tratamiento, en orden. Ninguna pregunta queda sin respuesta.\n"
+        "2. Si nombra un tratamiento y pide información: si falta el "
+        "dato que define la respuesta (en botox, la zona; en labios, "
+        "el resultado que busca), tu ÚNICA pregunta es ese dato, para "
+        "dar información precisa. Nada más en ese mensaje.\n"
+        "3. Si ese dato ya se aclaró antes en la conversación, envía "
+        "directamente la información pedida. No vuelvas a preguntar "
+        "la zona ni qué quiere saber: ya te lo dijo.\n"
+        "4. La explicación de cada tratamiento es breve y clara, "
+        "para que un paciente la entienda, sin precio, y termina "
+        "SIEMPRE con la pregunta completa: \"¿Quieres que te cuente "
+        "más, o te paso el presupuesto?\" Nunca la dejes cortada a "
+        "la mitad.\n"
+        "5. Después el paciente puede pedir más información o el "
+        "presupuesto: si pide más, amplía solo ese tratamiento; si "
+        "pide el presupuesto o el precio, da el precio de la tabla.\n"
+        "6. Nunca repitas una pregunta que ya hiciste en esta "
+        "conversación, ni con otras palabras. Antes de preguntar, "
+        "revisa el historial: si ya se preguntó o ya te lo dijeron, "
+        "usa ese dato y avanza.\n"
+        "7. No empieces todos los mensajes igual: evita empezar con "
+        "\"Claro.\" o \"Perfecto.\" en mensajes seguidos. Suena a "
+        "persona, no a plantilla. El nombre del paciente va con "
+        "mayúscula inicial.\n"
+        "8. La pregunta de mañanas o tardes y la oferta de huecos "
+        "las hace el sistema de reservas, no tú: nunca ofrezcas días "
+        "ni horas por tu cuenta.\n"
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
@@ -3994,16 +4095,25 @@ def _generate_replies_routed(text, state, sender):
         return texts, state, "script"
     try:
         return generate_replies_claude(text, state, sender=sender)
-    except Exception as exc:
+    except Exception:
+        # One retry: empty/transient Claude failures dropped two
+        # replies to the script engine in Agustin's 12 December 2026
+        # test. The script steps before the Claude call are
+        # deterministic and side-effect free on this path, so
+        # re-running is safe.
         try:
-            with open(LOG_FILE, "a") as f:
-                f.write(json.dumps(
-                    {"claude_fallback": str(exc)[:300], "sender": sender},
-                    ensure_ascii=False) + "\n")
-        except OSError:
-            pass
-        texts, state = generate_replies(text, state, sender=sender)
-        return texts, state, "script-fallback"
+            return generate_replies_claude(text, state, sender=sender)
+        except Exception as exc:
+            try:
+                with open(LOG_FILE, "a") as f:
+                    f.write(json.dumps(
+                        {"claude_fallback": str(exc)[:300],
+                         "sender": sender},
+                        ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            texts, state = generate_replies(text, state, sender=sender)
+            return texts, state, "script-fallback"
 
 _lock = threading.Lock()
 _deliveries = []

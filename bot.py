@@ -4280,6 +4280,20 @@ def generate_replies_claude(text, state=None, sender=None):
     if topics:
         state["topic"] = topics[-1]
         state["stage"] = "informed"
+    if state.get("next_date"):
+        # Agustin (14 December 2026, Brenda): patient already has
+        # a cita -> answer only the question, close passing the
+        # conversation to the doctor, and close the bot in this
+        # conversation so he sees it.
+        closing = ("No obstante, le paso la conversación al doctor "
+                   "para que lo revise y te confirme.")
+        if closing not in messages[-1]:
+            messages = messages + [closing]
+        state["stage"] = "escalated"
+        state["takeover_until"] = _takeover_until_iso()
+        if sender:
+            _queue_unknown(sender, "REVISAR: paciente con cita "
+                           "preguntó: " + text)
     replies, state = _wrap(messages, state)
     return replies, state, "claude"
 

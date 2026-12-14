@@ -1935,6 +1935,14 @@ def _docfav_create_appointment(client_id, service_id, start_utc,
     if not data:
         return None
     created = data.get("data") or {}
+    # Docfav returns data as a LIST of created appointments
+    # (verified 14 December 2026, Florencia case: the cita was
+    # created but the dict-only parse returned None, so the bot
+    # told the patient it could not check the agenda).
+    if isinstance(created, list):
+        if created and isinstance(created[0], dict):
+            return created[0].get("id")
+        return None
     appts = created.get("appointments") or []
     if appts and isinstance(appts[0], dict):
         return appts[0].get("id")
@@ -2479,6 +2487,7 @@ def _labios_steer_to_booking(norm, state):
                             "queda natural", "cuanto tiempo")):
         return (None, state)
     state = dict(state)
+    state["booking_for"] = "labios"
     state["topic"] = "reserva"
     state["stage"] = "part"
     state["part_asked"] = True
@@ -2915,6 +2924,22 @@ def _slots_reply(norm, state, text, sender):
     # An exact time named: check it in Docfav, even if it was not
     # in the offer (the offer only showed three).
     want = _parse_time_in_text(norm)
+    if want and day is None:
+        # A bare time ("17:30") after an offer spanning several
+        # days refers to the offered slot with that time
+        # (Florencia, 14 December 2026: offered Tue 16:00 and Wed
+        # 16:00/17:30, she replied "17:30" and the bot checked
+        # Tuesday and said no hueco). One match closes it; the
+        # same time on several offered days asks which day.
+        matches = [s for s in offered if s["time"] == want]
+        if len(matches) == 1:
+            return _after_slot_chosen(state, matches[0], sender)
+        if len(matches) > 1:
+            days = _join_es([_format_day_es(
+                date.fromisoformat(s["date"])) for s in matches])
+            return ("Disculpa, ¿de qué día me estás hablando? A "
+                    "las %s tengo hueco %s. ¿Cuál te viene mejor?"
+                    % (want, days), state)
     if want:
         if day is None:
             try:
@@ -4163,8 +4188,11 @@ def generate_replies_claude(text, state=None, sender=None):
     messages = [m for m in messages
                 if "mananas o por las tardes" not in _norm(m)]
     if not messages:
+        booking_for = state.get("booking_for")
+        if not booking_for and state.get("topic") not in (None, "reserva"):
+            booking_for = state["topic"]
         state = dict(state, topic="reserva", stage="part",
-                     part_asked=True)
+                     part_asked=True, booking_for=booking_for)
         return _wrap(["¿Prefieres por las mañanas o por las "
                       "tardes? Así te busco un hueco libre."],
                      state) + ("script-booking",)

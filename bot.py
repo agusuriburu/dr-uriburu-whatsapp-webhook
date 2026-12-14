@@ -1419,6 +1419,44 @@ def _docfav_last_appointment(client_id):
             "date": best["booked_from"][:10]}
 
 
+def _docfav_next_appointment(client_id):
+    """Next upcoming appointment (14 days) or None. Brenda case
+    (14 December 2026): she already had a cita tomorrow and only
+    asked a question; the bot must know she has a cita and never
+    offer her another one."""
+    today = _now().date()
+    chunks = []
+    start = today
+    for _ in range(3):
+        end = start + timedelta(days=6)
+        chunks.append((start, end)); start = end + timedelta(days=1)
+    def fetch(span):
+        s, e = span
+        path = ("/backofficeclinics/{clinic}/availability?"
+                "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
+                "result_type=appointments&local_start_date=%s&"
+                "local_end_date=%s"
+                % ((s - timedelta(days=1)).isoformat(), e.isoformat(),
+                   s.isoformat(), e.isoformat()))
+        data = _docfav_get(path)
+        return ((data.get("data") or {}).get("appointments") or []) if data else []
+    best = None
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for appts in pool.map(fetch, chunks):
+            for appt in appts:
+                if appt.get("client_id") != client_id: continue
+                if appt.get("status") == "cancelled": continue
+                bf = appt.get("booked_from") or ""
+                if bf[:10] < today.isoformat(): continue
+                if best is None or bf < best["booked_from"]: best = appt
+    if best is None: return None
+    when = _parse_utc(best["booked_from"])
+    local = when.astimezone(MADRID_TZ) if when else None
+    return {"service": (best.get("service_name") or "").strip().rstrip("."),
+            "date": local.date().isoformat() if local else best["booked_from"][:10],
+            "time": local.strftime("%H:%M") if local else ""}
+
+
 def _docfav_patient_lookup(sender):
     """What Docfav knows about the sender: patient or not, name, and
     last treatment + date. Returns None when it could not be checked
@@ -1436,6 +1474,11 @@ def _docfav_patient_lookup(sender):
     if appt:
         info["last_service"] = appt["service"]
         info["last_date"] = appt["date"]
+    nxt = _docfav_next_appointment(client.get("id"))
+    if nxt:
+        info["next_service"] = nxt["service"]
+        info["next_date"] = nxt["date"]
+        info["next_time"] = nxt["time"]
     return info
 
 
@@ -3346,6 +3389,19 @@ def _booking_intent(norm, state, text, topics):
     (reply|None, state). Shared by the script engine and the Claude
     engine so both behave the same."""
     state = dict(state)
+    # Brenda (14 December 2026): a patient who already HAS an
+    # upcoming cita and only asks a question ("ya que el jueves
+    # tengo una cena") must never be offered another cita. Only an
+    # explicit new-booking request enters the flow.
+    if state.get("next_date") and not _contains_any(norm, (
+            "pedir cita", "pedir una cita", "quiero cita",
+            "quiero una cita", "otra cita", "reservar",
+            "sacar cita", "agendar", "necesito una cita",
+            "quiero pedir", "acordemos", "concertar",
+            # Exception (Agustin, 14 December 2026): a revisión
+            # at 15 days may still be offered/booked.
+            "revision", "retoque")):
+        return (None, state)
     if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
                             "huecos", "cuando puedo", "cuando podria",
                             "que dias", "que dia", "agenda", "pedir cita",
@@ -3360,7 +3416,8 @@ def _booking_intent(norm, state, text, topics):
                             "acordar una cita", "acordemos una cita",
                             "concertar", "concertemos",
                             "concertar una cita")) \
-            or _mentions_day(norm):
+            or (_mentions_day(norm)
+                and not _looks_like_question(text, norm)):
         if "retoque" in norm:
             # A touch-up is a retoque, not a valoración: remember it
             # (and its zone) so the confirmation says so.
@@ -3819,6 +3876,13 @@ def _claude_system_prompt(state, text):
             elif days is not None and days >= 60:
                 last += (" Probablemente viene por un tratamiento "
                          "nuevo.")
+        if state.get("next_date"):
+            last += (" YA TIENE CITA el %s a las %s (%s): no le "
+                     "ofrezcas otra cita ni le preguntes mañanas o "
+                     "tardes; responde únicamente lo que pregunta."
+                     % (_format_date_es(state["next_date"]),
+                        state.get("next_time") or "",
+                        state.get("next_service") or "cita"))
         patient_ctx = ("Es paciente conocido: %s.%s Salúdala/o por su "
                        "nombre solo si es el inicio de la conversación "
                        "y aún no se la ha saludado." % (name, last))
@@ -4183,7 +4247,8 @@ def generate_replies_claude(text, state=None, sender=None):
     if unknown is not None:
         if sender:
             _queue_unknown(sender, unknown)
-        return _wrap([HOLDING_REPLY], dict(state, stage="asked")) + (
+        return _wrap([HOLDING_REPLY], dict(state, stage="escalated",
+            takeover_until=_takeover_until_iso())) + (
             "claude-unknown",)
     messages = [m for m in messages
                 if "mananas o por las tardes" not in _norm(m)]

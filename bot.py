@@ -843,7 +843,7 @@ def _existing_appointment_question(norm):
     """True when the patient already has an appointment and is
     asking about it (bringing someone, adding a treatment, whether
     there is time), rather than asking to book a new one."""
-    if _contains_any(norm, ("quiero pedir", "quiero una cita",
+    if _contains_any(norm, ("quiero una cita",
                             "pedir cita", "quiero reservar",
                             "reservar una cita", "sacar cita",
                             "sacar una cita")):
@@ -3595,7 +3595,7 @@ def _booking_intent(norm, state, text, topics, sender=None):
             "pedir cita", "pedir una cita", "quiero cita",
             "quiero una cita", "otra cita", "reservar",
             "sacar cita", "agendar", "necesito una cita",
-            "quiero pedir", "acordemos", "concertar",
+            "acordemos", "concertar",
             # Exception (Agustin, 14 December 2026): a revisión
             # at 15 days may still be offered/booked.
             "revision", "retoque")):
@@ -3603,8 +3603,7 @@ def _booking_intent(norm, state, text, topics, sender=None):
     if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
                             "huecos", "cuando puedo", "cuando podria",
                             "que dias", "que dia", "agenda", "pedir cita",
-                            "pedir una cita", "quiero pedir",
-                            "me gustaria pedir", "quisiera pedir",
+                            "pedir una cita",
                             "quiero cita", "quiero una cita", "reservar",
                             "reservar una cita", "pedir hora",
                             "sacar cita", "sacar una cita", "agendar",
@@ -4535,7 +4534,50 @@ def generate_replies_claude(text, state=None, sender=None):
     return replies, state, "claude"
 
 
+def _validate_replies(texts, text, state):
+    """Pre-send validator (Agustin, 16 December 2026, Claudia case):
+    contextualize the whole conversation; if the patient asks for
+    information, no cita is offered - a cita is offered only as the
+    conversation moves toward booking. Blocks, before sending:
+    mornings/afternoons when she asked information/prices without
+    asking for a cita, re-introduction in an ongoing conversation,
+    and the banned closing question. Returns cleaned texts."""
+    norm = _norm(text)
+    info_intent = _contains_any(norm, ("informacion", "precios",
+                                       "precio", "promocion",
+                                       "cuanto cuesta")) and \
+        not _contains_any(norm, ("pedir cita", "pedir una cita",
+                                 "quiero cita", "quiero una cita",
+                                 "reservar", "agendar",
+                                 "disponibilidad", "hueco"))
+    ongoing = bool(state.get("greeted") or state.get("history"))
+    cleaned = []
+    for t in texts:
+        parts = re.split(r"(?<=[.!?])\s+", t)
+        keep = []
+        for part in parts:
+            pn = _norm(part)
+            if info_intent and ("mananas o por las tardes" in pn or
+                                "busco un hueco" in pn):
+                continue
+            if ongoing and "soy rumba" in pn:
+                continue
+            if "dejemos reservado" in pn:
+                continue
+            keep.append(part)
+        t2 = " ".join(keep).strip()
+        if t2:
+            cleaned.append(t2)
+    return cleaned or texts
+
+
 def _generate_replies_routed(text, state, sender):
+    texts, state, engine = _generate_replies_routed_inner(
+        text, state, sender)
+    return _validate_replies(texts, text, state), state, engine
+
+
+def _generate_replies_routed_inner(text, state, sender):
     """Reply routing: Claude first when ANTHROPIC_API_KEY is set,
     script engine otherwise, and script engine as fallback on any
     Claude error. Returns (texts, new_state, engine)."""

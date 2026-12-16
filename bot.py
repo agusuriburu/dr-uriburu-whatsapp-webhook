@@ -3212,6 +3212,31 @@ def _name_reply(norm, state, text, sender):
     return _finish_booking(state, sender)
 
 
+def _agreement_close_reply(norm, state):
+    """Patient agrees to something the clinic asked (Pepi review
+    case, 16 December 2026: review request sent, she answered
+    "Claro, en cuanto llegue al trabajo lo hago" and the bot
+    re-introduced itself). Agustin: reply only thanks, no greeting,
+    no introduction, no new question - and in general, when the
+    patient already answered something that needs nothing more,
+    add nothing. Returns reply or None. Never hijacks a booking
+    or motive stage, where "claro" answers a pending question."""
+    if state.get("stage") in ("part", "day", "slots", "name",
+                              "motive", "motive_part", "motive_day",
+                              "asked", "switch"):
+        return None
+    if _contains_any(norm, ("lo hago", "la hago", "lo dejo",
+                            "la dejo", "resena", "en cuanto llegue",
+                            "en cuanto lllegue", "ahora lo", "luego lo",
+                            "despues lo", "ya lo hice", "ya la hice",
+                            "ya lo deje", "ya la deje")) and \
+            _contains_any(norm, ("claro", "vale", "perfecto",
+                                 "de acuerdo", "genial", "si", "ok",
+                                 "dale", "hecho", "listo")):
+        return "Genial, muchas gracias. Quedamos atentos."
+    return None
+
+
 def _reserva_reply(norm, state, text, sender=None):
     """Booking flow (Agustin, voice call 10 December 2026). The bot
     checks real Docfav availability before offering any slot, asks
@@ -3682,6 +3707,9 @@ def generate_replies(text, state=None, sender=None):
                         "genial gracias", "ok gracias"):
         return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
                      dict(state, stage="done"))
+    agreement = _agreement_close_reply(norm, state)
+    if agreement:
+        return _wrap([agreement], dict(state, stage="done"))
 
     # 2b. Correction escape hatch (Agustin, 10 December 2026): the
     # patient says the bot's reply had nothing to do with what they
@@ -4187,6 +4215,7 @@ def _claude_system_prompt(state, text):
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
+        "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación.\n"
         "CONTEXTUALIZACIÓN OBLIGATORIA (Agustin, 14 de diciembre "
         "de 2026, caso Brenda): antes de responder, el sistema ya "
         "verificó en Docfav si es paciente y si YA TIENE CITA. Todo "
@@ -4414,6 +4443,10 @@ def generate_replies_claude(text, state=None, sender=None):
                         "genial gracias", "ok gracias"):
         return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
                      dict(state, stage="done")) + ("script-escalation",)
+    agreement = _agreement_close_reply(norm, state)
+    if agreement:
+        return _wrap([agreement], dict(state, stage="done")) + (
+            "script-escalation",)
     learned = _learned_match(norm)
     if learned:
         return _wrap([learned], state) + ("script-learned",)

@@ -789,11 +789,9 @@ ESCALATE_KEYWORDS = [
     "cancelar la cita", "mover mi cita", "cambiar la hora",
 ]
 URGENT_REPLY = (
-    "Gracias por avisar. Lo que describes tiene que verlo el doctor cuanto antes. "
-    "Ahora mismo aviso al equipo médico para que te contacten. Si no recibes respuesta "
-    "en los próximos minutos, llama al +34 684 73 33 62. Si tienes dificultad para "
-    "respirar, hinchazón de la garganta o cambios en la visión, llama ya al 112 o "
-    "acude a urgencias."
+    "Gracias por avisar. Ya le comunicamos al doctor y le pasamos tu "
+    "mensaje al equipo médico para que lo revise cuanto antes. "
+    "En caso de mucho dolor, llámanos al +34 684 73 33 62."
 )
 # Agustin, 16 December 2026 (Soledad case): a post-treatment
 # patient reporting a present symptom - a bruise, green/purple

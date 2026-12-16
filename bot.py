@@ -3330,16 +3330,31 @@ def _reserva_reply(norm, state, text, sender=None):
             return _offer_pattern_slots(state, sender, pattern, norm)
         weekdays = state.get("booking_weekdays") or []
         part = _part_of_day(norm) or state.get("part")
-        if len(weekdays) >= 2 and part:
+        # In slots stage the options are already on the table:
+        # re-offering the identical list is a loop (Agustin,
+        # 16 Dec 2026). Only a changed part re-offers; anything
+        # else falls to _slots_reply, which clarifies once, then
+        # varies, then hands off - never repeats verbatim.
+        if stage == "slots" and state.get("booking_slots"):
+            new_part = _part_of_day(norm)
+            if new_part and new_part != state.get("part") and \
+                    len(weekdays) >= 2:
+                state["part"] = new_part
+                return _offer_pattern_slots(
+                    state, sender,
+                    {wd: [new_part] for wd in weekdays}, norm)
+        elif len(weekdays) >= 2 and part:
             state["part"] = part
             return _offer_pattern_slots(
                 state, sender, {wd: [part] for wd in weekdays}, norm)
         if len(weekdays) >= 2 and not part and \
-                "disponibilidad" not in norm:
+                "disponibilidad" not in norm and stage != "slots":
             state["part_asked"] = True
             return ("Genial. ¿Prefieres por las mañanas o por las "
                     "tardes?", state)
-        if len(weekdays) >= 2 and "disponibilidad" in norm:
+        if len(weekdays) >= 2 and "disponibilidad" in norm and \
+                not (stage == "slots" and
+                     state.get("booking_slots")):
             return _offer_pattern_slots(
                 state, sender,
                 {wd: ["mañana", "tarde"] for wd in weekdays}, norm)
@@ -3447,10 +3462,23 @@ def _motive_reply(norm, state, text, sender=None):
         return ("¿Es por la revisión de %s o por un tratamiento "
                 "nuevo%s?" % (service, by_name), state)
     if stage in ("motive", "motive_part", "motive_day"):
+        if "proxima semana" in norm or "semana que viene" in norm:
+            state["booking_next_week"] = True
+        stated = _stated_weekdays(norm)
+        if stated:
+            known = set(state.get("booking_weekdays") or [])
+            state["booking_weekdays"] = sorted(known | set(stated))
         pattern = _availability_pattern(norm)
         if pattern:
             state["booking_for"] = "revision"
             return _offer_pattern_slots(state, sender, pattern, norm)
+        weekdays = state.get("booking_weekdays") or []
+        part = _part_of_day(norm) or state.get("part")
+        if len(weekdays) >= 2 and part:
+            state["part"] = part
+            state["booking_for"] = "revision"
+            return _offer_pattern_slots(
+                state, sender, {wd: [part] for wd in weekdays}, norm)
     if stage == "motive_part":
         part = _part_of_day(norm)
         if part:
@@ -4643,7 +4671,7 @@ def _validate_replies(texts, text, state):
                                  "quiero cita", "quiero una cita",
                                  "reservar", "agendar",
                                  "disponibilidad", "hueco"))
-    ongoing = bool(state.get("greeted") or state.get("history"))
+    ongoing = bool(state.get("history"))
     # Never ask mornings/afternoons twice in one batch (Agustin
     # test 16 Dec 2026): drop the generic duplicate when another
     # message already asks it in context.

@@ -438,7 +438,7 @@ SERVICES = [
     },
     {
         "name": "Mesoterapia",
-        "keywords": ["mesoterapia", "vitaminas en la cara", "coctel de vitaminas", "celulitis"],
+        "keywords": ["mesoterapia", "vitaminas faciales", "vitaminas en la cara", "coctel de vitaminas", "celulitis"],
         "ask": "¿Te interesa para la cara o para el cuerpo?",
         "info": (
             "La mesoterapia consiste en microinyecciones de vitaminas, "
@@ -3571,6 +3571,22 @@ def _booking_intent(norm, state, text, topics, sender=None):
     (reply|None, state). Shared by the script engine and the Claude
     engine so both behave the same."""
     state = dict(state)
+    # Claudia Sole (16 December 2026): "Me gustaria pedir
+    # informacion sobre la rinomodelacion y los tratamientos de
+    # vitaminas faciales. Queria saber que precios tienen y si
+    # disponeis de alguna promocion" - asking for information and
+    # prices is NOT booking. "pedir informacion" must never trigger
+    # mornings/afternoons. Information first, one message per
+    # treatment, price included because she asked.
+    if _contains_any(norm, ("informacion", "precios", "precio",
+                            "promocion", "promociones",
+                            "cuanto cuesta", "cuanto cuestan")) and \
+            not _contains_any(norm, ("pedir cita", "pedir una cita",
+                                     "quiero cita", "quiero una cita",
+                                     "reservar", "agendar",
+                                     "disponibilidad", "hueco",
+                                     "necesito una cita")):
+        return (None, state)
     # Brenda (14 December 2026): a patient who already HAS an
     # upcoming cita and only asks a question ("ya que el jueves
     # tengo una cena") must never be offered another cita. Only an
@@ -4216,6 +4232,7 @@ def _claude_system_prompt(state, text):
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación.\n"
+        "- Pedir información no es pedir cita (Agustin, 16 de diciembre de 2026, caso Claudia Solé): si pide información y precios de rinomodelación y vitaminas faciales, responde la información primero, un mensaje por tratamiento, con el precio incluido porque lo pidió (rinomodelación 320 €, mesoterapia/vitaminas faciales 150 € por sesión). Nunca saltes a mañanas o tardes. Promociones: no inventes ninguna; si no hay en la base, dilo así.\n"
         "CONTEXTUALIZACIÓN OBLIGATORIA (Agustin, 14 de diciembre "
         "de 2026, caso Brenda): antes de responder, el sistema ya "
         "verificó en Docfav si es paciente y si YA TIENE CITA. Todo "

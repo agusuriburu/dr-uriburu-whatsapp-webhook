@@ -3640,6 +3640,24 @@ def _booking_intent(norm, state, text, topics, sender=None):
     return (None, state)
 
 
+def _reminder_reply_action(norm):
+    """Recordatorio template quick reply (Agustin, 16 December
+    2026): Confirmo / Mover cita / No podre asistir. The bot
+    replies NOTHING and the conversation passes directly to
+    Agustin. Returns label or None."""
+    t = norm.strip(" .!¡")
+    if t in ("confirmo", "confirmado", "confirmada", "si confirmo"):
+        return "CONFIRMO"
+    if t in ("movercita", "mover cita", "quiero mover la cita",
+             "mover la cita", "cambiar cita", "cambiar la cita"):
+        return "MOVER CITA"
+    if t in ("no podre asistir", "no podre ir", "cancelar",
+             "cancelar cita", "cancelar la cita",
+             "quiero cancelar", "quiero cancelar la cita"):
+        return "NO PODRA ASISTIR / CANCELAR"
+    return None
+
+
 def generate_replies(text, state=None, sender=None):
     """Main entry point. Returns (list_of_reply_texts, new_state).
 
@@ -3677,6 +3695,13 @@ def generate_replies(text, state=None, sender=None):
     elif _is_female(norm):
         state["gender"] = "female"
 
+    reminder_action = _reminder_reply_action(norm)
+    if reminder_action:
+        if sender:
+            _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
+                           + reminder_action + ": " + text)
+        return [], dict(state, stage="escalated",
+                        takeover_until=_takeover_until_iso())
     # The whole open conversation is the context (Agustin,
     # 10 December 2026): answer like Rumba - from the full history,
     # never from the latest message alone. Rebuild any context the
@@ -4425,6 +4450,14 @@ def generate_replies_claude(text, state=None, sender=None):
     if hist["zones_asked"] and not state.get("stage"):
         state["stage"] = "asked"
 
+    reminder_action = _reminder_reply_action(norm)
+    if reminder_action:
+        if sender:
+            _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
+                           + reminder_action + ": " + text)
+        return [], dict(state, stage="escalated",
+                        takeover_until=_takeover_until_iso()), \
+            "script-escalation"
     # Safety replies never depend on the model: same order as the
     # script engine (escalations first, then closing, then learned).
     if _contains_any(norm, ALARM_KEYWORDS):
@@ -4626,6 +4659,10 @@ def _now():
 
 def _now_iso():
     return _now().isoformat()
+
+
+def _takeover_until_iso():
+    return (_now() + RESET_AFTER).isoformat()
 
 
 def _env(name):

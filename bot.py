@@ -818,11 +818,32 @@ EXISTING_APPT_KEYWORDS = [
     "tenia programada", "tengo programada", "programada la visita",
     "tengo cita", "tengo una cita", "mi cita", "la visita para",
     "mi visita", "cita de revision", "dara tiempo",
-    "hay tiempo para", "en la misma visita",
+    "hay tiempo para", "en la misma visita", "tengo turno",
+    "mi turno", "cambiar el turno", "cambiar turno",
 ]
 TEAM_HANDOFF_REPLY = (
-    "Dame unos minutos, le pasamos al equipo para que lo vea y te comentan."
+    "Ya mismo le pasamos la conversación al doctor para que lo "
+    "revise y te confirme."
 )
+
+
+def _team_handoff_reply(state):
+    """Existing-cita handoff (Agustin, 16 December 2026, Chiara
+    case): greet by name and time of day, introduce Rumba once,
+    then pass to the doctor. We ARE the doctor's team - never
+    "le pasamos al equipo" as a third party, and never two
+    handoff messages in a row."""
+    if state.get("greeted") and state.get("history"):
+        return TEAM_HANDOFF_REPLY
+    from zoneinfo import ZoneInfo
+    hour = datetime.now(ZoneInfo("Europe/Madrid")).hour
+    daypart = ("buenos días" if hour < 14 else
+               "buenas tardes" if hour < 21 else "buenas noches")
+    name = (state.get("patient_name") or "").split()
+    hello = "Hola %s, qué tal, %s." % (name[0], daypart) if name \
+        else "Hola, qué tal, %s." % daypart
+    return (hello + " Soy Rumba, el asistente del doctor. "
+            + TEAM_HANDOFF_REPLY)
 
 # Agustin, 12 December 2026 (Brenda example): his own answer when a
 # patient asks about financing. No financing company, but the
@@ -3732,8 +3753,9 @@ def generate_replies(text, state=None, sender=None):
         # so Agustin sees it.
         if sender:
             _queue_unknown(sender, text)
-        return _wrap([TEAM_HANDOFF_REPLY],
-                     dict(state, stage="escalated"))
+        return [_team_handoff_reply(state)], dict(
+            state, stage="escalated", greeted=True,
+            takeover_until=_takeover_until_iso())
     if _contains_any(norm, FINANCIACION_KEYWORDS):
         return _wrap(FINANCIACION_REPLIES, state)
     if "foto" in norm.split():
@@ -4248,9 +4270,13 @@ def _claude_system_prompt(state, text):
         "puede venir con una amiga, si da tiempo a hacer otro "
         "tratamiento el mismo día, o cualquier duda sobre su visita "
         "ya programada - NUNCA le preguntes mañana o tarde ni "
-        "inicies una reserva nueva. Responde solo: \"Dame unos "
-        "minutos, le pasamos al equipo para que lo vea y te "
-        "comentan.\" y nada más.\n"
+        "inicies una reserva nueva. Saluda por su nombre según la "
+        "hora (buenos días o buenas tardes), preséntate como Rumba "
+        "una sola vez y responde: Ya mismo le pasamos la "
+        "conversación al doctor para que lo revise y te confirme. "
+        "Nosotros somos el equipo del doctor: nunca digas le "
+        "pasamos al equipo como un tercero, y nunca dos mensajes "
+        "de derivación seguidos.\n"
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
@@ -4478,8 +4504,9 @@ def generate_replies_claude(text, state=None, sender=None):
         # so Agustin sees it.
         if sender:
             _queue_unknown(sender, text)
-        return _wrap([TEAM_HANDOFF_REPLY],
-                     dict(state, stage="escalated")) + (
+        return [_team_handoff_reply(state)], dict(
+            state, stage="escalated", greeted=True,
+            takeover_until=_takeover_until_iso()) + (
             "script-escalation",)
     if _contains_any(norm, FINANCIACION_KEYWORDS):
         return _wrap(FINANCIACION_REPLIES, state) + ("script-learned",)

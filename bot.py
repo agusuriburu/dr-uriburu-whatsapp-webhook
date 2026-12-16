@@ -2932,7 +2932,7 @@ def _availability_pattern(norm):
     return None
 
 
-def _offer_pattern_slots(state, sender, constraints):
+def _offer_pattern_slots(state, sender, constraints, norm=""):
     """Offer real free hours matching the patient's availability
     pattern (weekday + mañana/tarde), grouped by day, for the
     patient to choose. Never asks which day: the hours ARE the
@@ -2947,12 +2947,24 @@ def _offer_pattern_slots(state, sender, constraints):
     state["availability_pattern"] = {
         str(k): v for k, v in constraints.items()}
     today = _madrid_now().date()
+    # Only when the patient herself specifies next week (Agustin,
+    # 16 December 2026: "solamente en el caso que la paciente lo
+    # elija, no en todos los casos"): search that week only, the
+    # named weekdays/dayparts, morning and afternoon hours.
+    next_week = ("proxima semana" in norm or
+                 "semana que viene" in norm or
+                 state.get("booking_next_week"))
+    if next_week:
+        start = today + timedelta(days=7 - today.weekday())
+        search_days = [start + timedelta(days=i) for i in range(7)]
+    else:
+        search_days = [today + timedelta(days=i) for i in range(14)]
     offered = []
     days_with = 0
-    for offset in range(0, 14):
+    for day in search_days:
         if days_with >= 3:
             break
-        day = today + timedelta(days=offset)
+        offset = (day - today).days
         parts = constraints.get(day.weekday())
         if not parts:
             continue
@@ -3246,10 +3258,12 @@ def _reserva_reply(norm, state, text, sender=None):
     # Availability pattern (Sofia, 16 December 2026): the patient
     # already said which days/parts they can come - send the free
     # hours for those days, never another day question.
+    if "proxima semana" in norm or "semana que viene" in norm:
+        state["booking_next_week"] = True
     if stage in ("part", "day", "slots"):
         pattern = _availability_pattern(norm)
         if pattern:
-            return _offer_pattern_slots(state, sender, pattern)
+            return _offer_pattern_slots(state, sender, pattern, norm)
     if stage == "part":
         part = _part_of_day(norm)
         if part:
@@ -3357,7 +3371,7 @@ def _motive_reply(norm, state, text, sender=None):
         pattern = _availability_pattern(norm)
         if pattern:
             state["booking_for"] = "revision"
-            return _offer_pattern_slots(state, sender, pattern)
+            return _offer_pattern_slots(state, sender, pattern, norm)
     if stage == "motive_part":
         part = _part_of_day(norm)
         if part:
@@ -3577,7 +3591,7 @@ def _booking_intent(norm, state, text, topics, sender=None):
         if pattern:
             # Days/parts already stated: send the free hours for
             # those days directly (Sofia, 16 December 2026).
-            return _offer_pattern_slots(state, sender, pattern)
+            return _offer_pattern_slots(state, sender, pattern, norm)
         state["topic"] = "reserva"
         state["stage"] = "part"
         state["part_asked"] = True

@@ -1027,31 +1027,35 @@ _APPROVAL_WORDS = (
 #   permanently in learned-answers.json and reused next time.
 # ---------------------------------------------------------------------------
 
-GREETING_TEXT = ("Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente "
-                 "del doctor. ¿En qué te puedo ayudar?")
-GREETING_PREFIX = ("Hola, qué tal, cómo estás 😊 Soy Rumba, el asistente "
-                   "del doctor. ")
+def _daypart_es():
+    from zoneinfo import ZoneInfo
+    hour = datetime.now(ZoneInfo("Europe/Madrid")).hour
+    return ("buenos días" if hour < 14 else
+            "buenas tardes" if hour < 21 else "buenas noches")
 
 
 def _greeting_text(state):
-    """The fresh-conversation greeting. A known patient is greeted
-    by first name (Agustin, 10 December 2026) - never as a stranger."""
+    """Fresh-conversation greeting (Agustin, 16 December 2026):
+    "Hola, que tal? Buenas tardes. Un gusto, soy Rumba, el
+    asistente del doctor. En que te puedo ayudar hoy?" Known
+    patient greeted by first name, never as a stranger, never a
+    bare "en que te puedo ayudar" without greeting/introduction."""
     name = state.get("patient_name") if state.get("is_patient") else None
-    if name:
-        return ("Hola %s, qué tal, cómo estás 😊 Soy Rumba, el asistente "
-                "del doctor. ¿En qué te puedo ayudar?"
-                % name.strip().capitalize())
-    return GREETING_TEXT
+    hello = ("Hola %s, ¿qué tal? " % name.strip().split()[0].capitalize()
+             if name else "Hola, ¿qué tal? ")
+    return (hello + _daypart_es().capitalize() +
+            ". Un gusto, soy Rumba, el asistente del doctor. "
+            "¿En qué te puedo ayudar hoy?")
+
+
+GREETING_TEXT = _greeting_text({})
+GREETING_PREFIX = GREETING_TEXT.replace(
+    "¿En qué te puedo ayudar hoy?", "")
 
 
 def _greeting_prefix(state):
-    """The greeting prepended to the first reply, with the name when
-    the patient is known."""
-    name = state.get("patient_name") if state.get("is_patient") else None
-    if name:
-        return ("Hola %s, qué tal, cómo estás 😊 Soy Rumba, el asistente "
-                "del doctor. " % name.strip().capitalize())
-    return GREETING_PREFIX
+    return _greeting_text(state).replace(
+        "¿En qué te puedo ayudar hoy?", "")
 
 
 _MONTHS_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio",

@@ -2957,6 +2957,11 @@ def _availability_pattern(norm):
     return None
 
 
+def _stated_weekdays(norm):
+    return sorted({_WEEKDAYS_ES.index(w) for w in norm.split()
+                   if w in _WEEKDAYS_ES})
+
+
 def _offer_pattern_slots(state, sender, constraints, norm=""):
     """Offer real free hours matching the patient's availability
     pattern (weekday + mañana/tarde), grouped by day, for the
@@ -3310,10 +3315,34 @@ def _reserva_reply(norm, state, text, sender=None):
     # hours for those days, never another day question.
     if "proxima semana" in norm or "semana que viene" in norm:
         state["booking_next_week"] = True
+    # Days stated across messages (Agustin test 16 Dec 2026:
+    # "Puedo la proxima semana / Lunes / Martes y miercoles", then
+    # "Tardes"): remember them; once the part is known, offer the
+    # free hours for THOSE days - never ask the day again, never
+    # loop back to mornings/afternoons.
+    stated = _stated_weekdays(norm)
+    if stated:
+        known = set(state.get("booking_weekdays") or [])
+        state["booking_weekdays"] = sorted(known | set(stated))
     if stage in ("part", "day", "slots"):
         pattern = _availability_pattern(norm)
         if pattern:
             return _offer_pattern_slots(state, sender, pattern, norm)
+        weekdays = state.get("booking_weekdays") or []
+        part = _part_of_day(norm) or state.get("part")
+        if len(weekdays) >= 2 and part:
+            state["part"] = part
+            return _offer_pattern_slots(
+                state, sender, {wd: [part] for wd in weekdays}, norm)
+        if len(weekdays) >= 2 and not part and \
+                "disponibilidad" not in norm:
+            state["part_asked"] = True
+            return ("Genial. ¿Prefieres por las mañanas o por las "
+                    "tardes?", state)
+        if len(weekdays) >= 2 and "disponibilidad" in norm:
+            return _offer_pattern_slots(
+                state, sender,
+                {wd: ["mañana", "tarde"] for wd in weekdays}, norm)
     if stage == "part":
         part = _part_of_day(norm)
         if part:
@@ -4615,6 +4644,14 @@ def _validate_replies(texts, text, state):
                                  "reservar", "agendar",
                                  "disponibilidad", "hueco"))
     ongoing = bool(state.get("greeted") or state.get("history"))
+    # Never ask mornings/afternoons twice in one batch (Agustin
+    # test 16 Dec 2026): drop the generic duplicate when another
+    # message already asks it in context.
+    asks_part = [t for t in texts
+                 if "manana" in _norm(t) and "tarde" in _norm(t)]
+    if len(asks_part) > 1:
+        texts = [t for t in texts if not t.strip().startswith(
+            "¿Prefieres por las mañanas o por las tardes? Así")]
     cleaned = []
     for t in texts:
         parts = re.split(r"(?<=[.!?])\s+", t)

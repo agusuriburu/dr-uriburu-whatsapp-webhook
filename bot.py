@@ -2866,6 +2866,137 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
             % (_format_day_es(day), _format_slot_options(offered)), state)
 
 
+def _availability_pattern(norm):
+    """The patient's stated availability pattern, or None.
+
+    Sofia (16 December 2026): "Por las mañanas lunes martes o
+    miércoles o por las tardes jueves o viernes". Agustin: when the
+    patient says the days they can come, the bot must send the
+    available hours for THOSE days/parts so they choose - never
+    return another question to confirm the day ("¿Qué día te
+    vendría bien?" was the error). Returns {weekday_index: [parts]}
+    when at least two weekdays carry a mañana/tarde part, else
+    None (a single day keeps the normal day flow)."""
+    words = norm.split()
+    constraints = {}
+    current = None
+    pending = []  # weekdays named before their part ("martes y
+    # miércoles por la mañana": the part covers both)
+
+    def _assign(weekday, part):
+        parts = constraints.setdefault(weekday, [])
+        if part not in parts:
+            parts.append(part)
+
+    for i, word in enumerate(words):
+        if word == "mananas" or (word == "manana" and i > 0 and
+                words[i - 1] in ("la", "las", "de", "a")):
+            current = "mañana"
+            for wd in pending:
+                _assign(wd, current)
+            pending = []
+        elif word in ("tarde", "tardes"):
+            current = "tarde"
+            for wd in pending:
+                _assign(wd, current)
+            pending = []
+        elif word in _WEEKDAYS_ES:
+            weekday = _WEEKDAYS_ES.index(word)
+            # An explicit part right after the day ("jueves por la
+            # tarde") wins over the part carried from earlier; the
+            # scan stops at the next day or at "o" ("miércoles o
+            # por las tardes jueves": miércoles stays mañana).
+            ahead = []
+            for w in words[i + 1:i + 5]:
+                if w in _WEEKDAYS_ES or w == "o":
+                    break
+                ahead.append(w)
+            explicit = None
+            if "mananas" in ahead or ("manana" in ahead and
+                    any(x in ahead for x in ("la", "las", "de"))):
+                explicit = "mañana"
+            elif "tarde" in ahead or "tardes" in ahead:
+                explicit = "tarde"
+            if explicit:
+                for wd in pending:
+                    _assign(wd, explicit)
+                pending = []
+                _assign(weekday, explicit)
+                current = explicit
+            elif current:
+                _assign(weekday, current)
+            else:
+                pending.append(weekday)
+    if len(constraints) >= 2:
+        return constraints
+    return None
+
+
+def _offer_pattern_slots(state, sender, constraints):
+    """Offer real free hours matching the patient's availability
+    pattern (weekday + mañana/tarde), grouped by day, for the
+    patient to choose. Never asks which day: the hours ARE the
+    answer (Agustin, 16 December 2026, Sofia case). Searches the
+    next 14 days, at most 3 days with hueco and 3 hours per day,
+    only slots Docfav shows free for the booking's duration."""
+    state = dict(state)
+    service_id, service_name, duration = _booking_service_for(state)
+    state["booking_service_id"] = service_id
+    state["booking_service_name"] = service_name
+    state["booking_duration"] = duration
+    state["availability_pattern"] = {
+        str(k): v for k, v in constraints.items()}
+    today = _madrid_now().date()
+    offered = []
+    days_with = 0
+    for offset in range(0, 14):
+        if days_with >= 3:
+            break
+        day = today + timedelta(days=offset)
+        parts = constraints.get(day.weekday())
+        if not parts:
+            continue
+        if offset == 0 and _madrid_now().hour >= \
+                BOOKING_SAME_DAY_CUTOFF_HOUR:
+            continue
+        slots = _docfav_day_slots(day)
+        if slots is None:
+            state["stage"] = "done"
+            state["topic"] = None
+            return (_team_booking_reply(state), state)
+        day_offered = []
+        for part in parts:
+            for t in _spaced_starts(_starts_from_slots(
+                    slots, day, duration, part)):
+                if t not in [o["time"] for o in day_offered]:
+                    day_offered.append(
+                        {"date": day.isoformat(), "time": t})
+        day_offered.sort(key=lambda o: o["time"])
+        if day_offered:
+            offered.extend(day_offered[:3])
+            days_with += 1
+    if not offered:
+        state["stage"] = "day"
+        return ("Según tu disponibilidad no me queda hueco en los "
+                "próximos días. ¿Podrías algún otro día u horario?",
+                state)
+    state["booking_slots"] = offered
+    state["booking_date"] = offered[0]["date"]
+    state["stage"] = "slots"
+    state["topic"] = "reserva"
+    by_day = {}
+    for slot in offered:
+        by_day.setdefault(slot["date"], []).append(slot["time"])
+    chunks = []
+    for day_iso, times in by_day.items():
+        day = date.fromisoformat(day_iso)
+        chunks.append("el %s %s a las %s" % (
+            _WEEKDAYS_ES_ACCENTED[day.weekday()],
+            _format_date_es(day_iso), _join_es(times)))
+    return ("Perfecto. Según los días que puedes, tengo hueco %s. "
+            "¿Cuál te viene mejor?" % "; ".join(chunks), state)
+
+
 def _after_slot_chosen(state, slot, sender):
     """The patient picked a slot: ask the full name when it is not
     known, otherwise book straight away."""
@@ -3112,6 +3243,13 @@ def _reserva_reply(norm, state, text, sender=None):
             reply += (" ¿Me dices tu nombre y apellidos para dejar "
                       "la cita a tu nombre?")
         return (reply, state)
+    # Availability pattern (Sofia, 16 December 2026): the patient
+    # already said which days/parts they can come - send the free
+    # hours for those days, never another day question.
+    if stage in ("part", "day", "slots"):
+        pattern = _availability_pattern(norm)
+        if pattern:
+            return _offer_pattern_slots(state, sender, pattern)
     if stage == "part":
         part = _part_of_day(norm)
         if part:
@@ -3215,6 +3353,11 @@ def _motive_reply(norm, state, text, sender=None):
                     % by_name, state)
         return ("¿Es por la revisión de %s o por un tratamiento "
                 "nuevo%s?" % (service, by_name), state)
+    if stage in ("motive", "motive_part", "motive_day"):
+        pattern = _availability_pattern(norm)
+        if pattern:
+            state["booking_for"] = "revision"
+            return _offer_pattern_slots(state, sender, pattern)
     if stage == "motive_part":
         part = _part_of_day(norm)
         if part:
@@ -3383,7 +3526,7 @@ def _booking_in_progress(norm, state, text, sender, topics):
     return (None, state)
 
 
-def _booking_intent(norm, state, text, topics):
+def _booking_intent(norm, state, text, topics, sender=None):
     """The patient wants to book (availability/day named, or "pedir
     cita"/"reservar"): mornings/afternoons first. Returns
     (reply|None, state). Shared by the script engine and the Claude
@@ -3430,6 +3573,11 @@ def _booking_intent(norm, state, text, topics):
             state["booking_for"] = topics[0]
         elif state.get("topic") not in (None, "reserva"):
             state["booking_for"] = state["topic"]
+        pattern = _availability_pattern(norm)
+        if pattern:
+            # Days/parts already stated: send the free hours for
+            # those days directly (Sofia, 16 December 2026).
+            return _offer_pattern_slots(state, sender, pattern)
         state["topic"] = "reserva"
         state["stage"] = "part"
         state["part_asked"] = True
@@ -3592,7 +3740,7 @@ def generate_replies(text, state=None, sender=None):
     # retoque de frente" gets mornings/afternoons, never a
     # treatment info dump. The bot then checks real Docfav
     # availability and offers only free slots (see _booking_intent).
-    reply, state = _booking_intent(norm, state, text, topics)
+    reply, state = _booking_intent(norm, state, text, topics, sender)
     if reply is not None:
         return _wrap([reply], state)
 
@@ -4024,6 +4172,7 @@ def _claude_system_prompt(state, text):
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
+        "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "CONTEXTUALIZACIÓN OBLIGATORIA (Agustin, 14 de diciembre "
         "de 2026, caso Brenda): antes de responder, el sistema ya "
         "verificó en Docfav si es paciente y si YA TIENE CITA. Todo "
@@ -4265,7 +4414,7 @@ def generate_replies_claude(text, state=None, sender=None):
                                         topics)
     if reply is not None:
         return _wrap([reply], state) + ("script-booking",)
-    reply, state = _booking_intent(norm, state, text, topics)
+    reply, state = _booking_intent(norm, state, text, topics, sender)
     if reply is not None:
         return _wrap([reply], state) + ("script-booking",)
 

@@ -795,6 +795,35 @@ URGENT_REPLY = (
     "respirar, hinchazón de la garganta o cambios en la visión, llama ya al 112 o "
     "acude a urgencias."
 )
+# Agustin, 16 December 2026 (Soledad case): a post-treatment
+# patient reporting a present symptom - a bruise, green/purple
+# tone, swelling, any adverse effect she can see - goes straight
+# to the doctor with ONE message (URGENT_REPLY) and the bot
+# closes in that conversation (takeover) so Agustin reads it and
+# the bot never keeps replying ("Vale gracias" -> no "de nada").
+# Present-tense symptoms only: a hypothetical question about
+# possible bruises (Brenda) is answered in context, not alarmed.
+ADVERSE_EFFECT_KEYWORDS = [
+    "se me puso", "se puso verde", "se puso morado", "tono verde",
+    "verde/morado", "verde morado", "esta morado", "esta verde",
+    "tengo un morado", "tengo un moreton", "me salio un morado",
+    "me salio un moreton", "me salio una mancha", "mancha verde",
+    "mancha morada", "se me hincho", "se me inflamo",
+    "me duele el", "me duele la", "me arde", "me pica mucho",
+    "efecto adverso", "reaccion alergica",
+]
+
+
+def _adverse_effect_reply(norm, state, sender, text):
+    if not _contains_any(norm, ADVERSE_EFFECT_KEYWORDS):
+        return None
+    if sender:
+        _queue_unknown(sender, "REVISAR URGENTE post-tratamiento: " + text)
+    return [URGENT_REPLY], dict(
+        state, stage="escalated", greeted=True,
+        takeover_until=_takeover_until_iso())
+
+
 COMPLAINT_REPLY = (
     "Siento que no estés contenta/o con el resultado; es importante para nosotros. "
     "Le paso tu mensaje al doctor para que lo revise y te proponga una revisión. "
@@ -3821,7 +3850,14 @@ def generate_replies(text, state=None, sender=None):
 
     # 1. Escalations: always first, never delayed by anything else.
     if _contains_any(norm, ALARM_KEYWORDS):
-        return _wrap([URGENT_REPLY], dict(state, stage="escalated"))
+        if sender:
+            _queue_unknown(sender, "REVISAR URGENTE: " + text)
+        return [URGENT_REPLY], dict(
+            state, stage="escalated", greeted=True,
+            takeover_until=_takeover_until_iso())
+    adverse = _adverse_effect_reply(norm, state, sender, text)
+    if adverse:
+        return adverse
     if _contains_any(norm, COMPLAINT_KEYWORDS):
         return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated"))
     if _contains_any(norm, MEDICAL_KEYWORDS):
@@ -4568,8 +4604,14 @@ def generate_replies_claude(text, state=None, sender=None):
     # Safety replies never depend on the model: same order as the
     # script engine (escalations first, then closing, then learned).
     if _contains_any(norm, ALARM_KEYWORDS):
-        return _wrap([URGENT_REPLY], dict(state, stage="escalated")) + (
-            "script-escalation",)
+        if sender:
+            _queue_unknown(sender, "REVISAR URGENTE: " + text)
+        return [URGENT_REPLY], dict(
+            state, stage="escalated", greeted=True,
+            takeover_until=_takeover_until_iso()), "script-escalation"
+    adverse = _adverse_effect_reply(norm, state, sender, text)
+    if adverse:
+        return adverse + ("script-escalation",)
     if _contains_any(norm, COMPLAINT_KEYWORDS):
         return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated")) + (
             "script-escalation",)
@@ -5500,6 +5542,15 @@ def dispatch_post(path, query, raw):
                 {"ok": True, "number": number, "reset": True},
                 ensure_ascii=False).encode()
         state = _get_state(number)
+        if data.get("pause") is True:
+            # Close the bot in this conversation (Agustin reads and
+            # answers himself), e.g. post-treatment symptom.
+            state["takeover_until"] = _takeover_until_iso()
+            state["stage"] = "escalated"
+            _set_state(number, state)
+            return 200, "application/json", json.dumps(
+                {"ok": True, "number": number, "paused": True},
+                ensure_ascii=False).encode()
         state["takeover_until"] = None
         if isinstance(data.get("topic"), str) and data["topic"]:
             state["topic"] = data["topic"]

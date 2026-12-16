@@ -5472,6 +5472,13 @@ def dispatch_post(path, query, raw):
         if not number.isdigit():
             return 400, "application/json", json.dumps(
                 {"ok": False, "error": "need {\"number\": digits}"}).encode()
+        if data.get("reset") is True:
+            # Agustin testing: wipe his conversation state so the
+            # next message starts fresh (greeting included).
+            _set_state(number, {})
+            return 200, "application/json", json.dumps(
+                {"ok": True, "number": number, "reset": True},
+                ensure_ascii=False).encode()
         state = _get_state(number)
         state["takeover_until"] = None
         if isinstance(data.get("topic"), str) and data["topic"]:

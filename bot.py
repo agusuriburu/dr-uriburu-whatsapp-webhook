@@ -3105,6 +3105,25 @@ def _slots_reply(norm, state, text, sender):
     state = dict(state)
     offered = state.get("booking_slots") or []
     service_id, service_name, duration = _booking_service_for(state)
+    # Pending clarification (Agustin test 16 Dec 2026): bot asked
+    # "de que dia?" for 14:30 offered on two days, patient answered
+    # "El 22" and the bot looped instead of closing. Day answer +
+    # pending time = that slot. Day+time together also closes.
+    pending_time = state.get("pending_slot_time") or \
+        _parse_time_in_text(norm)
+    if pending_time:
+        day_match = None
+        m = re.search(r"\bel\s+(\d{1,2})\b", norm) or \
+            re.fullmatch(r"\s*(\d{1,2})\s*", norm)
+        if m:
+            for slot in offered:
+                if slot["time"] == pending_time and \
+                        date.fromisoformat(slot["date"]).day == \
+                        int(m.group(1)):
+                    day_match = slot
+        if day_match:
+            state.pop("pending_slot_time", None)
+            return _after_slot_chosen(state, day_match, sender)
     # 1. Bare number matching an offered hour = that slot.
     bare = re.fullmatch(r"\s*(\d{1,2})(?:\s*(?:hs|h|horas))?\s*",
                         norm)
@@ -3151,6 +3170,7 @@ def _slots_reply(norm, state, text, sender):
         if len(matches) == 1:
             return _after_slot_chosen(state, matches[0], sender)
         if len(matches) > 1:
+            state["pending_slot_time"] = want
             days = _join_es([_format_day_es(
                 date.fromisoformat(s["date"])) for s in matches])
             return ("Disculpa, ¿de qué día me estás hablando? A "

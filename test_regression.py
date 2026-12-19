@@ -334,7 +334,7 @@ Cualquier duda o consulta que tengas, no dudes en escribirnos. Para confirmar la
 • Si te realizas el tratamiento, los 30 € se descuentan del importe total.
 
 Link de pago:
-https://buy.stripe.com/fZu4gz1gWVKQ84qqGYgIo00
+https://buy.stripe.com/fZu4gz1gWcfQ84qgGYgIo00
 
 Una vez realizada la reserva, te pedimos que nos envíes el comprobante de pago. Si no recibimos el pago 48h antes de la cita, la cita se cancela automáticamente.
 

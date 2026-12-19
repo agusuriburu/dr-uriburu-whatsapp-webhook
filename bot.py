@@ -1290,7 +1290,7 @@ DOCFAV_CONFIRM_TEXT = (
     "• Si te realizas el tratamiento, los 30 € se descuentan "
     "del importe total.\n\n"
     "Link de pago:\n"
-    "https://buy.stripe.com/fZu4gz1gWVKQ84qqGYgIo00\n\n"
+    "https://buy.stripe.com/fZu4gz1gWcfQ84qgGYgIo00\n\n"
     "Una vez realizada la reserva, te pedimos que nos envíes el "
     "comprobante de pago. Si no recibimos el pago 48h antes de "
     "la cita, la cita se cancela automáticamente.\n\n"

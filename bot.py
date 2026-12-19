@@ -2437,17 +2437,236 @@ def _load_pending_approvals():
             _pending_approvals.append(rec)
 
 
+# --- Structured events for Agustin (19 December 2026) ------------------
+# Agustin wants these alerts in his WhatsApp chat with Rumba, NOT sent
+# from the clinic number. So the bot never messages his personal
+# number: every new booking and every chat derived to the doctor is
+# recorded here as a clear, structured pending-approvals event
+# (event_type / notify / notify_text / patient_name / patient_number /
+# reason / appointment fields / dedupe_key), and the pending-approvals
+# cron formats and delivers notify=true events to that chat.
+# _queue_unknown is the single choke point both engines (script and
+# Claude) already pass through, so classifying there covers booking,
+# urgency/post-treatment, move/cancel, complaint, unknown questions
+# and every other REVISAR derivation exactly once. Dedupe: the same
+# derived conversation does not create a second event for the same
+# kind within the window; a different kind (complaint after a move
+# request, a new booking, a distinct unknown question) does.
+_known_patient_names = {}
+
+
+def _remember_patient_name(sender, state):
+    """Best known display name for events: Docfav first."""
+    if not sender or not isinstance(state, dict):
+        return
+    name = (state.get("patient_name") or state.get("booking_fullname")
+            or state.get("profile_name") or "").strip()
+    if name:
+        _known_patient_names[sender] = name
+
+
+def _patient_display_name(sender, explicit=None):
+    name = (explicit or "").strip() or _known_patient_names.get(sender)
+    if not name:
+        with _lock:
+            state = dict(_states.get(sender) or {})
+        name = (state.get("patient_name")
+                or state.get("booking_fullname")
+                or state.get("profile_name") or "").strip()
+    if name:
+        return " ".join(w.capitalize() for w in name.split())
+    return None
+
+
+def _structured_event(sender, text):
+    """Classify a queued record into a clear event for the cron.
+
+    Returns dict with event_type, notify, notify_text, reason,
+    dedupe_key, window_hours and optional appointment fields.
+    Confirmo replies and reminder requests need no review, so
+    notify=False for those (recorded as before, not delivered).
+    """
+    raw = text or ""
+    norm = _norm(raw)
+    name = _patient_display_name(sender)
+    who = ("%s (+%s)" % (name, sender)) if name else ("+%s" % sender)
+    base = {"patient_name": name or "", "patient_number": "+" + str(sender),
+            "original_text": raw}
+    if raw.startswith("NUEVA CITA:"):
+        m = re.match(r"NUEVA CITA:\s*(\d{4}-\d{2}-\d{2})\s+"
+                     r"(\d{1,2}:\d{2})\s*\((.*)\)\s*$", raw)
+        if m:
+            day_iso, time_str, booked_name = m.groups()
+            name = _patient_display_name(sender, booked_name) or name
+            who = ("%s (+%s)" % (name, sender)) if name else ("+%s" % sender)
+            try:
+                when = _format_fecha_larga(day_iso, time_str)
+            except ValueError:
+                when = "%s a las %s" % (day_iso, time_str)
+            return dict(base, patient_name=name or "",
+                        event_type="nueva_cita", notify=True,
+                        reason="nueva cita agendada",
+                        appointment_date=day_iso,
+                        appointment_time=time_str,
+                        appointment_when=when,
+                        dedupe_key="cita|%s|%s|%s" % (sender, day_iso, time_str),
+                        window_hours=24 * 30,
+                        notify_text="Se agendó una nueva cita al paciente "
+                                    "%s el día %s." % (who, when))
+        return dict(base, event_type="nueva_cita", notify=True,
+                    reason="nueva cita agendada",
+                    dedupe_key="cita|%s|%s" % (sender, norm),
+                    window_hours=24 * 30,
+                    notify_text="Se agendó una nueva cita al paciente %s." % who)
+    if raw.startswith("REVISAR RECORDATORIO"):
+        return dict(base, event_type="recordatorio_cita", notify=False,
+                    reason="pidió que se le recuerde su cita",
+                    dedupe_key="recordatorio|%s|%s" % (sender, norm[:120]),
+                    window_hours=24,
+                    notify_text="El paciente %s pidió que se le recuerde "
+                                "su cita." % who)
+    if "respuesta a recordatorio" in norm:
+        if "mover cita" in norm:
+            kind, reason = "mover_cita", "pidió mover su cita"
+        elif "no podra asistir" in norm or "cancelar" in norm:
+            kind, reason = ("cancelar_cita",
+                            "avisó que no podrá asistir / quiere cancelar")
+        else:
+            return dict(base, event_type="confirmo_cita", notify=False,
+                        reason="confirmó su cita",
+                        dedupe_key="confirmo|%s|%s" % (sender, norm[:120]),
+                        window_hours=24,
+                        notify_text="El paciente %s confirmó su cita." % who)
+        return dict(base, event_type=kind, notify=True, reason=reason,
+                    dedupe_key="%s|%s" % (kind, sender), window_hours=12,
+                    notify_text="Revisá la conversación del paciente %s: "
+                                "%s." % (who, reason))
+    if raw.startswith("REVISAR URGENTE") or \
+            raw.startswith("REVISAR post-tratamiento"):
+        return dict(base, event_type="urgente_post_tratamiento",
+                    notify=True,
+                    reason="mensaje post tratamiento o con síntomas de urgencia",
+                    dedupe_key="urgente|%s" % sender, window_hours=12,
+                    notify_text="El paciente %s envió un mensaje post "
+                                "tratamiento o con síntomas de urgencia. "
+                                "Revisá la conversación." % who)
+    reasons = [
+        ("REVISAR PRIORITARIO queja", "queja", "queja sobre el resultado"),
+        ("REVISAR menor de edad", "menor", "es menor de edad"),
+        ("REVISAR clinico", "clinico", "consulta clínica para valorar"),
+        ("REVISAR foto", "foto", "envió una foto para valorar"),
+        ("REVISAR: Docfav no responde", "docfav",
+         "Docfav no respondió al ofrecer huecos"),
+        ("REVISAR: sin huecos", "sin_huecos",
+         "no quedaron huecos libres para ofrecer"),
+        ("REVISAR: no se pudo cerrar la cita", "cierre_cita",
+         "no se pudo cerrar la cita en Docfav"),
+        ("REVISAR: paciente con cita", "paciente_con_cita",
+         "ya tiene cita y preguntó algo para revisar"),
+        ("REVISAR: mensaje", "no_texto",
+         "envió un mensaje que hay que revisar en la app"),
+    ]
+    for prefix, kind, reason in reasons:
+        if raw.startswith(prefix):
+            return dict(base, event_type=kind, notify=True, reason=reason,
+                        dedupe_key="%s|%s" % (kind, sender),
+                        window_hours=12,
+                        notify_text="Revisá la conversación del paciente "
+                                    "%s: %s." % (who, reason))
+    if raw.startswith("REVISAR derivacion"):
+        body = _norm(raw.split(":", 1)[-1])
+        if _contains_any(body, ("cancelar", "no podre", "no puedo asistir")):
+            kind, reason = "cancelar_cita", "quiere cancelar su cita"
+        elif _contains_any(body, ("mover", "cambiar", "reprogramar")):
+            kind, reason = "mover_cita", "quiere mover su cita"
+        elif _contains_any(body, ("factura",)):
+            kind, reason = "factura", "pidió una factura"
+        elif _contains_any(body, ("datos",)):
+            kind, reason = "datos", "consulta sobre sus datos"
+        elif _contains_any(body, ("persona", "doctor", "humana")):
+            kind, reason = ("persona",
+                            "pidió hablar con una persona / el doctor")
+        else:
+            kind, reason = "derivacion", "la conversación se derivó al doctor"
+        return dict(base, event_type=kind, notify=True, reason=reason,
+                    dedupe_key="%s|%s" % (kind, sender), window_hours=12,
+                    notify_text="Revisá la conversación del paciente %s: "
+                                "%s." % (who, reason))
+    if raw.startswith("REVISAR"):
+        return dict(base, event_type="revisar", notify=True,
+                    reason="se derivó al doctor para revisar",
+                    dedupe_key="revisar|%s|%s" % (sender, norm[:120]),
+                    window_hours=12,
+                    notify_text="Revisá la conversación del paciente %s: "
+                                "se derivó al doctor para revisar." % who)
+    # Plain queued text: an unknown question, or an existing-cita
+    # question handed to the doctor (Chiara rule).
+    if _contains_any(norm, ("cancelar", "no podre asistir")):
+        kind, reason = "cancelar_cita", "quiere cancelar su cita"
+    elif _contains_any(norm, ("mover", "cambiar", "reprogramar")):
+        kind, reason = "mover_cita", "quiere mover su cita"
+    elif _contains_any(norm, ("amiga", "amigo", "agregar", "anadir")):
+        kind, reason = ("paciente_con_cita",
+                        "ya tiene cita y preguntó algo para revisar")
+    else:
+        return dict(base, event_type="pregunta_sin_respuesta",
+                    notify=True,
+                    reason="pregunta que Alba no pudo responder, derivada al doctor",
+                    dedupe_key="pregunta|%s|%s" % (sender, norm[:160]),
+                    window_hours=24,
+                    notify_text="Revisá la conversación del paciente %s: "
+                                "hizo una pregunta que Alba no pudo "
+                                "responder y se derivó al doctor." % who)
+    return dict(base, event_type=kind, notify=True, reason=reason,
+                dedupe_key="%s|%s" % (kind, sender), window_hours=12,
+                notify_text="Revisá la conversación del paciente %s: %s."
+                            % (who, reason))
+
+
+def _event_question_text(event):
+    """Clear one-line label for the cron / pending list."""
+    labels = {"nueva_cita": "NUEVA CITA",
+              "urgente_post_tratamiento": "URGENTE post tratamiento"}
+    label = labels.get(event["event_type"], "REVISAR")
+    text = "%s: %s" % (label, event["notify_text"])
+    original = event.get("original_text") or ""
+    if original and original not in text and \
+            event["event_type"] != "nueva_cita":
+        text += " Mensaje: " + original
+    return text
+
+
+
 def _queue_unknown(sender, text):
+    event = _structured_event(sender, text)
+    question = _event_question_text(event)
+    now = _now()
     for rec in _pending_approvals:
-        if rec.get("status") == "pending" and rec.get("patient") == sender \
-                and rec.get("question") == text:
+        if rec.get("patient") != sender:
+            continue
+        if rec.get("status") == "pending" and \
+                rec.get("question") in (text, question):
             return rec
+        # Dedupe: same kind of derived event for this conversation
+        # inside the window does not create a second alert; a
+        # different kind / distinct question still does.
+        if rec.get("dedupe_key") == event["dedupe_key"]:
+            try:
+                when = datetime.fromisoformat(rec.get("received_at"))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                if (now - when) < timedelta(
+                        hours=event["window_hours"]):
+                    return rec
+            except (ValueError, TypeError):
+                pass
     with _lock:
         nid = max([r.get("id", 0) for r in _pending_approvals],
                   default=0) + 1
-        rec = {"id": nid, "patient": sender, "question": text,
+        rec = {"id": nid, "patient": sender, "question": question,
                "received_at": _now_iso(), "status": "pending",
                "draft": "", "approved_reply": ""}
+        rec.update(event)
         _pending_approvals.append(rec)
     try:
         with open(PENDING_FILE, "a") as f:
@@ -2481,7 +2700,8 @@ def _approve_pending(rec_id, reply_text):
     reply_text = cleaned[0]
     with _send_lock:
         ok, result = _send_whatsapp(rec["patient"], reply_text)
-    if ok and not rec["question"].startswith("REVISAR"):
+    if ok and not rec["question"].startswith(
+            ("REVISAR", "NUEVA CITA", "URGENTE")):
         _save_learned_answer(rec["question"], reply_text)
     with _lock:
         rec["approved_reply"] = reply_text
@@ -3112,6 +3332,10 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     if not offered:
         state["stage"] = "done"
         state["topic"] = None
+        state["takeover_until"] = _takeover_until_iso()
+        if sender:
+            _queue_unknown(sender, "REVISAR: sin huecos libres para "
+                           "ofrecer, conversación derivada al doctor")
         return ("Perdona, no queda ningún hueco libre en los próximos "
                 "días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
     state["booking_slots"] = offered
@@ -3264,6 +3488,10 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
         if slots is None:
             state["stage"] = "done"
             state["topic"] = None
+            state["takeover_until"] = _takeover_until_iso()
+            if sender:
+                _queue_unknown(sender, "REVISAR: Docfav no responde "
+                               "al ofrecer huecos")
             return (_team_booking_reply(state), state)
         day_offered = []
         for part in parts:
@@ -4215,6 +4443,7 @@ def generate_replies(text, state=None, sender=None):
           unclassifiable message gets that question.
     """
     state = dict(state or _fresh_state())
+    _remember_patient_name(sender, state)
     norm = _norm(text)
     if _is_male(norm):
         state["gender"] = "male"
@@ -4290,6 +4519,8 @@ def generate_replies(text, state=None, sender=None):
             _detect_topics(norm) and _wants_price_or_more_info(norm)):
         return _wrap(FINANCIACION_REPLIES, state)
     if "foto" in norm.split() and _contains_any(norm, ("te envio", "te mando", "adjunto", "aqui esta", "mira la foto")):
+        if sender:
+            _queue_unknown(sender, "REVISAR foto: " + text)
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
 
     # 2. Closing: the whole message is just thanks / done. Warm
@@ -4512,6 +4743,9 @@ def generate_replies(text, state=None, sender=None):
     # re-greet, never re-ask which treatment. The booking flow then
     # asks the day.
     if _wants_valoracion(norm) and state.get("next_date"):
+        if sender:
+            _queue_unknown(sender, "REVISAR: paciente con cita "
+                           "preguntó: " + text)
         return [_team_handoff_reply(state)], dict(
             state, stage="escalated", greeted=True,
             takeover_until=_takeover_until_iso())
@@ -5257,6 +5491,7 @@ def generate_replies_claude(text, state=None, sender=None):
     called. Raises RuntimeError when the Claude call fails, so the
     caller falls back to generate_replies."""
     state = dict(state or _fresh_state())
+    _remember_patient_name(sender, state)
     norm = _norm(text)
     if _is_male(norm):
         state["gender"] = "male"
@@ -5327,6 +5562,8 @@ def generate_replies_claude(text, state=None, sender=None):
     if _contains_any(norm, FINANCIACION_KEYWORDS):
         return _wrap(FINANCIACION_REPLIES, state) + ("script-learned",)
     if "foto" in norm.split() and _contains_any(norm, ("te envio", "te mando", "adjunto", "aqui esta", "mira la foto")):
+        if sender:
+            _queue_unknown(sender, "REVISAR foto: " + text)
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
     if norm.strip() in ("gracias", "muchas gracias", "listo",
@@ -6211,6 +6448,19 @@ def _process_delivery(entry):
     """
     data = entry["delivery"]
     now = _now()
+    for _entry in data.get("entry") or []:
+        for _change in _entry.get("changes") or []:
+            for _contact in (_change.get("value") or {}).get(
+                    "contacts") or []:
+                _wa_id = (_contact.get("wa_id") or "").lstrip("+")
+                _profile = ((_contact.get("profile") or {}).get(
+                    "name") or "").strip()
+                if _wa_id and _profile and _wa_id != BUSINESS_NUMBER:
+                    _st = _get_state(_wa_id)
+                    if _st.get("profile_name") != _profile:
+                        _st["profile_name"] = _profile
+                        _set_state(_wa_id, _st)
+                    _remember_patient_name(_wa_id, _st)
     for sender, msg_id, mtype in _extract_non_text_messages(data):
         with _lock:
             if msg_id and msg_id in _seen_message_ids:

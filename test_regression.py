@@ -358,4 +358,144 @@ check("confirmacion validador excepcion 1-6 lineas intacta",
       bot._validate_replies([_expected_confirm], "confirmo", {})
       == [_expected_confirm])
 
+# Eventos estructurados para Agustin (19 Dec 2026): sin envio directo
+# desde la clinica; pending-approvals + cron al chat WhatsApp con Rumba.
+import os as _os
+check("eventos sin numero personal ni envio directo",
+      "34644761717" not in open("bot.py").read())
+_saved_pending = list(bot._pending_approvals)
+_saved_pending_file = bot.PENDING_FILE
+bot._pending_approvals[:] = []
+bot.PENDING_FILE = "/tmp/test-pending-approvals.jsonl"
+if _os.path.exists(bot.PENDING_FILE):
+    _os.remove(bot.PENDING_FILE)
+# Nueva cita: nombre, numero, fecha y hora claros
+rec = bot._queue_unknown("34611111111",
+                         "NUEVA CITA: 2026-12-22 14:30 (maria garcia)")
+check("evento nueva cita estructurado",
+      rec["event_type"] == "nueva_cita" and rec["notify"] is True
+      and rec["patient_name"] == "Maria Garcia"
+      and rec["patient_number"] == "+34611111111"
+      and rec["appointment_date"] == "2026-12-22"
+      and rec["appointment_time"] == "14:30"
+      and "Se agendó una nueva cita al paciente Maria Garcia "
+          "(+34611111111) el día martes, 22 de diciembre de 2026 "
+          "a las 14:30." in rec["notify_text"]
+      and rec["question"].startswith("NUEVA CITA: "))
+rec2 = bot._queue_unknown("34611111111",
+                          "NUEVA CITA: 2026-12-22 14:30 (maria garcia)")
+check("evento nueva cita dedupe", rec2["id"] == rec["id"])
+rec3 = bot._queue_unknown("34611111111",
+                          "NUEVA CITA: 2026-12-29 16:00 (maria garcia)")
+check("evento otra cita si avisa", rec3["id"] != rec["id"])
+# Urgente post tratamiento via script, con nombre de estado
+r, st = bot.generate_replies(
+    "Se me puso el menton verde/morado",
+    {"patient_name": "Soledad", "is_patient": True},
+    sender="34622222222")
+rec = bot._pending_approvals[-1]
+check("evento urgente post tratamiento",
+      r == [bot.URGENT_REPLY]
+      and rec["event_type"] == "urgente_post_tratamiento"
+      and rec["notify"] is True
+      and "El paciente Soledad (+34622222222) envió un mensaje post "
+          "tratamiento o con síntomas de urgencia. Revisá la "
+          "conversación." in rec["notify_text"]
+      and rec["question"].startswith("URGENTE post tratamiento: "))
+n_before = len(bot._pending_approvals)
+bot._queue_unknown("34622222222", "REVISAR URGENTE: me duele mucho")
+check("evento urgente dedupe misma conversacion",
+      len(bot._pending_approvals) == n_before)
+# Hinchazon leve tambien es post tratamiento
+r, st = bot.generate_replies(
+    "Me hice los labios ayer y están bastante hinchados, ¿es normal?",
+    {}, sender="34622222223")
+check("evento hinchazon leve urgente",
+      bot._pending_approvals[-1]["event_type"]
+      == "urgente_post_tratamiento")
+# Recordatorio mover / cancelar avisan; Confirmo no
+r, st = bot.generate_replies("Movercita.", {"patient_name": "Ana"},
+                             sender="34633333333")
+rec = bot._pending_approvals[-1]
+check("evento mover cita recordatorio",
+      r == [] and rec["event_type"] == "mover_cita"
+      and rec["notify"] is True and "pidió mover su cita" in rec["reason"]
+      and "Ana (+34633333333)" in rec["notify_text"])
+r, st = bot.generate_replies("No podre asistir", {},
+                             sender="34633333334")
+check("evento cancelar recordatorio",
+      bot._pending_approvals[-1]["event_type"] == "cancelar_cita"
+      and bot._pending_approvals[-1]["notify"] is True)
+r, st = bot.generate_replies("Confirmo!", {}, sender="34633333335")
+check("evento confirmo no avisa",
+      bot._pending_approvals[-1]["event_type"] == "confirmo_cita"
+      and bot._pending_approvals[-1]["notify"] is False)
+# Queja, derivacion mover, pregunta desconocida, foto
+r, st = bot.generate_replies("No estoy nada contenta con el resultado",
+                             {}, sender="34644444444")
+check("evento queja",
+      bot._pending_approvals[-1]["event_type"] == "queja"
+      and bot._pending_approvals[-1]["notify"] is True)
+r, st = bot.generate_replies("Quiero cambiar mi cita", {},
+                             sender="34644444445")
+check("evento derivacion mover",
+      bot._pending_approvals[-1]["event_type"] == "mover_cita")
+r, st = bot.generate_replies(
+    "¿Hacen trasplante de cejas con pelo de la nuca?", {},
+    sender="34644444446")
+rec = bot._pending_approvals[-1]
+check("evento pregunta sin respuesta",
+      rec["event_type"] == "pregunta_sin_respuesta"
+      and rec["notify"] is True
+      and "trasplante de cejas" in rec["original_text"])
+n_before = len(bot._pending_approvals)
+bot._queue_unknown("34644444446",
+                   "¿Hacen trasplante de cejas con pelo de la nuca?")
+check("evento pregunta dedupe", len(bot._pending_approvals) == n_before)
+bot._queue_unknown("34644444446", "¿Y hacen injerto de barba?")
+check("evento pregunta distinta si avisa",
+      len(bot._pending_approvals) == n_before + 1)
+r, st = bot.generate_replies("Te envio una foto de mi cara", {},
+                             sender="34644444447")
+check("evento foto derivada",
+      bot._pending_approvals[-1]["event_type"] == "foto")
+# Distinto evento en la misma conversacion derivada si avisa
+bot._queue_unknown("34644444444", "REVISAR URGENTE: tengo fiebre")
+check("evento distinto misma conversacion si avisa",
+      bot._pending_approvals[-1]["event_type"]
+      == "urgente_post_tratamiento")
+# Sin nombre: numero solo
+rec = bot._queue_unknown("34655555555", "REVISAR derivacion: "
+                         "quiero hablar con una persona")
+check("evento sin nombre usa numero",
+      rec["patient_name"] == ""
+      and "paciente +34655555555" in rec["notify_text"]
+      and rec["event_type"] == "persona")
+# Nombre de perfil WhatsApp capturado
+bot._remember_patient_name("34655555556", {"profile_name": "luci"})
+rec = bot._queue_unknown("34655555556", "REVISAR PRIORITARIO queja: x")
+check("evento nombre perfil", "Luci (+34655555556)" in rec["notify_text"])
+# Claude unknown tambien registra evento (mock, sin red)
+_orig_claude_call = bot._claude_call
+bot._claude_call = lambda system, user: "UNKNOWN: ¿hacen injerto capilar?"
+try:
+    r, st, engine = bot.generate_replies_claude(
+        "¿Hacen injerto capilar?", {"greeted": True, "history": ["x"]},
+        sender="34666666666")
+finally:
+    bot._claude_call = _orig_claude_call
+check("evento claude unknown",
+      engine == "claude-unknown"
+      and bot._pending_approvals[-1]["event_type"]
+      == "pregunta_sin_respuesta"
+      and bot._pending_approvals[-1]["notify"] is True)
+# Recordatorio de cita no avisa como derivacion
+rec = bot._queue_unknown(
+    "34677777777",
+    "REVISAR RECORDATORIO CITA: paciente Maria (34677777777) pidio "
+    "que se le recuerde su cita del 2026-12-22 a las 17:00")
+check("evento recordatorio cita no avisa", rec["notify"] is False)
+bot._pending_approvals[:] = _saved_pending
+bot.PENDING_FILE = _saved_pending_file
+
 sys.exit(1 if fails else 0)

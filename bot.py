@@ -244,6 +244,7 @@ Reply rules (Agustin, 9 December 2026, voice simulation):
   - Replies are short, 2 to 4 lines, in Spanish, always as
     Dr. Uriburu.
 """
+import copy
 import json
 import os
 import random
@@ -802,6 +803,9 @@ URGENT_REPLY = (
 # Present-tense symptoms only: a hypothetical question about
 # possible bruises (Brenda) is answered in context, not alarmed.
 ADVERSE_EFFECT_KEYWORDS = [
+    "hematoma", "sangrando", "me sangra", "tengo moretones",
+    "me salieron moretones", "tengo una bolita", "me salio una bolita",
+    "me duele",
     "se me puso", "se puso verde", "se puso morado", "tono verde",
     "verde/morado", "verde morado", "esta morado", "esta verde",
     "tengo un morado", "tengo un moreton", "me salio un morado",
@@ -814,6 +818,12 @@ ADVERSE_EFFECT_KEYWORDS = [
 
 def _adverse_effect_reply(norm, state, sender, text):
     if not _contains_any(norm, ADVERSE_EFFECT_KEYWORDS):
+        return None
+    if _contains_any(norm, ("cuanto duran", "posibles moretones",
+                            "pueden salir", "es normal que salgan")):
+        return None
+    if "me arde" in norm and "sol" in norm and not _contains_any(
+            norm, ("tratamiento", "labios", "botox", "ayer", "hoy me")):
         return None
     if sender:
         _queue_unknown(sender, "REVISAR URGENTE post-tratamiento: " + text)
@@ -833,7 +843,7 @@ MEDICAL_REPLY = (
     "en tu caso. ¿Quieres que te reserve la valoración y se lo dejamos anotado?"
 )
 HUMAN_REPLY = (
-    "Claro, te paso con el equipo para que te atiendan. En un momento te escriben. 😊"
+    "Ya mismo le pasamos la conversación al doctor para que lo revise y te confirme."
 )
 # Agustin, 12 December 2026 (Svetlana case): a patient who already
 # has an appointment and asks about it - bringing a friend, adding
@@ -860,14 +870,14 @@ def _team_handoff_reply(state):
     then pass to the doctor. We ARE the doctor's team - never
     "le pasamos al equipo" as a third party, and never two
     handoff messages in a row."""
-    if state.get("greeted") and state.get("history"):
+    if state.get("greeted"):
         return TEAM_HANDOFF_REPLY
     from zoneinfo import ZoneInfo
     hour = datetime.now(ZoneInfo("Europe/Madrid")).hour
     daypart = ("buenos días" if hour < 14 else
                "buenas tardes" if hour < 21 else "buenas noches")
     name = (state.get("patient_name") or "").split()
-    hello = "Hola %s, qué tal, %s." % (name[0], daypart) if name \
+    hello = "Hola %s, qué tal, %s." % (name[0].capitalize(), daypart) if name \
         else "Hola, qué tal, %s." % daypart
     return (hello + " Soy Alba, la asistente del doctor. "
             + TEAM_HANDOFF_REPLY)
@@ -891,10 +901,12 @@ def _existing_appointment_question(norm):
     """True when the patient already has an appointment and is
     asking about it (bringing someone, adding a treatment, whether
     there is time), rather than asking to book a new one."""
-    if _contains_any(norm, ("quiero una cita",
+    if _contains_any(norm, ("quiero una cita", "quiero otra cita",
                             "pedir cita", "quiero reservar",
                             "reservar una cita", "sacar cita",
-                            "sacar una cita")):
+                            "sacar una cita", "cita de revision",
+                            "pedir una cita de revision",
+                            "necesito cita de revision")):
         return False
     if _contains_any(norm, EXISTING_APPT_KEYWORDS):
         return True
@@ -1188,7 +1200,7 @@ DOCFAV_CONFIRM_TEXT = (
 # reply, never "¿Por qué tratamiento preguntas?" in an ongoing
 # conversation. Same wording as the Botox zones question.
 ZONES_QUESTION = (
-    "Vale, perfecto, ¿en qué parte del rostro te gustaría trabajar o "
+    "¿En qué parte del rostro te gustaría trabajar o "
     "qué cosas te gustaría mejorar?")
 
 # Offer for a patient who has not decided and wants a valoración
@@ -1229,15 +1241,19 @@ def _fresh_state():
             "history": []}
 
 
+_save_lock = threading.Lock()
 def _save_states():
     """Persist all conversation states atomically."""
-    tmp = STATE_FILE + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(_states, f, ensure_ascii=False)
-        os.replace(tmp, STATE_FILE)
-    except OSError:
-        pass
+    with _save_lock:
+        with _lock:
+            snapshot = copy.deepcopy(_states)
+        tmp = "%s.%d.tmp" % (STATE_FILE, threading.get_ident())
+        try:
+            with open(tmp, "w") as f:
+                json.dump(snapshot, f, ensure_ascii=False)
+            os.replace(tmp, STATE_FILE)
+        except (OSError, TypeError, ValueError):
+            pass
 
 
 def _load_states():
@@ -1277,14 +1293,21 @@ def _get_state(sender):
     with _lock:
         state = _states.get(sender)
         if state is None or _state_expired(state):
+            takeover = (state or {}).get("takeover_until")
             state = _fresh_state()
+            if takeover:
+                try:
+                    if datetime.fromisoformat(takeover) > _now():
+                        state["takeover_until"] = takeover
+                except ValueError:
+                    pass
             _states[sender] = state
-        return dict(state)
+        return copy.deepcopy(state)
 
 
 def _set_state(sender, state):
     with _lock:
-        _states[sender] = dict(state)
+        _states[sender] = copy.deepcopy(state)
     _save_states()
 
 
@@ -1403,19 +1426,24 @@ def _docfav_find_client(sender):
             "/backofficeclinics/{clinic}/clients?limit=100&offset=%d"
             % offset)
         if not data:
-            return []
+            return None
         return (data.get("data") or {}).get("clients") or []
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(fetch, off)
-                   for off in range(0, 1300, 100)]
+                   for off in range(0, 2900, 100)]
+        failed = False
         for done in as_completed(futures):
-            for client in done.result():
+            page = done.result()
+            if page is None:
+                failed = True
+                continue
+            for client in page:
                 phone = re.sub(r"\D", "", client.get("phone") or "")
                 if phone[-9:] == want:
                     pool.shutdown(wait=False, cancel_futures=True)
                     return client
-    return None
+    return "LOOKUP_FAILED" if failed else None
 
 
 def _docfav_last_appointment(client_id):
@@ -1452,7 +1480,9 @@ def _docfav_last_appointment(client_id):
             for appt in appts:
                 if appt.get("client_id") != client_id:
                     continue
-                if appt.get("status") == "cancelled":
+                if appt.get("status") in ("cancelled", "no_show"):
+                    continue
+                if (appt.get("booked_from") or "") >= _now_iso():
                     continue
                 service = (appt.get("service_name") or "").strip()
                 if not service:
@@ -1479,7 +1509,7 @@ def _docfav_next_appointment(client_id):
     today = _now().date()
     chunks = []
     start = today
-    for _ in range(3):
+    for _ in range(9):
         end = start + timedelta(days=6)
         chunks.append((start, end)); start = end + timedelta(days=1)
     def fetch(span):
@@ -1497,9 +1527,9 @@ def _docfav_next_appointment(client_id):
         for appts in pool.map(fetch, chunks):
             for appt in appts:
                 if appt.get("client_id") != client_id: continue
-                if appt.get("status") == "cancelled": continue
+                if appt.get("status") in ("cancelled", "no_show"): continue
                 bf = appt.get("booked_from") or ""
-                if bf[:10] < today.isoformat(): continue
+                if bf < _now_iso(): continue
                 if best is None or bf < best["booked_from"]: best = appt
     if best is None: return None
     when = _parse_utc(best["booked_from"])
@@ -1516,6 +1546,8 @@ def _docfav_patient_lookup(sender):
     if not _env("DOCFAV_API_KEY"):
         return None
     client = _docfav_find_client(sender)
+    if client == "LOOKUP_FAILED":
+        return None
     if not client:
         return {"is_patient": False}
     info = {"is_patient": True,
@@ -1890,10 +1922,12 @@ def _parse_time_in_text(norm):
         return "%02d:%s" % (int(m.group(1)), m.group(2))
     m = re.search(r"\ba las (\d{1,2})\b", norm)
     if m:
-        return "%02d:00" % int(m.group(1))
+        h = int(m.group(1))
+        return "%02d:00" % (h + 12 if 1 <= h <= 8 else h)
     m = re.search(r"\blas ([a-z]+)\b", norm)
     if m and m.group(1) in _TIME_WORDS_ES:
-        return "%02d:00" % _TIME_WORDS_ES[m.group(1)]
+        h = _TIME_WORDS_ES[m.group(1)]
+        return "%02d:00" % (h + 12 if 1 <= h <= 8 else h)
     return None
 
 
@@ -1964,9 +1998,8 @@ def _team_booking_reply(state):
             when = ""
     elif part:
         when = " por la %s" % ("mañana" if part == "mañana" else "tarde")
-    return ("Perdona, ahora mismo no puedo consultar la agenda. Le "
-            "paso al equipo que quieres venir%s y te confirman el "
-            "hueco." % when)
+    return ("Ya mismo le pasamos la conversación al doctor para que "
+            "lo revise y te confirme el hueco%s." % when)
 
 
 def _booking_service_for(state):
@@ -2124,8 +2157,7 @@ def _book_appointment(state, sender):
             state["topic"] = None
             return ("failed",
                     "Perdona, ese hueco se acaba de ocupar y no queda "
-                    "ninguno libre en los próximos días. Le paso al "
-                    "equipo que quieres venir y te confirman.", state)
+                    "ninguno libre en los próximos días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
         state["booking_slots"] = offered
         state["stage"] = "slots"
         return ("taken",
@@ -2287,6 +2319,10 @@ def _load_pending_approvals():
 
 
 def _queue_unknown(sender, text):
+    for rec in _pending_approvals:
+        if rec.get("status") == "pending" and rec.get("patient") == sender \
+                and rec.get("question") == text:
+            return rec
     with _lock:
         nid = max([r.get("id", 0) for r in _pending_approvals],
                   default=0) + 1
@@ -2319,8 +2355,15 @@ def _approve_pending(rec_id, reply_text):
                 break
     if rec is None or rec.get("status") == "sent":
         return rec
-    _save_learned_answer(rec["question"], reply_text)
-    ok, result = _send_whatsapp(rec["patient"], reply_text)
+    cleaned = _validate_replies([reply_text], rec["question"],
+                                 {"greeted": True, "history": ["x"]})
+    if not cleaned:
+        return rec
+    reply_text = cleaned[0]
+    with _send_lock:
+        ok, result = _send_whatsapp(rec["patient"], reply_text)
+    if ok and not rec["question"].startswith("REVISAR"):
+        _save_learned_answer(rec["question"], reply_text)
     with _lock:
         rec["approved_reply"] = reply_text
         rec["status"] = "sent" if ok else "approved_send_failed"
@@ -2350,8 +2393,9 @@ def _wants_price_or_more_info(norm):
     acknowledgement ("vale" alone used to trigger the price by
     mistake, because it was in this list).
     """
-    if _contains_any(norm, ("precio", "cuesta", "cuestan", "cuanto",
-                            "presupuesto", "coste", "cobran")):
+    if _contains_any(norm, ("precio", "precios", "cuesta", "cuestan",
+                            "cuanto vale", "cuanto sale", "cuanto es",
+                            "presupuesto", "coste", "costo", "cobran")):
         return True
     return any(p in norm for p in (
         "mas informacion", "mas info", "cuentame mas", "me interesa",
@@ -2420,6 +2464,12 @@ def _part_of_day(norm):
     "por la mañana"/"por las mañanas" (and similar) count as the
     morning part. "tarde" on its own is the afternoon (in the
     booking context "más tarde" also means later in the day)."""
+    if "no por la tarde" in norm or "tardes no" in norm:
+        return "mañana"
+    if "no por la manana" in norm or "mananas no" in norm:
+        return "tarde"
+    if "manana o tarde" in norm or "tarde o manana" in norm:
+        return None
     if "tarde" in norm:
         return "tarde"
     if "por la manana" in norm or "por las mananas" in norm or \
@@ -2484,7 +2534,7 @@ def _labios_result(norm):
                              "contorno", "grueso", "gruesa")))
     if wants_volume:
         return "volume"
-    if any(w.startswith("hidrat") for w in words):
+    if no_volume or any(w.startswith("hidrat") for w in words):
         return "hydration"
     return None
 
@@ -2498,11 +2548,14 @@ def _labios_result(norm):
 
 def _botox_reply_for(norm, state):
     state = dict(state)
+    if _asks_duration(norm) and _wants_price_or_more_info(norm):
+        state["stage"] = "priced"
+        return (_botox_explanation(norm) + " " + _botox_prices(
+            state.get("gender") == "male",
+            state.get("gender") == "female"), state)
     if _asks_duration(norm):
         state["stage"] = "informed"
-        return (_botox_explanation(norm) +
-                " ¿Quieres que te cuente más, o te paso el presupuesto?",
-                state)
+        return (_botox_explanation(norm), state)
     zones = _zone_count(norm)
     if zones is not None:
         named = _named_zones(norm)
@@ -2515,19 +2568,16 @@ def _botox_reply_for(norm, state):
             return (body + " " + _botox_prices(
                 state.get("gender") == "male",
                 state.get("gender") == "female"), state)
-        return (body + " ¿Quieres que te cuente más, o te paso el "
-                "presupuesto?", state)
+        return (body, state)
     if _wants_price_or_more_info(norm) and state.get("stage") == "informed":
         state["stage"] = "priced"
-        return (_botox_explanation(norm) + " " + _botox_prices(
+        return (_botox_prices(
             state.get("gender") == "male",
             state.get("gender") == "female"), state)
     if state.get("stage") in ("informed", "priced"):
         if _contains_any(norm, ("en que consiste", "como funciona",
                                 "que es")):
-            return (_botox_explanation(norm) +
-                    " ¿Quieres que te cuente más, o te paso el presupuesto?",
-                    state)
+            return (_botox_explanation(norm), state)
         part = _part_of_day(norm)
         if part:
             state["topic"] = "reserva"
@@ -2545,8 +2595,7 @@ def _botox_reply_for(norm, state):
     # the price list. Agustin (voice, 10 December 2026): no examples
     # of zones, no extra information.
     state["stage"] = "asked"
-    return ("Vale, perfecto, ¿en qué parte del rostro te gustaría "
-            "trabajar o qué cosas te gustaría mejorar?", state)
+    return ("¿En qué zona te gustaría trabajar el Botox?", state)
 
 
 _LABIOS_RESULT_DETAIL = ("labio", "labios", "arriba", "abajo",
@@ -2596,6 +2645,15 @@ def _labios_reply_for(norm, state):
     if _asks_duration(norm):
         state["stage"] = "informed"
         return (LABIOS_DURATION_REPLY, state)
+    if "producto" in norm and _contains_any(norm, ("que", "cual", "usan", "utilizan")):
+        state["stage"] = "informed"
+        return ("Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
+                "suave, manteniendo el movimiento del labio.", state)
+    if _contains_any(norm, ("duele", "dolor")):
+        state["stage"] = "informed"
+        return ("Es un procedimiento mínimamente invasivo y se trabaja "
+                "con anestesia local para que estés cómoda. El doctor te "
+                "lo explica todo antes en la valoración.", state)
     if _wants_price_or_more_info(norm):
         state["stage"] = "priced"
         return ("El tratamiento tiene un valor de 290 euros e incluye una "
@@ -2648,8 +2706,7 @@ def _labios_reply_for(norm, state):
             return ("Los labios se trabajan con ácido hialurónico, para "
                     "hidratar, definir el contorno, corregir pequeñas "
                     "asimetrías y aportar un poco de volumen sin perder "
-                    "naturalidad, siempre respetando tus proporciones. "
-                    "¿Quieres que te cuente más, o te paso el presupuesto?",
+                    "naturalidad, siempre respetando tus proporciones.",
                     state)
         part = _part_of_day(norm)
         if part:
@@ -2668,10 +2725,8 @@ def _labios_reply_for(norm, state):
     # result in it: ask what result they want. Never mention prices,
     # never say "te paso el precio solo si me lo pides".
     state["stage"] = "asked"
-    return ("Para labios, te explico cómo es el tratamiento y según qué "
-            "resultados quieras buscar, te cuento un poco qué producto "
-            "utilizaríamos. ¿Qué resultado buscas en tus labios? ¿Buscas "
-            "más hidratación, o darles un poco más de altura y volumen?",
+    return ("¿Qué resultado buscas en tus labios? ¿Buscas más "
+            "hidratación, o darles un poco más de altura y volumen?",
             state)
 
 
@@ -2680,17 +2735,22 @@ def _service_reply_for(norm, service, state):
     state = dict(state)
     topic = service["name"]
     stage = state.get("stage") if state.get("topic") == topic else None
-    if _asks_duration(norm) and stage is not None:
-        state["stage"] = "informed"
-        return (service["info"] + " ¿Quieres que te cuente más, o te "
-                "paso el presupuesto?", state)
-    if stage is not None and _wants_price_or_more_info(norm):
+    promo = (" Actualmente no tenemos una promoción activa en ese "
+             "tratamiento." if _contains_any(
+                 norm, ("promocion", "promociones", "descuento",
+                        "oferta")) else "")
+    if _wants_price_or_more_info(norm):
         state["stage"] = "priced"
-        return (service["price"], state)
+        if stage is None:
+            return (service["info"] + " " + service["price"] + promo,
+                    state)
+        return (service["price"] + promo, state)
+    if _asks_duration(norm):
+        state["stage"] = "informed"
+        return (service["info"] + promo, state)
     if stage == "asked":
         state["stage"] = "informed"
-        return (service["info"] + " ¿Quieres que te cuente más, o te "
-                "paso el presupuesto?", state)
+        return (service["info"], state)
     if stage in ("informed", "priced"):
         part = _part_of_day(norm)
         if part:
@@ -2711,8 +2771,7 @@ def _service_reply_for(norm, service, state):
         state["stage"] = "asked"
         return (service["ask"], state)
     state["stage"] = "informed"
-    return (service["info"] + " ¿Quieres que te cuente más, o te paso "
-            "el presupuesto?", state)
+    return (service["info"], state)
 
 
 _THIRD_PERSON_WORDS = ("mi amiga", "mi amigo", "mi hermana",
@@ -2872,6 +2931,9 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     if offered is None:
         state["stage"] = "done"
         state["topic"] = None
+        state["takeover_until"] = _takeover_until_iso()
+        if sender:
+            _queue_unknown(sender, "REVISAR: Docfav no responde al ofrecer huecos")
         return (_team_booking_reply(state), state)
     if prefer_last and not cutoff_today:
         slots = _docfav_day_slots(day)
@@ -2889,9 +2951,10 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
         state["stage"] = "done"
         state["topic"] = None
         return ("Perdona, no queda ningún hueco libre en los próximos "
-                "días. Le paso al equipo que quieres venir y te "
-                "confirman.", state)
+                "días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
     state["booking_slots"] = offered
+    state["slots_clarify_count"] = 0
+    state.pop("pending_slot_time", None)
     state["stage"] = "slots"
     if cutoff_today:
         # Same-day offers stopped at the cutoff: say so plainly and
@@ -2919,70 +2982,73 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
 
 
 def _availability_pattern(norm):
-    """The patient's stated availability pattern, or None.
-
-    Sofia (16 December 2026): "Por las mañanas lunes martes o
-    miércoles o por las tardes jueves o viernes". Agustin: when the
-    patient says the days they can come, the bot must send the
-    available hours for THOSE days/parts so they choose - never
-    return another question to confirm the day ("¿Qué día te
-    vendría bien?" was the error). Returns {weekday_index: [parts]}
-    when at least two weekdays carry a mañana/tarde part, else
-    None (a single day keeps the normal day flow)."""
+    """Stated availability {weekday: [parts]} or None (Sofia case).
+    Handles days-then-part, part-then-days, ranges and negations."""
     words = norm.split()
     constraints = {}
     current = None
-    pending = []  # weekdays named before their part ("martes y
-    # miércoles por la mañana": the part covers both)
-
-    def _assign(weekday, part):
-        parts = constraints.setdefault(weekday, [])
+    pending = []
+    def assign(wd, part):
+        parts = constraints.setdefault(wd, [])
         if part not in parts:
             parts.append(part)
-
-    for i, word in enumerate(words):
+    i = 0
+    while i < len(words):
+        word = words[i]
+        # Range: lunes a viernes
+        if word in _WEEKDAYS_ES and i + 2 < len(words) and \
+                words[i + 1] == "a" and words[i + 2] in _WEEKDAYS_ES:
+            a = _WEEKDAYS_ES.index(word)
+            b = _WEEKDAYS_ES.index(words[i + 2])
+            for wd in range(a, b + 1):
+                if current:
+                    assign(wd, current)
+                else:
+                    pending.append(wd)
+            i += 3
+            continue
         if word == "mananas" or (word == "manana" and i > 0 and
                 words[i - 1] in ("la", "las", "de", "a")):
             current = "mañana"
             for wd in pending:
-                _assign(wd, current)
+                assign(wd, current)
             pending = []
         elif word in ("tarde", "tardes"):
             current = "tarde"
             for wd in pending:
-                _assign(wd, current)
+                assign(wd, current)
             pending = []
         elif word in _WEEKDAYS_ES:
-            weekday = _WEEKDAYS_ES.index(word)
-            # An explicit part right after the day ("jueves por la
-            # tarde") wins over the part carried from earlier; the
-            # scan stops at the next day or at "o" ("miércoles o
-            # por las tardes jueves": miércoles stays mañana).
-            ahead = []
-            for w in words[i + 1:i + 5]:
-                if w in _WEEKDAYS_ES or w == "o":
-                    break
-                ahead.append(w)
+            wd = _WEEKDAYS_ES.index(word)
+            ahead = words[i + 1:i + 7]
+            if ahead[:2] == ["no", "puedo"] or ahead[:1] == ["no"]:
+                i += 1
+                continue
+            # Explicit part ahead, unless "o por" starts a new clause.
             explicit = None
-            if "mananas" in ahead or ("manana" in ahead and
-                    any(x in ahead for x in ("la", "las", "de"))):
-                explicit = "mañana"
-            elif "tarde" in ahead or "tardes" in ahead:
-                explicit = "tarde"
-            if explicit:
-                for wd in pending:
-                    _assign(wd, explicit)
+            for j, w in enumerate(ahead):
+                if w == "o" and j + 1 < len(ahead) and ahead[j + 1] == "por":
+                    break
+                if w in ("tarde", "tardes"):
+                    explicit = "tarde"; break
+                if w == "mananas" or (w == "manana" and j > 0 and
+                                      ahead[j - 1] in ("la", "las")):
+                    explicit = "mañana"; break
+            if explicit and explicit != current:
+                # New clause starting at this day.
+                for p_wd in pending:
+                    assign(p_wd, explicit)
                 pending = []
-                _assign(weekday, explicit)
+                assign(wd, explicit)
                 current = explicit
             elif current:
-                _assign(weekday, current)
+                assign(wd, current)
             else:
-                pending.append(weekday)
+                pending.append(wd)
+        i += 1
     if len(constraints) >= 2:
         return constraints
     return None
-
 
 def _stated_weekdays(norm):
     return sorted({_WEEKDAYS_ES.index(w) for w in norm.split()
@@ -3014,6 +3080,10 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
     if next_week:
         start = today + timedelta(days=7 - today.weekday())
         search_days = [start + timedelta(days=i) for i in range(7)]
+    elif "esta semana" in norm:
+        end = today + timedelta(days=6 - today.weekday())
+        search_days = [today + timedelta(days=i)
+                       for i in range((end - today).days + 1)]
     else:
         search_days = [today + timedelta(days=i) for i in range(14)]
     offered = []
@@ -3109,6 +3179,11 @@ def _finish_booking(state, sender):
     else:
         state["stage"] = "done"
         state["topic"] = None
+        state["takeover_until"] = _takeover_until_iso()
+        if sender:
+            _queue_unknown(sender, "REVISAR: no se pudo cerrar la cita "
+                           "%s %s" % (state.get("booking_date"),
+                                      state.get("booking_time")))
     return (text, state)
 
 
@@ -3136,8 +3211,9 @@ def _slots_reply(norm, state, text, sender):
     # "de que dia?" for 14:30 offered on two days, patient answered
     # "El 22" and the bot looped instead of closing. Day answer +
     # pending time = that slot. Day+time together also closes.
-    pending_time = state.get("pending_slot_time") or \
-        _parse_time_in_text(norm)
+    # A newly named time overrides the pending one (correction).
+    pending_time = _parse_time_in_text(norm) or \
+        state.get("pending_slot_time")
     if pending_time:
         day_match = None
         m = re.search(r"\bel\s+(\d{1,2})\b", norm) or \
@@ -3148,6 +3224,17 @@ def _slots_reply(norm, state, text, sender):
                         date.fromisoformat(slot["date"]).day == \
                         int(m.group(1)):
                     day_match = slot
+        if day_match is None:
+            # Weekday name answer: "el martes", "martes 22".
+            for wd_name in _WEEKDAYS_ES:
+                if wd_name in norm.split():
+                    wd = _WEEKDAYS_ES.index(wd_name)
+                    cands = [sl for sl in offered
+                             if sl["time"] == pending_time and
+                             date.fromisoformat(sl["date"]).weekday() == wd]
+                    if len(cands) == 1:
+                        day_match = cands[0]
+                    break
         if day_match:
             state.pop("pending_slot_time", None)
             return _after_slot_chosen(state, day_match, sender)
@@ -3156,9 +3243,27 @@ def _slots_reply(norm, state, text, sender):
                         norm)
     if bare:
         hour = int(bare.group(1))
-        for slot in offered:
-            if int(slot["time"].split(":")[0]) == hour:
-                return _after_slot_chosen(state, slot, sender)
+        matches = [sl for sl in offered
+                   if int(sl["time"].split(":")[0]) == hour]
+        if len(matches) == 1:
+            return _after_slot_chosen(state, matches[0], sender)
+        if len(matches) > 1:
+            # Same hour on several days: ask day, remember time.
+            state["pending_slot_time"] = matches[0]["time"]
+            days = _join_es([_format_day_es(
+                date.fromisoformat(sl["date"])) for sl in matches])
+            return ("Disculpa, ¿de qué día me estás hablando? A "
+                    "las %s tengo hueco %s. ¿Cuál te viene mejor?"
+                    % (matches[0]["time"], days), state)
+        # Bare day number with no offered hour: choose that day.
+        day_slots = [sl for sl in offered
+                     if date.fromisoformat(sl["date"]).day == hour]
+        if day_slots:
+            state["booking_slots"] = day_slots
+            state["booking_date"] = day_slots[0]["date"]
+            return ("Ese día tengo hueco a las %s. ¿Cuál te viene "
+                    "mejor?" % _join_es([sl["time"] for sl in day_slots]),
+                    state)
     # A question while choosing: answer it, then resume the choice.
     if _looks_like_question(text, norm) and not _parse_time_in_text(norm):
         answer = None
@@ -3210,6 +3315,10 @@ def _slots_reply(norm, state, text, sender):
             except (TypeError, ValueError):
                 day = None
         if day is not None:
+            if day == _madrid_now().date() and \
+                    _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR:
+                return _offer_day_slots(state, day + timedelta(days=1),
+                                        sender, _prefers_last(norm))
             free = _docfav_is_start_free(day, want, duration)
             if free is None:
                 return (_team_booking_reply(state), state)
@@ -3301,6 +3410,8 @@ def _agreement_close_reply(norm, state):
     if state.get("stage") in ("part", "day", "slots", "name",
                               "motive", "motive_part", "motive_day",
                               "asked", "switch"):
+        return None
+    if _contains_any(norm, ("no lo hago", "no la hago", "siempre lo hago")):
         return None
     if _contains_any(norm, ("lo hago", "la hago", "lo dejo",
                             "la dejo", "resena", "en cuanto llegue",
@@ -3407,6 +3518,12 @@ def _reserva_reply(norm, state, text, sender=None):
                 {wd: ["mañana", "tarde"] for wd in weekdays}, norm)
     if stage == "part":
         part = _part_of_day(norm)
+        day0 = _resolve_day(text, norm)
+        if day0 is not None:
+            if part:
+                state["part"] = part
+            return _offer_day_slots(state, day0, sender,
+                                    _prefers_last(norm))
         if part:
             state["stage"] = "day"
             state["part"] = part
@@ -3528,6 +3645,14 @@ def _motive_reply(norm, state, text, sender=None):
                 state, sender, {wd: [part] for wd in weekdays}, norm)
     if stage == "motive_part":
         part = _part_of_day(norm)
+        day0 = _resolve_day(text, norm)
+        if day0 is not None:
+            if part:
+                state["part"] = part
+            state["topic"] = "reserva"
+            state["booking_for"] = "revision"
+            return _offer_day_slots(state, day0, sender,
+                                    _prefers_last(norm))
         if part:
             state["stage"] = "motive_day"
             state["part"] = part
@@ -3537,11 +3662,13 @@ def _motive_reply(norm, state, text, sender=None):
                 "revisión?", state)
     if stage == "motive_day":
         part = _part_of_day(norm)
-        if part:
+        day = _resolve_day(text, norm)
+        if part and day is None:
             state["part"] = part
             return ("Perfecto. ¿Qué día te vendría bien para la "
                     "revisión?", state)
-        day = _resolve_day(text, norm)
+        if part:
+            state["part"] = part
         if day is None:
             return ("¿Qué día te vendría bien para la revisión?",
                     state)
@@ -3729,11 +3856,50 @@ def _booking_intent(norm, state, text, topics, sender=None):
             # at 15 days may still be offered/booked.
             "revision", "retoque")):
         return (None, state)
+    # Day+part or day+time together: offer/check directly, never
+    # bounce back to mornings/afternoons (audit 19 Dec).
+    day_direct = _resolve_day(text, norm)
+    if day_direct is not None and len(_stated_weekdays(norm)) < 2 and (_part_of_day(norm) or
+                                   _parse_time_in_text(norm)) and \
+            _contains_any(norm, ("cita", "turno", "disponibilidad",
+                                 "hueco", "puedo", "quiero", "reservar",
+                                 "pedir", "venir")):
+        if topics:
+            state["booking_for"] = topics[0]
+        if _part_of_day(norm):
+            state["part"] = _part_of_day(norm)
+        state["topic"] = "reserva"
+        want = _parse_time_in_text(norm)
+        if want:
+            state["stage"] = "slots"
+            state["booking_date"] = day_direct.isoformat()
+            state["booking_slots"] = []
+            return _slots_reply(norm, state, text, sender)
+        return _offer_day_slots(state, day_direct, sender,
+                                _prefers_last(norm))
+    pattern_alone = _availability_pattern(norm)
+    if pattern_alone and not _contains_any(norm, ("informacion", "precio", "precios")):
+        if topics:
+            state["booking_for"] = topics[0]
+        return _offer_pattern_slots(state, sender, pattern_alone, norm)
+    if _contains_any(norm, ("proxima cita disponible", "primer hueco",
+                            "primera cita disponible", "cuanto antes")):
+        if topics:
+            state["booking_for"] = topics[0]
+        state["topic"] = "reserva"
+        # First working day with a free slot, real Docfav hours.
+        for offset in range(14):
+            day = _madrid_now().date() + timedelta(days=offset)
+            if day.weekday() >= 5:
+                continue
+            reply, state2 = _offer_day_slots(state, day, sender)
+            if state2.get("booking_slots"):
+                return reply, state2
+        return _team_booking_reply(state), dict(state, stage="done")
     if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
-                            "huecos", "cuando puedo", "cuando podria",
-                            "que dias", "que dia", "agenda", "pedir cita",
+                            "huecos", "agenda", "pedir cita",
                             "pedir una cita",
-                            "quiero cita", "quiero una cita", "reservar",
+                            "quiero cita", "quiero una cita", "quiero otra cita", "me gustaria una cita", "quiero turno", "necesito turno", "reservar",
                             "reservar una cita", "pedir hora",
                             "sacar cita", "sacar una cita", "agendar",
                             "agendar una cita", "necesito una cita",
@@ -3769,21 +3935,90 @@ def _booking_intent(norm, state, text, topics, sender=None):
     return (None, state)
 
 
+def _appointment_info_reply(norm, state, sender=None):
+    """Informative question about own existing cita -> answer from
+    Docfav (Agustin, 19 Dec 2026). Change/cancel/move/add/friend
+    still hand off to the doctor (Chiara rule)."""
+    if _contains_any(norm, ("mover", "cambiar", "cancelar", "amiga",
+                            "amigo", "agregar", "anadir", "tambien hacerme",
+                            "reprogramar", "otra cita", "nueva cita", "quiero cita")):
+        return None
+    reminder_asked = _contains_any(norm, (
+        "recuerdame", "recordame", "acuerdame", "avisame antes",
+        "no me acuerdo cuando", "no recuerdo cuando",
+        "se me olvido cuando", "por favor recuerdame"))
+    asks = reminder_asked or _contains_any(norm, (
+        "cuando tengo cita", "cuando tengo turno", "cuando es mi cita",
+        "cuando es mi turno", "que dia tengo cita", "que dia es mi cita",
+        "a que hora es mi cita", "a que hora tengo cita",
+        "cual es mi cita", "tengo cita", "tengo una cita",
+        "confirmame mi cita", "recordame mi cita", "recuerdame mi cita",
+        "mi proxima cita", "cuando vengo", "que dia vengo"))
+    if not asks:
+        return None
+    if sender and not state.get("patient_checked"):
+        state = _ensure_docfav_checked(sender, state)
+    if state.get("next_date"):
+        try:
+            day = date.fromisoformat(state["next_date"])
+            when = "el %s %s" % (_WEEKDAYS_ES_ACCENTED[day.weekday()],
+                                 _format_date_es(state["next_date"]))
+        except ValueError:
+            when = state["next_date"]
+        reply = "Tu próxima cita es %s" % when
+        if state.get("next_time"):
+            reply += " a las %s" % state["next_time"]
+        if state.get("next_service"):
+            reply += ", para %s" % state["next_service"]
+        reply += "."
+        if reminder_asked:
+            state = dict(state, reminder_requested={
+                "date": state["next_date"],
+                "time": state.get("next_time") or "",
+                "service": state.get("next_service") or ""})
+            if sender:
+                _queue_unknown(
+                    sender,
+                    "REVISAR RECORDATORIO CITA: paciente %s (%s) pidio "
+                    "que se le recuerde su cita del %s a las %s (%s); "
+                    "enviar recordatorio antes de la cita" % (
+                        state.get("patient_name") or "",
+                        sender, state["next_date"],
+                        state.get("next_time") or "",
+                        state.get("next_service") or "cita"))
+            reply += (" Te lo dejo apuntado para recordártela antes "
+                      "de la cita.")
+        return reply, state
+    if state.get("patient_checked"):
+        return ("No veo una cita próxima a tu nombre en la agenda. "
+                "Si quieres, te ayudo a agendar una: ¿prefieres por "
+                "las mañanas o por las tardes?",
+                dict(state, topic="reserva", stage="part",
+                     part_asked=True))
+    return None
+
+
 def _reminder_reply_action(norm):
-    """Recordatorio template quick reply (Agustin, 16 December
-    2026): Confirmo / Mover cita / No podre asistir. The bot
-    replies NOTHING and the conversation passes directly to
-    Agustin. Returns label or None."""
-    t = norm.strip(" .!¡")
-    if t in ("confirmo", "confirmado", "confirmada", "si confirmo"):
-        return "CONFIRMO"
-    if t in ("movercita", "mover cita", "quiero mover la cita",
-             "mover la cita", "cambiar cita", "cambiar la cita"):
-        return "MOVER CITA"
-    if t in ("no podre asistir", "no podre ir", "cancelar",
-             "cancelar cita", "cancelar la cita",
-             "quiero cancelar", "quiero cancelar la cita"):
-        return "NO PODRA ASISTIR / CANCELAR"
+    """Recordatorio template quick reply: silence + Agustin."""
+    lines = norm.splitlines() or [norm]
+    # Combined batch norm joins lines with spaces: also try prefixes.
+    if len(lines) == 1:
+        words = norm.split()
+        lines = lines + [" ".join(words[:i]) for i in range(1, min(4, len(words)))]
+    for line in lines:
+        t = line.strip(" .!")
+        t = re.sub(r"\s+(gracias|por favor|perdon)$", "", t)
+        if t in ("confirmo", "confirmado", "confirmada", "si confirmo"):
+            return "CONFIRMO"
+        if t in ("movercita", "mover cita", "quiero mover la cita",
+                 "mover la cita", "cambiar cita", "cambiar la cita",
+                 "reprogramar", "quiero reprogramar"):
+            return "MOVER CITA"
+        if t in ("no podre asistir", "no podre ir", "cancelar",
+                 "cancelar cita", "cancelar la cita", "no puedo asistir",
+                 "no puedo ir", "quiero cancelar",
+                 "quiero cancelar la cita"):
+            return "NO PODRA ASISTIR / CANCELAR"
     return None
 
 
@@ -3857,11 +4092,14 @@ def generate_replies(text, state=None, sender=None):
     if adverse:
         return adverse
     if _contains_any(norm, COMPLAINT_KEYWORDS):
-        return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated"))
+        return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
     if _contains_any(norm, MEDICAL_KEYWORDS):
-        return _wrap([MEDICAL_REPLY], dict(state, stage="escalated"))
+        return _wrap([MEDICAL_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
     if _contains_any(norm, ESCALATE_KEYWORDS):
-        return _wrap([HUMAN_REPLY], dict(state, stage="escalated"))
+        return _wrap([HUMAN_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
+    appt_info = _appointment_info_reply(norm, state, sender)
+    if appt_info:
+        return _wrap([appt_info[0]], appt_info[1])
     if _existing_appointment_question(norm):
         # Already has a cita and asks about it (Svetlana case):
         # never the booking flow - hand it to the team and queue it
@@ -3871,10 +4109,11 @@ def generate_replies(text, state=None, sender=None):
         return [_team_handoff_reply(state)], dict(
             state, stage="escalated", greeted=True,
             takeover_until=_takeover_until_iso())
-    if _contains_any(norm, FINANCIACION_KEYWORDS):
+    if _contains_any(norm, FINANCIACION_KEYWORDS) and not (
+            _detect_topics(norm) and _wants_price_or_more_info(norm)):
         return _wrap(FINANCIACION_REPLIES, state)
-    if "foto" in norm.split():
-        return _wrap([PHOTO_REPLY], dict(state, stage="escalated"))
+    if "foto" in norm.split() and _contains_any(norm, ("te envio", "te mando", "adjunto", "aqui esta", "mira la foto")):
+        return _wrap([PHOTO_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
 
     # 2. Closing: the whole message is just thanks / done. Warm
     # close, no question. (Thanks WITH a question still get an answer.)
@@ -3882,11 +4121,10 @@ def generate_replies(text, state=None, sender=None):
                         "listo muchas gracias", "muchas gracias listo",
                         "vale gracias", "perfecto gracias",
                         "genial gracias", "ok gracias"):
-        return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
-                     dict(state, stage="done"))
+        return ["¡De nada! Si te surge cualquier duda, aquí estoy 😊"], dict(state, stage="done", greeted=True)
     agreement = _agreement_close_reply(norm, state)
     if agreement:
-        return _wrap([agreement], dict(state, stage="done"))
+        return [agreement], dict(state, stage="done", greeted=True)
 
     # 2b. Correction escape hatch (Agustin, 10 December 2026): the
     # patient says the bot's reply had nothing to do with what they
@@ -3931,6 +4169,17 @@ def generate_replies(text, state=None, sender=None):
     if reply is not None:
         return _wrap([reply], state)
 
+    if len(state.get("topics") or []) > 1 and (
+            _wants_price_or_more_info(norm) or _asks_duration(norm)):
+        replies = []
+        for topic in state["topics"]:
+            sub = dict(state, topic=topic, stage="informed")
+            reply, sub = _handle_topic(topic, norm, sub, text)
+            if reply is not None:
+                replies.append(reply)
+        if replies:
+            return _wrap(replies, state)
+
     # 5. The bot asked its investigate-first question and this message
     # answers it: stay in that topic, even if the answer contains a
     # word that is also another treatment's keyword (e.g. "ojeras"
@@ -3946,9 +4195,10 @@ def generate_replies(text, state=None, sender=None):
 
     # 5b. The patient asks what the valoración (or the appointment)
     # costs: the seña wording, never a price list, never the fallback.
-    if _contains_any(norm, ("valoracion", "cita")) and _contains_any(
+    if _contains_any(norm, ("valoracion", "cita", "sena", "reserva")) and _contains_any(
             norm, ("gratis", "gratuita", "gratuito", "cuesta", "precio",
-                   "seña", "cuanto vale", "hay que pagar")):
+                   "sena", "cuanto vale", "hay que pagar", "coste",
+                   "costo", "tiene coste", "que es")):
         return _wrap([VALORACION_REPLY], state)
 
     # 6. Availability, or a month/day named: the patient already
@@ -3962,6 +4212,35 @@ def generate_replies(text, state=None, sender=None):
     reply, state = _booking_intent(norm, state, text, topics, sender)
     if reply is not None:
         return _wrap([reply], state)
+
+    # Donde contextual (Agustin, 12 Dec 2026): after a treatment
+    # explanation "donde?" means which zone is treated, not address.
+    if _contains_any(norm, ("donde esta la clinica", "direccion",
+                            "como llego", "ubicacion", "donde estan",
+                            "donde queda")):
+        return _wrap(["Estamos en Carrer de Saragossa 58, Bajos 3, "
+                      "08006 Barcelona."], state)
+    if _contains_any(norm, ("telefono", "numero de telefono",
+                            "llamaros", "llamarles")) and \
+            _looks_like_question(text, norm):
+        return _wrap(["Nuestro teléfono es +34 684 73 33 62."], state)
+    if norm.strip() in ("donde", "y donde", "donde se aplica",
+                        "donde se pone", "donde va") or \
+            _contains_any(norm, ("donde se aplica", "donde se pone",
+                                 "en que zona se")):
+        topic = state.get("topic")
+        zones = {"botox": "Se aplica en la zona de expresión que se "
+                          "quiere tratar: patas de gallo, entrecejo o "
+                          "frente, según lo que definas con el doctor.",
+                 "labios": "Se aplica en los labios, respetando su "
+                           "forma y movimiento."}
+        if topic in zones:
+            return _wrap([zones[topic]], state)
+        return _wrap([ZONES_QUESTION], dict(state, stage="asked"))
+    if "flacidez" in norm and not topics:
+        return _wrap(["¿En qué zona notas la flacidez, en las "
+                      "mejillas, el óvalo facial o el cuello?"],
+                     dict(state, stage="asked"))
 
     # 6b. Same-day question (Florencia, 10 December 2026, Agustin):
     # yes, the treatments can be done the same day. Answer in the
@@ -4009,12 +4288,31 @@ def generate_replies(text, state=None, sender=None):
                 replies.append(reply)
                 state = sub
         if replies:
+            state["topics"] = topics
+            if state.get("next_date") and "revision" not in norm:
+                replies = replies + ["No obstante, le paso la "
+                    "conversación al doctor para que lo revise y te "
+                    "confirme."]
+                state["stage"] = "escalated"
+                state["takeover_until"] = _takeover_until_iso()
+                if sender:
+                    _queue_unknown(sender, "REVISAR: paciente con cita preguntó: " + text)
             return _wrap(replies, state)
 
     # 8. No topic in this message: follow up in the current topic,
     # from state. A price-only message ("¿me podrías decir el precio
     # por favor?") or "vale" / "en qué consiste?" is answered in the
     # context already discussed, never with the fallback.
+    if len(state.get("topics") or []) > 1 and (
+            _wants_price_or_more_info(norm) or _asks_duration(norm)):
+        replies = []
+        for topic in state["topics"]:
+            sub = dict(state, topic=topic, stage="informed")
+            reply, sub = _handle_topic(topic, norm, sub, text)
+            if reply is not None:
+                replies.append(reply)
+        if replies:
+            return _wrap(replies, state)
     if state.get("topic"):
         reply, new_state = _handle_topic(state["topic"], norm, state, text)
         if reply is not None:
@@ -4026,7 +4324,7 @@ def generate_replies(text, state=None, sender=None):
         return _wrap([learned], state)
 
     # 10. Pure greeting.
-    if _is_greeting(norm) and not _asks_about_treatment(norm):
+    if _is_greeting(norm) and not _asks_about_treatment(norm) and not _is_vague_interest(norm) and not _wants_valoracion(norm) and not _contains_any(norm, ("valoracion", "consultar", "informacion")):
         if state.get("greeted"):
             return _wrap(["¿En qué te puedo ayudar?"], state)
         return _wrap([_greeting_text(state)], dict(state, stage="greeted"))
@@ -4036,6 +4334,10 @@ def generate_replies(text, state=None, sender=None):
     # free, 30 EUR seña - and ask mornings/afternoons FIRST. Never
     # re-greet, never re-ask which treatment. The booking flow then
     # asks the day.
+    if _wants_valoracion(norm) and state.get("next_date"):
+        return [_team_handoff_reply(state)], dict(
+            state, stage="escalated", greeted=True,
+            takeover_until=_takeover_until_iso())
     if _wants_valoracion(norm):
         state["topic"] = "reserva"
         state["stage"] = "part"
@@ -4066,7 +4368,7 @@ def generate_replies(text, state=None, sender=None):
     if _looks_like_question(text, norm):
         if sender:
             _queue_unknown(sender, text)
-        return _wrap([HOLDING_REPLY], dict(state, stage="asked"))
+        return _wrap([HOLDING_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
 
     # 12a. Known patient, no topic yet: use the Docfav history to
     # find out the reason for the visit, instead of asking again which
@@ -4211,9 +4513,9 @@ def _claude_base_url():
 
 def _claude_max_tokens():
     try:
-        return max(1, int(_env("ANTHROPIC_MAX_TOKENS") or 2000))
+        return max(1000, int(_env("ANTHROPIC_MAX_TOKENS") or 2000))
     except ValueError:
-        return 600
+        return 2000
 
 
 def _claude_system_prompt(state, text):
@@ -4222,7 +4524,7 @@ def _claude_system_prompt(state, text):
     passed separately as the user message."""
     history = state.get("history") or []
     lines = []
-    for entry in history[-20:]:
+    for entry in history[-40:]:
         if not isinstance(entry, dict):
             continue
         role = "Paciente" if entry.get("role") == "patient" else "Alba"
@@ -4243,6 +4545,9 @@ def _claude_system_prompt(state, text):
             elif days is not None and days >= 60:
                 last += (" Probablemente viene por un tratamiento "
                          "nuevo.")
+            elif days is not None:
+                last += (" Pregunta si viene por revisión o por un "
+                         "tratamiento nuevo.")
         if state.get("next_date"):
             last += (" YA TIENE CITA el %s a las %s (%s): no le "
                      "ofrezcas otra cita ni le preguntes mañanas o "
@@ -4379,7 +4684,7 @@ def _claude_system_prompt(state, text):
         "quieren una cita de valoración y si se lo han realizado "
         "anteriormente o sería su primera vez, y sigue el flujo desde "
         "ahí. No saltes directamente a pedir mañana o tarde.\n"
-        "- Ejemplo formulario (Flavia, 12 de diciembre de 2026): llega por formulario, no sabe cómo funciona el tratamiento, quiere valoración, le molestan arrugas de expresión y principio de flacidez. El doctor respondió en mensajes cortos separados: saludo con su nombre (\"Hola Flavia! Qué tal?\"), \"Espero que te encuentres muy bien\", \"Te cuento un poco al respecto\", y la explicación: las arrugas de expresión se trabajan con toxina botulínica, relaja la musculatura para suavizar y prevenir arrugas de expresión, también puede utilizarse en bruxismo o hiperhidrosis, con el valor por zonas (1 zona 220 € patas de gallo, 2 zonas 270 € entrecejo o frente, 3 zonas 320 € entrecejo, frente y patas de gallo). Y aparte, en otro mensaje: \"El tema de flacidez, habría que valorar tu caso y ver cuál es el tratamiento indicado\". Así se responde un formulario: saludo personal, explicación breve de cada tema por separado, y lo que hay que valorar se dice así, sin inventar tratamiento.\n"
+        "- Ejemplo formulario (Flavia, 12 de diciembre de 2026): llega por formulario, no sabe cómo funciona el tratamiento, quiere valoración, le molestan arrugas de expresión y principio de flacidez. El doctor respondió en mensajes cortos separados: saludo con su nombre (\"Hola Flavia! Qué tal?\"), \"Espero que te encuentres muy bien\", \"Te cuento un poco al respecto\", y la explicación: las arrugas de expresión se trabajan con toxina botulínica, relaja la musculatura para suavizar y prevenir arrugas de expresión, también puede utilizarse en bruxismo o hiperhidrosis, con el valor por zonas (1 zona 220 € patas de gallo, 2 zonas 270 € entrecejo o frente, 3 zonas 320 € entrecejo, frente y patas de gallo). Y aparte, en otro mensaje: \"El tema de flacidez, habría que valorar tu caso y ver cuál es el tratamiento indicado\". Es referencia de tono/estructura, no texto literal: el saludo lo añade el sistema y en formulario la primera explicación va SIN precio salvo que lo pida; explicación breve de cada tema por separado y lo que hay que valorar se dice así, sin inventar tratamiento.\n"
         "- Si la paciente ya tiene una cita (se ve en sus datos de "
         "Docfav o ella misma lo dice) y pregunta por esa cita - si "
         "puede venir con una amiga, si da tiempo a hacer otro "
@@ -4480,6 +4785,15 @@ def _claude_system_prompt(state, text):
         "no, sin vender encima; espeja el idioma del paciente. "
         "Cierres cortos tipo 'Vale perfecto', 'Apuntado', 'más que "
         "bienvenida', 'cualquier duda me escribes'.\n"
+        "12) Instagram 101-200: explicar el abanico no es recomendar "
+        "todo; anti-sobretratamiento, decir no si no hay espacio o "
+        "migró; formación/modelos: transparencia de quién trata y "
+        "verificar producto previo; cotización contradictoria, bucle "
+        "administrativo o frustración: deriva al doctor, excepciones "
+        "son decisión de Agustin; lista de espera y adaptar plan a "
+        "ciudad/vuelo/trabajo/evento/margen; intervalos y "
+        "compatibilidades derivar; reactivación breve sin perseguir "
+        "verificando nombre y precio vigente.\n"
         "CONTEXTUALIZACIÓN OBLIGATORIA (Agustin, 14 de diciembre "
         "de 2026, caso Brenda): antes de responder, el sistema ya "
         "verificó en Docfav si es paciente y si YA TIENE CITA. Todo "
@@ -4560,7 +4874,7 @@ def _claude_system_prompt(state, text):
         "- No prometas resultados ni duraciones exactas: usa \"suele\", "
         "\"aproximadamente\", \"depende de cada paciente\". No "
         "diagnostiques ni digas qué tratamiento necesita alguien. No "
-        "ofrezcas descuentos ni financiación. No critiques otras "
+        "ofrezcas descuentos. Financiación: solo la respuesta de Agustin ya indicada (sin empresa, fraccionar con tarjeta/banco). No critiques otras "
         "clínicas. No se hacen tratamientos a menores.\n"
         "- Si menciona embarazo, lactancia, alergias, medicación, "
         "enfermedades o una señal de alarma tras un tratamiento, "
@@ -4602,10 +4916,11 @@ def _claude_parse(raw_text):
     # anyway, strip its introduction from the first message.
     if messages:
         first = re.sub(
-            r"^hola[^.!\n]*soy (?:alba|rumba)[^.!\n]*\.\s*",
+            r"^(?:hola|buenos días|buenas tardes|buenas noches)"
+            r"[^.!\n]*soy (?:alba|rumba)[^.!\n]*\.\s*",
             "", messages[0], flags=re.IGNORECASE)
         messages[0] = first.strip() or messages[0]
-    return messages[:6], None
+    return messages[:10], None
 
 
 def _claude_call(system_prompt, user_text):
@@ -4693,39 +5008,38 @@ def generate_replies_claude(text, state=None, sender=None):
     if adverse:
         return adverse + ("script-escalation",)
     if _contains_any(norm, COMPLAINT_KEYWORDS):
-        return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated")) + (
+        return _wrap([COMPLAINT_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
     if _contains_any(norm, MEDICAL_KEYWORDS):
-        return _wrap([MEDICAL_REPLY], dict(state, stage="escalated")) + (
+        return _wrap([MEDICAL_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
     if _contains_any(norm, ESCALATE_KEYWORDS):
-        return _wrap([HUMAN_REPLY], dict(state, stage="escalated")) + (
+        return _wrap([HUMAN_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
+    appt_info = _appointment_info_reply(norm, state, sender)
+    if appt_info:
+        return _wrap([appt_info[0]], appt_info[1]) + ("script-learned",)
     if _existing_appointment_question(norm):
-        # Already has a cita and asks about it (Svetlana case):
-        # never the booking flow - hand it to the team and queue it
-        # so Agustin sees it.
         if sender:
             _queue_unknown(sender, text)
-        return [_team_handoff_reply(state)], dict(
+        return ([_team_handoff_reply(state)], dict(
             state, stage="escalated", greeted=True,
-            takeover_until=_takeover_until_iso()) + (
-            "script-escalation",)
+            takeover_until=_takeover_until_iso()),
+            "script-escalation")
     if _contains_any(norm, FINANCIACION_KEYWORDS):
         return _wrap(FINANCIACION_REPLIES, state) + ("script-learned",)
-    if "foto" in norm.split():
-        return _wrap([PHOTO_REPLY], dict(state, stage="escalated")) + (
+    if "foto" in norm.split() and _contains_any(norm, ("te envio", "te mando", "adjunto", "aqui esta", "mira la foto")):
+        return _wrap([PHOTO_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
     if norm.strip() in ("gracias", "muchas gracias", "listo",
                         "listo muchas gracias", "muchas gracias listo",
                         "vale gracias", "perfecto gracias",
                         "genial gracias", "ok gracias"):
-        return _wrap(["¡De nada! Si te surge cualquier duda, aquí estoy 😊"],
-                     dict(state, stage="done")) + ("script-escalation",)
+        return (["¡De nada! Si te surge cualquier duda, aquí estoy 😊"], dict(state, stage="done", greeted=True), "script-escalation")
     agreement = _agreement_close_reply(norm, state)
     if agreement:
-        return _wrap([agreement], dict(state, stage="done")) + (
-            "script-escalation",)
+        return ([agreement], dict(state, stage="done", greeted=True),
+                "script-escalation")
     learned = _learned_match(norm)
     if learned:
         return _wrap([learned], state) + ("script-learned",)
@@ -4808,12 +5122,13 @@ def _validate_replies(texts, text, state):
     norm = _norm(text)
     info_intent = _contains_any(norm, ("informacion", "precios",
                                        "precio", "promocion",
-                                       "cuanto cuesta")) and \
+                                       "cuanto cuesta", "cuanto vale",
+                                       "cuanto sale", "quiero saber")) and \
         not _contains_any(norm, ("pedir cita", "pedir una cita",
                                  "quiero cita", "quiero una cita",
-                                 "reservar", "agendar",
-                                 "disponibilidad", "hueco"))
-    ongoing = bool(state.get("history"))
+                                 "reservar", "agendar"))
+    price_asked = _wants_price_or_more_info(norm)
+    ongoing = bool(state.get("history") or state.get("greeted"))
     # Never ask mornings/afternoons twice in one batch (Agustin
     # test 16 Dec 2026): drop the generic duplicate when another
     # message already asks it in context.
@@ -4828,18 +5143,35 @@ def _validate_replies(texts, text, state):
         keep = []
         for part in parts:
             pn = _norm(part)
-            if info_intent and ("mananas o por las tardes" in pn or
-                                "busco un hueco" in pn):
+            if info_intent and ("manana" in pn and "tarde" in pn or
+                                "busco un hueco" in pn or
+                                "que dia te viene" in pn):
                 continue
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
-            if "dejemos reservado" in pn:
+            if _contains_any(pn, ("dejemos reservado", "lo dejamos reservado",
+                                  "sin mezclarlo", "eso ya es otro tema",
+                                  "me he liado", "me he confundido",
+                                  "que quieres saber exactamente",
+                                  "pasamos al equipo", "paso con el equipo",
+                                  "por que tratamiento preguntas")):
                 continue
+            if price_asked and "quieres que te cuente mas" in pn:
+                continue
+            part = re.sub(r"\bmiercoles\b", "miércoles", part,
+                          flags=re.I)
+            # Max one emoji per message.
+            seen_emoji = [0]
+            def _one_emoji(m):
+                seen_emoji[0] += 1
+                return m.group(0) if seen_emoji[0] == 1 else ""
+            part = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]",
+                          _one_emoji, part)
             keep.append(part)
         t2 = " ".join(keep).strip()
         if t2:
             cleaned.append(t2)
-    return cleaned or texts
+    return cleaned
 
 
 def _generate_replies_routed(text, state, sender):
@@ -5052,6 +5384,9 @@ def _load_last_activity_from_log():
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         for sender, _msg_id, _text in _extract_text_messages(data):
+            if _msg_id:
+                with _lock:
+                    _seen_message_ids.add(_msg_id)
             state = _get_state(sender)
             if state.get("last_activity"):
                 try:
@@ -5154,9 +5489,17 @@ def _extract_text_messages(data):
             if change.get("field") != "messages":
                 continue
             for msg in value.get("messages") or []:
-                if msg.get("type") != "text":
+                if msg.get("type") == "button":
+                    text = ((msg.get("button") or {}).get("text") or "").strip()
+                elif msg.get("type") == "interactive":
+                    inter = msg.get("interactive") or {}
+                    text = ((inter.get("button_reply") or {}).get("title")
+                            or (inter.get("list_reply") or {}).get("title")
+                            or "").strip()
+                elif msg.get("type") != "text":
                     continue
-                text = ((msg.get("text") or {}).get("body") or "").strip()
+                else:
+                    text = ((msg.get("text") or {}).get("body") or "").strip()
                 if not text:
                     continue
                 sender = (msg.get("from") or "").lstrip("+")
@@ -5168,6 +5511,25 @@ def _extract_text_messages(data):
 # Restore conversation state from the log file after import, once
 # _extract_text_messages and _extract_human_takeovers exist.
 # (Moved here: _load_last_activity_from_log also restores takeovers.)
+
+
+def _extract_non_text_messages(data):
+    """Audio/image/sticker/unsupported: never lose a patient message."""
+    try:
+        entries = data.get("entry") or []
+    except AttributeError:
+        return
+    for entry in entries:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            if change.get("field") != "messages":
+                continue
+            for msg in value.get("messages") or []:
+                if msg.get("type") in ("text", "button", "interactive"):
+                    continue
+                sender = (msg.get("from") or "").lstrip("+")
+                if sender and sender != BUSINESS_NUMBER:
+                    yield sender, msg.get("id"), msg.get("type") or "unknown"
 
 
 def _extract_human_takeovers(data):
@@ -5288,7 +5650,6 @@ def _flush_batch(sender):
     conversations at once, so each conversation is answered on its
     own, in turn.
     """
-    time.sleep(_human_delay_seconds())
     with _send_lock:
         _flush_batch_locked(sender)
 
@@ -5314,7 +5675,7 @@ def _flush_batch_locked(sender):
             entry.setdefault("replies", []).append(reply)
             entry["reply"] = reply
         return
-    combined = " ".join(batch["texts"])
+    combined = "\n".join(batch["texts"])
     # A fresh conversation (24h reset) starts with a fresh state, so
     # the greeting goes out exactly once for it.
     state = _fresh_state() if batch["is_new"] else _get_state(sender)
@@ -5326,6 +5687,16 @@ def _flush_batch_locked(sender):
     state = _ensure_docfav_checked(sender, state)
     texts, state, engine = _generate_replies_routed(
         combined, state, sender=sender)
+    # Land 15-30s after the patient's LAST message: generation time
+    # counts toward the delay, it does not add on top of it.
+    last_at = batch.get("last_at")
+    if last_at:
+        target = last_at + _batch_wait_seconds() + _human_delay_seconds()
+        wait = target - time.time()
+        if wait > 0:
+            time.sleep(wait)
+    if _is_human_takeover(sender):
+        return
     state["last_activity"] = _now_iso()
     # Keep the full conversation transcript: every patient message
     # and every bot reply goes into the persisted history, so the
@@ -5390,6 +5761,19 @@ def _process_delivery(entry):
     """
     data = entry["delivery"]
     now = _now()
+    for sender, msg_id, mtype in _extract_non_text_messages(data):
+        with _lock:
+            if msg_id and msg_id in _seen_message_ids:
+                continue
+            if msg_id:
+                _seen_message_ids.add(msg_id)
+        _queue_unknown(sender, "REVISAR: mensaje %s de paciente, "
+                       "revisar en la app" % mtype)
+        reply = {"to": sender, "text": None, "sent": False,
+                 "skipped": "non_text", "needs_manual_reply": True}
+        with _lock:
+            entry.setdefault("replies", []).append(reply)
+            entry["reply"] = reply
     for customer in _extract_human_takeovers(data):
         state = _get_state(customer)
         state["takeover_until"] = (now + RESET_AFTER).isoformat()
@@ -5468,14 +5852,15 @@ def _process_delivery(entry):
                          "timer": None}
                 _pending_batches[sender] = batch
             batch["texts"].append(text)
+            batch["last_at"] = time.time()
             old_timer = batch["timer"]
             timer = threading.Timer(
                 _batch_wait_seconds(), _flush_batch, args=(sender,))
             timer.daemon = True
             batch["timer"] = timer
-        if old_timer is not None:
-            old_timer.cancel()
-        timer.start()
+            if old_timer is not None:
+                old_timer.cancel()
+            timer.start()
 
 
 def _store_delivery(data):

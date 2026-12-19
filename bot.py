@@ -53,16 +53,17 @@ questions are queued for research +
 Agustin's approval (GET /pending-approvals, POST /approve) and the
 approved answer is saved permanently in learned-answers.json.
 
-Reply speed (Agustin, 11 December 2026): replies must NOT be
-instant - a human-feeling pause, so a reply lands roughly 15 to 30
-seconds after the patient's last message. The bot waits 3 seconds
-after the last message (just enough to group short messages sent
-in one burst), then waits a random 12 to 27 seconds before
-sending. Override the random delay with REPLY_DELAY_SECONDS, the
-batch wait with BATCH_WAIT_SECONDS. Exception: when the bot
-needs to check data before replying - the Docfav patient check on
-the first message - the reply waits the few seconds that check
-takes, and only then goes out.
+Reply speed (Agustin, 19 December 2026, after testing Alba):
+wait roughly 1 minute before replying, so the person can send
+all their messages first. The bot collects messages for 55
+seconds after the patient's LAST message (every new message
+restarts that wait and joins the same batch), then a random
+0 to 5 second human pause, so the reply lands roughly 55 to 60
+seconds after the last message; generation time counts toward
+that total. Override with BATCH_WAIT_SECONDS /
+REPLY_DELAY_SECONDS (testing only). Exception: a clear urgency
+(alarm / present adverse-effect symptom) is NOT made to wait
+the minute - it is answered and derived to the doctor at once.
 
 Durable state (Fati, 10 December 2026): conversation state,
 learned answers, pending approvals and the message log live under
@@ -151,8 +152,9 @@ Configuration (environment variables):
                               and only log the reply (for local
                               testing).
   REPLY_DELAY_SECONDS       - override for the human delay, testing
-                              only. Unset means a random 5 to 12
-                              seconds.
+                              only. Unset means a random 0 to 5
+                              seconds, after the 55-second batch
+                              wait (roughly 1 minute in total).
   STATE_DIR                 - directory for durable state
                               (conversations.json, learned-answers.json,
                               pending-approvals.jsonl,
@@ -5527,12 +5529,11 @@ def _human_delay_seconds():
             return max(0.0, float(override))
         except ValueError:
             pass
-    # Agustin, 11 December 2026: replies must NOT be instant - a
-    # human-feeling pause before each reply, so a reply lands
-    # roughly 15 to 30 seconds after the patient's last message
-    # (3s batch wait + this delay). This replaces the 10 December
-    # "respond as fast as possible" rule (delay 0).
-    return random.uniform(12.0, 27.0)
+    # Agustin, 19 December 2026: wait roughly 1 minute in total
+    # after the patient's last message so they can send all their
+    # messages first: 55s batch wait (restarted by every new
+    # message) + this random 0-5s human pause = ~55-60s.
+    return random.uniform(0.0, 5.0)
 
 
 def _is_new_conversation(sender):
@@ -5884,6 +5885,21 @@ _load_last_activity_from_log()
 _load_manual_takeovers_from_env()
 
 
+def _is_urgent_text(text):
+    """Clear urgency that must not wait the ~1 minute batch.
+
+    Alarm signs and present-tense adverse-effect symptoms go to
+    the doctor at once (safety first, Agustin 19 December 2026).
+    Hypothetical questions about possible bruises are not urgent.
+    """
+    norm = _norm(text)
+    if _contains_any(norm, ("cuanto duran", "posibles moretones",
+                            "pueden salir", "es normal que salgan")):
+        return False
+    return _contains_any(norm, ALARM_KEYWORDS) or _contains_any(
+        norm, ADVERSE_EFFECT_KEYWORDS)
+
+
 def _batch_wait_seconds():
     """How long to wait for the patient to finish writing.
 
@@ -5891,11 +5907,13 @@ def _batch_wait_seconds():
     each one separately spams them with one reply per message. Instead
     the bot collects all messages from a sender for this long after
     their last message, then sends ONE reply based on all of them.
-    Agustin, 10 December 2026: the wait is 3 seconds after the last
-    message - just enough to group messages sent in one burst. The
-    reply then waits the human delay (roughly 15-30 seconds after
-    the last message in total, Agustin 11 December 2026) before
-    going out. Override with BATCH_WAIT_SECONDS.
+    Agustin, 19 December 2026: the wait is 55 seconds after the
+    last message, so the person can send all their messages
+    before Alba replies; every new message restarts the timer
+    and joins the same batch. The reply then waits a random
+    0-5s human delay (roughly 1 minute after the last message in
+    total) before going out. Override with BATCH_WAIT_SECONDS.
+    Clear urgencies skip this wait (see _is_urgent_text).
     """
     override = _env("BATCH_WAIT_SECONDS")
     if override:
@@ -5903,7 +5921,7 @@ def _batch_wait_seconds():
             return max(0.0, float(override))
         except ValueError:
             pass
-    return 3.0
+    return 55.0
 
 
 # Pending message batches, one per sender: {"texts": [...],
@@ -5917,8 +5935,9 @@ _send_lock = threading.Lock()
 def _flush_batch(sender):
     """Send the reply for a collected batch of messages from a sender.
 
-    Human delay (5-12s) BEFORE sending, outside the send lock so one
-    patient's delay never blocks another conversation. The global send
+    The ~55s collection wait happens on the batch timer, outside
+    the send lock, so one patient's wait never blocks another
+    conversation. The global send
     lock then makes sure the bot never sends replies to two
     conversations at once, so each conversation is answered on its
     own, in turn.
@@ -5960,16 +5979,47 @@ def _flush_batch_locked(sender):
     state = _ensure_docfav_checked(sender, state)
     texts, state, engine = _generate_replies_routed(
         combined, state, sender=sender)
-    # Land 15-30s after the patient's LAST message: generation time
-    # counts toward the delay, it does not add on top of it.
+    # Land roughly 1 minute after the patient's LAST message
+    # (55s batch + 0-5s human delay): generation time counts
+    # toward the total, it does not add on top of it. Urgent
+    # batches skip the wait entirely.
     last_at = batch.get("last_at")
-    if last_at:
+    if last_at and not batch.get("urgent"):
         target = last_at + _batch_wait_seconds() + _human_delay_seconds()
         wait = target - time.time()
         if wait > 0:
             time.sleep(wait)
     if _is_human_takeover(sender):
         return
+    # Messages that arrived while this reply was being generated
+    # (after the batch timer fired) must not get a separate,
+    # context-less reply: merge everything back into one batch
+    # and wait again from their last message (~1 minute rule).
+    # An urgent late message merges too and flushes at once.
+    with _lock:
+        pending = _pending_batches.get(sender)
+        if pending and pending.get("texts"):
+            pending["texts"] = batch["texts"] + pending["texts"]
+            pending["is_new"] = batch["is_new"] or pending["is_new"]
+            pending.setdefault("entries", [pending["entry"]])
+            pending["entries"] = (
+                batch.get("entries", [batch["entry"]])
+                + pending["entries"])
+            if batch.get("urgent"):
+                pending["urgent"] = True
+            old_timer = pending.get("timer")
+            if pending.get("urgent"):
+                wait = 0.0
+            else:
+                wait = max(0.0, pending.get("last_at", time.time())
+                           + _batch_wait_seconds() - time.time())
+            timer = threading.Timer(wait, _flush_batch, args=(sender,))
+            timer.daemon = True
+            pending["timer"] = timer
+            if old_timer is not None:
+                old_timer.cancel()
+            timer.start()
+            return
     state["last_activity"] = _now_iso()
     # Keep the full conversation transcript: every patient message
     # and every bot reply goes into the persisted history, so the
@@ -6005,8 +6055,9 @@ def _flush_batch_locked(sender):
             break
     entry = batch["entry"]
     with _lock:
-        entry.setdefault("replies", []).append(reply)
-        entry["reply"] = reply
+        for e in batch.get("entries", [entry]):
+            e.setdefault("replies", []).append(reply)
+            e["reply"] = reply
     try:
         with open(LOG_FILE, "a") as f:
             f.write(json.dumps(
@@ -6021,9 +6072,10 @@ def _process_delivery(entry):
 
     Never replies immediately and never replies once per message: each
     incoming text is added to the sender's pending batch and the
-    2-minute timer restarts, so the bot only answers after the patient
-    has stopped writing, with a single reply based on all their
-    messages together.
+    ~55-second timer restarts, so Alba only answers roughly
+    1 minute after the patient has stopped writing, with a single
+    reply based on all their messages together. Clear urgencies
+    skip the wait and are derived at once.
 
     Paused (Agustin, 9 December 2026): while BOT_PAUSED=1 in the
     environment, the bot stores incoming messages but sends no reply
@@ -6126,9 +6178,14 @@ def _process_delivery(entry):
                 _pending_batches[sender] = batch
             batch["texts"].append(text)
             batch["last_at"] = time.time()
+            if _is_urgent_text(text):
+                batch["urgent"] = True
             old_timer = batch["timer"]
+            # Clear urgency: answer/derive at once, never make it
+            # wait the ~1 minute collection window.
+            wait = 0.0 if batch.get("urgent") else _batch_wait_seconds()
             timer = threading.Timer(
-                _batch_wait_seconds(), _flush_batch, args=(sender,))
+                wait, _flush_batch, args=(sender,))
             timer.daemon = True
             batch["timer"] = timer
             if old_timer is not None:

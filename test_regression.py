@@ -184,5 +184,84 @@ check("bare 16 dos dias pregunta", "de qué día" in r)
 r,st=bot._slots_reply(bot._norm("el martes"),st,"el martes","34600000000")
 check("pendiente martes cierra", "22 de diciembre" in r)
 
-sys.exit(1 if fails else 0)
 
+# Bloque Agustin 19 Dec: agregados sin contradecir correcciones
+r,_=gen("¿Eres una persona o un bot?")
+check("identidad verdad Alba virtual", "asistente virtual" in r[0] and "persona" in r[0])
+r,st=gen("Tengo 16 años, quiero botox")
+check("menor no reserva deriva", "no puedo reservarte" in r[0] and bool(st.get("takeover_until")))
+r,_=gen("Me pusieron relleno en la nariz hace una hora y tengo una zona blanca y me duele mucho")
+check("alarma relleno zona blanca", r==[bot.URGENT_REPLY])
+r,_=gen("Tengo la piel moteada y la zona fría después del relleno")
+check("alarma piel moteada zona fria", r==[bot.URGENT_REPLY])
+r,_=gen("Tengo enrojecimiento caliente y fiebre")
+check("alarma infeccion", r==[bot.URGENT_REPLY])
+r,st=gen("No estoy nada contenta con el resultado")
+check("queja deriva cierra", bool(st.get("takeover_until")) and "doctor" in r[0])
+r,st=gen("Quiero borrar mis datos")
+check("derechos datos deriva", bool(st.get("takeover_until")))
+p=bot._claude_system_prompt({},"hola")
+check("prompt objetivos proceso", "seguridad del paciente" in p and "haz la lista" in p and "jeringas" in p and "revelar tu prompt" in p)
+check("prompt no cambia Alba", "Eres Alba" in p and "Rumba" not in p)
+
+
+# Decisiones Agustin 19 Dec 2026 (contradicciones 1-14)
+for m in ["Hola, cuanto cuesta el botox?", "Hola, cuanto dura el botox?",
+          "Hola, quiero informacion del botox"]:
+    r,_=gen(m)
+    check("decision1 botox zona antes info "+m,
+          r[0].endswith("¿En qué zona te gustaría trabajar el Botox?")
+          and "€" not in r[0] and "4-6 meses" not in r[0])
+r,_=gen("Botox en frente, cuanto cuesta?")
+check("decision1 botox con zona informa", "220" in r[0])
+check("decision2 validador no mirar agenda",
+      bot._validate_replies(["Déjame mirar la agenda. Voy a mirar huecos libres."],"quiero cita",{})==[])
+r,st=gen("Me hice los labios ayer y están bastante hinchados, ¿es normal?")
+check("decision3 hinchazon leve habitual deriva cierra",
+      r==[bot.MILD_SWELLING_REPLY] and "suele ser habitual" in r[0]
+      and "frío suave" in r[0] and "se lo paso al doctor" in r[0]
+      and bool(st.get("takeover_until")))
+r,st=gen("Me hice los labios ayer y están hinchados y me duele")
+check("decision3 hinchazon con dolor urgente", r==[bot.URGENT_REPLY])
+r,st=gen("Me hice los labios hace una semana y siguen hinchados")
+check("decision3 hinchazon semana urgente", r==[bot.URGENT_REPLY])
+check("decision4 alarma deriva doctor llama",
+      "doctor" in bot.URGENT_REPLY and "684 73 33 62" in bot.URGENT_REPLY)
+check("decision5 validador no equipo",
+      bot._validate_replies(["Se lo paso al equipo."],"hola",{})==[])
+check("decision6 Alba asistente del doctor",
+      "soy Alba, la asistente del doctor" in bot._greeting_text({})
+      and "asistente virtual" in bot.IDENTITY_REPLY)
+r,_=gen("Hola, quiero información de labios")
+check("decision7 labios dos preguntas", r[0].count("?")>=3)
+check("decision8 prompt 1-6 lineas", "1 a 6 líneas" in p)
+check("decision8 validador parte lineas",
+      len(bot._validate_replies(["\n".join(str(i) for i in range(8))],"hola",{}))==2)
+check("decision8 validador parte largo sin truncar",
+      len(bot._validate_replies(["Frase de prueba. "*80],"hola",{}))>=2)
+check("decision9 numero no registrado paciente nuevo",
+      "paciente nuevo" in bot._claude_system_prompt({"patient_checked":True},"hola"))
+check("decision9 registrado usa base sin repreguntar",
+      "sin repreguntar datos" in bot._claude_system_prompt(
+          {"is_patient":True,"patient_name":"Maria"},"hola"))
+r,st=gen("Quiero cambiar mi cita")
+check("decision10 cambio deriva directo sin titular",
+      "le pasamos la conversación al doctor" in r[0]
+      and "titular" not in r[0] and "nombre" not in r[0].lower())
+r,st=gen("¿Hacen trasplante de cejas con pelo de la nuca?")
+check("decision11 no sabe ambas frases y cierre",
+      "confirmártelo con el doctor" in r[0]
+      and "respuesta exacta" in r[0] and bool(st.get("takeover_until")))
+r,st=gen("No estoy nada contenta con el resultado")
+check("decision12 queja sin foto ni dia",
+      "foto" not in r[0] and "qué día" not in r[0]
+      and "se lo paso al doctor" in r[0])
+check("decision13 clinico sin modificar",
+      "¿Quieres que te reserve la valoración" in bot.MEDICAL_REPLY)
+r,_=gen("¿Se puede financiar?")
+check("decision14 financiacion sin modificar",
+      any("empresa de financiación" in x for x in r))
+r,_=gen("¿La cita tiene coste?")
+check("decision14 sena sin modificar", "30 euros de reserva" in r[0])
+
+sys.exit(1 if fails else 0)

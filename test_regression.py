@@ -120,7 +120,7 @@ check("agreement no falso positivo", bot._agreement_close_reply(bot._norm("Claro
 r,_=gen("Hola Me gustaria pedir informacion sobre la rinomodelacion y los tratamientos de vitaminas faciales. Queria saber que precios tienen y si disponeis de alguna promocion.")
 check("Claudia script info precios", len(r)==2 and "320" in r[0] and "150" in r[1] and "promoción activa" in r[0] and "mañanas o por las tardes" not in " ".join(r))
 r,_=gen("Me interesa el botox en entrecejo y frente, cuanto cuesta y cuanto dura?")
-check("Sol precio+duracion sin cierre", "270" in r[0] and "4-6 meses" in r[0] and "cuente más" not in r[0])
+check("Sol precio+duracion sin cierre", "270" in r[0] and "3 a 4 meses aproximadamente" in r[0] and "cuente más" not in r[0])
 r,_=gen("Hola, quiero información")
 check("vaga solo pregunta zonas", r[0].endswith("¿En qué parte del rostro te gustaría trabajar o qué cosas te gustaría mejorar?"))
 r,_=gen("Hola, quiero botox")
@@ -264,5 +264,61 @@ check("decision14 financiacion sin modificar",
       any("empresa de financiación" in x for x in r))
 r,_=gen("¿La cita tiene coste?")
 check("decision14 sena sin modificar", "30 euros de reserva" in r[0])
+
+
+# Correcciones Agustin 19 Dec 2026 noche: duraciones, marcas, espejo
+r,_=gen("Hola, cuanto dura el relleno de labios?")
+check("noche1 labios duracion ano y medio",
+      "como poco un año, año y medio" in r[0] and "doce meses" not in r[0])
+r,_=gen("Hola, cuanto cuesta la rinomodelacion?")
+check("noche1 rino duracion ano y medio",
+      "como poco un año, año y medio" in r[0])
+r,_=gen("Hola, cuanto cuesta el relleno de ojeras?")
+check("noche1 ojeras duracion ano y medio",
+      "como poco un año, año y medio" in r[0])
+check("noche1 validador corrige 9-12 hialuronico",
+      "como poco un año, año y medio" in bot._validate_replies(
+          ["El ácido hialurónico dura 9-12 meses."],
+          "cuanto dura el hialuronico", {})[0])
+r,_=gen("Quiero labios con un poco mas de volumen, natural")
+check("noche2 labios natural sin marca espontanea",
+      "RHA" not in r[0] and "Teoxane" not in r[0]
+      and "ácido hialurónico" in r[0])
+r,_=gen("Hola, que marca de botox usan?")
+check("noche2 marca toxina si preguntan", "Azzalure" in r[0])
+r,_=gen("Hola, que marca de hialuronico usan para labios?")
+check("noche2 marca labios si preguntan", "RHA 3 de Teoxane" in r[0])
+check("noche2 validador quita marca no pedida",
+      "Teoxane" not in bot._validate_replies(
+          ["Utilizamos RHA 3 de Teoxane en los labios."],
+          "quiero labios naturales", {})[0])
+check("noche2 validador deja marca pedida",
+      "Teoxane" in bot._validate_replies(
+          ["Utilizamos RHA 3 de Teoxane en los labios."],
+          "que marca usan para labios", {})[0])
+r,_=gen("Botox en frente, cuanto dura?")
+check("noche3 toxina 3-4 meses a veces 5",
+      "3 a 4 meses aproximadamente" in r[0]
+      and "puede durar 5 meses" in r[0] and "4-6" not in r[0])
+r,_=gen("Hola, cuanto cuesta el bruxismo?")
+check("noche3 bruxismo toxina 3-4 meses",
+      "3 a 4 meses aproximadamente" in r[0] and "4-6" not in r[0])
+check("noche4 espejo con referente arrugas",
+      "espejo con respecto a las arrugas de expresión?" in
+      bot._validate_replies(
+          ["Cuéntame, ¿qué es lo que más te molesta cuando te miras "
+           "al espejo? Así te explico con precisión lo que mejor "
+           "encaja."],
+          "me molestan las arrugas de expresion", {})[0])
+check("noche4 espejo con referente labios",
+      "espejo con respecto a tus labios?" in bot._validate_replies(
+          ["¿Qué es lo que más te molesta cuando te miras al espejo?"],
+          "quiero mejorar mis labios", {"topic": "labios"})[0])
+p=bot._claude_system_prompt({}, "hola")
+check("noche prompt duraciones marcas espejo",
+      "como poco un año, año y medio" in p
+      and "solo nómbralas si el paciente pregunta la marca" in p
+      and "3 a 4 meses" in p
+      and "con respecto a las arrugas de expresión" in p)
 
 sys.exit(1 if fails else 0)

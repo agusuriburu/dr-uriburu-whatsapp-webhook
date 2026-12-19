@@ -508,11 +508,12 @@ SERVICES = [
             "más hidratación, o darles un poco más de altura y volumen?"
         ),
         "info": (
-            "Los labios se trabajan con ácido hialurónico de las marcas "
-            "Teoxane y Vivacy, para hidratar, definir el contorno, "
+            "Los labios se trabajan con ácido hialurónico, para "
+            "hidratar, definir el contorno, "
             "corregir pequeñas asimetrías y aportar un poco de volumen "
             "sin perder naturalidad, siempre respetando tus proporciones. "
-            "El resultado se ve al momento. Como poco dura doce meses. "
+            "El resultado se ve al momento. Dura como poco un año, "
+            "año y medio. "
             "Es normal que sientas que a partir del mes ocho "
             "aproximadamente baje un poquitito, pero es únicamente como "
             "se acomoda el ácido, y puede pasar un año o año y medio y "
@@ -544,7 +545,7 @@ SERVICES = [
             "La rinomodelación cuesta 320 € e incluye la valoración, el "
             "procedimiento y una revisión a los 15-20 días. También "
             "incluye un retoque sin coste a los 3 meses, si el doctor lo "
-            "ve necesario. Dura como mínimo 12 meses y suele durar más."
+            "ve necesario. Dura como poco un año, año y medio."
         ),
     },
     {
@@ -560,8 +561,8 @@ SERVICES = [
             "primer momento."
         ),
         "price": (
-            "El relleno de ojeras cuesta 320 € y dura como mínimo unos "
-            "12 meses."
+            "El relleno de ojeras cuesta 320 € y dura como poco un "
+            "año, año y medio."
         ),
     },
     {
@@ -578,8 +579,8 @@ SERVICES = [
         ),
         "price": (
             "Pómulos, mentón o mandíbula cuestan 290 € por vial; la "
-            "cantidad se decide en la valoración. Suele durar como "
-            "mínimo 12 meses, y habitualmente se usa 1 o 2 viales por "
+            "cantidad se decide en la valoración. Dura como poco un "
+            "año, año y medio, y habitualmente se usa 1 o 2 viales por "
             "zona."
         ),
     },
@@ -684,7 +685,8 @@ SERVICES = [
         ),
         "price": (
             "El bruxismo cuesta 350 € e incluye una revisión a los "
-            "15-20 días. Suele durar unos 4-6 meses."
+            "15-20 días. Suele durar de 3 a 4 meses aproximadamente, "
+            "en algunos casos puede durar 5 meses."
         ),
     },
     {
@@ -1094,7 +1096,8 @@ def _asks_duration(norm):
 
 
 LABIOS_DURATION_REPLY = (
-    "Como poco dura doce meses. Es normal que sientas que a partir del "
+    "Dura como poco un año, año y medio. Es normal que sientas que "
+    "a partir del "
     "mes ocho aproximadamente baje un poquitito, pero es únicamente "
     "como se acomoda el ácido, y puede pasar un año o año y medio y "
     "aún hay producto."
@@ -2563,7 +2566,9 @@ def _botox_explanation(norm):
         "se marquen más con el tiempo. El resultado es natural, sin "
         "perder expresividad, no te quedas con la cara rígida. "
         "Se empieza a notar entre los 3 y 7 días, llega a su máximo "
-        "hacia los 15 días y suele durar 4-6 meses. Es una sesión de "
+        "hacia los 15 días y suele durar de 3 a 4 meses "
+        "aproximadamente, en algunos casos puede durar 5 meses. "
+        "Es una sesión de "
         "unos 15-20 minutos, con unos pinchazos muy finos, y se vuelve "
         "a la rutina al momento. Incluye una revisión a los 15-20 días "
         "con retoque sin coste si hace falta."
@@ -2792,9 +2797,10 @@ def _labios_reply_for(norm, state):
         # line after it.
         state["result"] = "volume"
         state["stage"] = "informed"
-        return ("Utilizamos RHA 3 de Teoxane, que hidrata y da una forma "
-                "suave, manteniendo el movimiento del labio, sin que quede "
-                "exagerado ni con efecto boca de pato.", state)
+        return ("Trabajamos con ácido hialurónico, que hidrata y da "
+                "una forma suave, manteniendo el movimiento del labio, "
+                "sin que quede exagerado ni con efecto boca de pato.",
+                state)
     if result == "hydration":
         # Hydration without volume, natural: ONLY the doctor-explains
         # sentence (no 30 minutes, no extra explanation, do not ask
@@ -2929,10 +2935,37 @@ def _third_person_reply(norm, state):
             "las tardes?", state)
 
 
+
+def _asks_brand(norm):
+    """Patient explicitly asks the brand/product (Agustin, 19 Dec
+    2026): only then may brands be named."""
+    return _contains_any(norm, (
+        "que marca", "cual marca", "marca usan", "marca utilizan",
+        "marca es", "que producto", "cual producto", "producto usan",
+        "producto utilizan", "producto ponen", "producto es",
+        "de que laboratorio", "que laboratorio"))
+
+
+def _brand_reply(topic, norm, state):
+    state = dict(state)
+    state["stage"] = "informed"
+    if topic in ("botox", "Bruxismo", "Trapecios") or _contains_any(
+            norm, ("toxina", "botox", "bruxismo", "hiperhidrosis")):
+        return ("Trabajamos con Azzalure, de Galderma.", state)
+    if topic == "labios" or "labio" in norm:
+        return ("Utilizamos RHA 3 de Teoxane, que hidrata y da una "
+                "forma suave, manteniendo el movimiento del labio.",
+                state)
+    return ("Trabajamos con ácido hialurónico de Teoxane y Vivacy.",
+            state)
+
+
 def _handle_topic(topic, norm, state, text):
     """Dispatch one message to its topic's handler. Returns (reply|None, state)."""
     state = dict(state)
     state["topic"] = topic
+    if _asks_brand(norm):
+        return _brand_reply(topic, norm, state)
     if topic == "botox":
         return _botox_reply_for(norm, state)
     if topic == "labios":
@@ -4608,18 +4641,19 @@ PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
   o se descuentan del tratamiento en el caso de realizarlo. Pago por
   enlace o Bizum. Si se decide, el tratamiento casi siempre puede
   hacerse el mismo día.
-- Toxina botulínica (Azzalure, Galderma), arrugas: mujeres 1 zona
+- Toxina botulínica, arrugas: mujeres 1 zona
   220 €, 2 zonas 270 €, 3 zonas 320 €; hombres 1 zona 250 €, 2 zonas
   300 €, 3 zonas 350 €. Zonas: 1 = patas de gallo; 2 = entrecejo y
-  frente; 3 = entrecejo, frente y patas de gallo. Dura 4-6 meses,
+  frente; 3 = entrecejo, frente y patas de gallo. Dura de 3 a 4
+  meses aproximadamente, en algunos casos puede durar 5 meses,
   efecto visible 3-7 días, máximo a los 15 días, revisión 15-20 días
   con retoque sin coste. Sesión 15-20 min.
 - Bruxismo (maseteros): 350 €. Trapecios/cervical: 350 € (1 vial),
   600 € (2 viales). Hiperhidrosis: 350 €/vial. Sonrisa gingival: con
   toxina precio de 1 zona; con labios 290 €; combinado 290 € + 100 €.
-- Labios (ácido hialurónico Teoxane/Vivacy, RHA 3 de Teoxane): 290 €,
-  revisión 15-20 días con retoque sin coste. Dura 9-12 meses (como
-  poco 12 meses; a partir del mes 8 puede bajar un poco al acomodarse
+- Labios (ácido hialurónico): 290 €,
+  revisión 15-20 días con retoque sin coste. Dura como poco un año,
+  año y medio (a partir del mes 8 puede bajar un poco al acomodarse
   el ácido). Rinomodelación: 320 €. Ojeras: 320 € (solo si hay
   hundimiento). Pómulos/mentón/mandíbula: 290 €/vial. Surco
   nasogeniano: desde 290 € (1 vial). Sienes: 290 €/vial.
@@ -4632,8 +4666,10 @@ PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
   180 € individual, pack 6 = 840 €, pack 12 = 1.440 €. Peeling: 95 €.
   PRP facial: 250 €/sesión, pack 3 = 600 €. PRP capilar: 140 €/sesión
   en pack de 6 o 12.
-- Marcas: ácido hialurónico Teoxane y Vivacy; toxina Azzalure de
-  Galderma. No nombres otras marcas.
+- Marcas (SOLO si el paciente pregunta la marca o qué producto se
+  usa; nunca las nombres espontáneamente): ácido hialurónico
+  Teoxane y Vivacy (en labios, RHA 3 de Teoxane); toxina Azzalure
+  de Galderma. No nombres otras marcas.
 - Dirección: Carrer de Saragossa, 58, Sarrià-Sant Gervasi, 08006
   Barcelona. Teléfono +34 684 73 33 62."""
 
@@ -4763,8 +4799,8 @@ def _claude_system_prompt(state, text):
         "resultado busca (hidratación, altura, volumen) antes de "
         "informar.\n"
         "- Cada tratamiento se explica con SU propio mecanismo y "
-        "producto, nunca mezclado con otro: toxina Azzalure relaja "
-        "los músculos; ácido hialurónico Teoxane/Vivacy da volumen, "
+        "producto, nunca mezclado con otro: la toxina botulínica "
+        "relaja los músculos; el ácido hialurónico da volumen, "
         "soporte o hidratación; Sculptra y Julaine son "
         "bioestimuladores de colágeno; polinucleótidos regeneran; "
         "Skinbooster hidrata; PRP usa la propia sangre del paciente; "
@@ -5107,6 +5143,24 @@ def _claude_system_prompt(state, text):
         "recoger y derivar al doctor, sin pedir foto ni día. "
         "13) Clínico y 14) pagos/financiación/seña: como ya "
         "estaban, sin modificar.\n"
+        "CORRECCIONES 19/12 NOCHE (Agustin, prevalecen): "
+        "1) Duración del ácido hialurónico: di siempre que dura "
+        "como poco un año, año y medio, sobre todo si preguntan "
+        "específicamente cuánto dura; nunca 9-12 meses ni 'como "
+        "mínimo 12 meses' a secas. 2) Marcas de hialurónico y "
+        "toxina: solo nómbralas si el paciente pregunta la marca "
+        "o qué producto se usa; en explicaciones normales di "
+        "ácido hialurónico o toxina botulínica, sin marca (en "
+        "labios naturales tampoco nombres el producto si no lo "
+        "preguntan). 3) Durabilidad de la toxina: de 3 a 4 meses "
+        "aproximadamente, en algunos casos puede durar 5 meses; "
+        "nunca 4-6 meses. 4) Si preguntas '¿qué es lo que más te "
+        "molesta cuando te miras al espejo?', aclara siempre a "
+        "qué te refieres según el tema en contexto, por ejemplo "
+        "'¿qué es lo que más te molesta cuando te miras al "
+        "espejo con respecto a las arrugas de expresión? Así te "
+        "explico con precisión lo que mejor encaja.' Nunca esa "
+        "pregunta genérica sin referente.\n"
         "FORMATO DE RESPUESTA: devuelve solo el texto de los mensajes, "
         "un mensaje por tema, separados por una línea que sea "
         "exactamente ---MSG---. Nada de explicaciones fuera de los "
@@ -5408,6 +5462,67 @@ def _validate_replies(texts, text, state):
                 continue
             if price_asked and "quieres que te cuente mas" in pn:
                 continue
+            # Corrections 19 Dec 2026 (night): brands only when
+            # asked; hyaluronic lasts at least a year/year and a
+            # half; toxin 3-4 months, sometimes 5; the mirror
+            # question always names what it refers to.
+            if not _asks_brand(norm):
+                part = re.sub(
+                    r"\bRHA 3 de Teoxane\b", "ácido hialurónico",
+                    part, flags=re.I)
+                part = re.sub(
+                    r"\b(?:de las marcas|de la marca)\s+"
+                    r"(?:Teoxane|Vivacy|Azzalure|Galderma)"
+                    r"(?:\s+y\s+(?:Teoxane|Vivacy|Azzalure|Galderma))?",
+                    "", part, flags=re.I)
+                part = re.sub(
+                    r"\b(?:Teoxane|Vivacy|Azzalure|Galderma)\b",
+                    "", part, flags=re.I)
+                part = re.sub(r"\s{2,}", " ", part)
+                part = re.sub(r"\s+([,.;])", r"\1", part)
+            pn = _norm(part)
+            if _contains_any(pn, ("toxina", "botox", "bruxismo")) or \
+                    state.get("topic") in ("botox", "Bruxismo"):
+                part = re.sub(
+                    r"\b4\s*(?:-|a)\s*6 meses\b",
+                    "3 a 4 meses aproximadamente, en algunos casos "
+                    "puede durar 5 meses", part, flags=re.I)
+            if _contains_any(pn, ("hialuronico", "labios", "ojeras",
+                                  "rinomodelacion", "pomulos",
+                                  "menton", "mandibula")) or \
+                    state.get("topic") in ("labios", "Ojeras",
+                                           "Rinomodelación"):
+                part = re.sub(
+                    r"\b9\s*(?:-|a)\s*12 meses\b",
+                    "como poco un año, año y medio", part, flags=re.I)
+                part = re.sub(
+                    r"(?:como\s+)?m[ií]nimo\s+(?:unos\s+)?12 meses",
+                    "como poco un año, año y medio", part, flags=re.I)
+                part = re.sub(
+                    r"\bdura doce meses\b",
+                    "dura como poco un año, año y medio", part,
+                    flags=re.I)
+            pn = _norm(part)
+            if "espejo" in pn and "con respecto" not in pn:
+                ctx = norm + " " + str(state.get("topic") or "")
+                if _contains_any(ctx, ("arruga", "botox", "frente",
+                                       "entrecejo", "patas de gallo")):
+                    ref = "las arrugas de expresión"
+                elif "labio" in ctx:
+                    ref = "tus labios"
+                elif "ojera" in ctx:
+                    ref = "tus ojeras"
+                elif "flacidez" in ctx:
+                    ref = "la flacidez"
+                elif "nariz" in ctx or "rino" in ctx:
+                    ref = "tu nariz"
+                elif _contains_any(ctx, ("piel", "mancha", "poro")):
+                    ref = "tu piel"
+                else:
+                    ref = "lo que quieres mejorar"
+                part = re.sub(r"(espejo)(\s*\?)",
+                              r"\1 con respecto a " + ref + r"\2",
+                              part, count=1, flags=re.I)
             part = re.sub(r"\bmiercoles\b", "miércoles", part,
                           flags=re.I)
             # Max one emoji per message.

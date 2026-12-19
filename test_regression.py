@@ -321,4 +321,41 @@ check("noche prompt duraciones marcas espejo",
       and "3 a 4 meses" in p
       and "con respecto a las arrugas de expresión" in p)
 
+
+# Confirmación cita formato exacto Agustin 19 Dec 2026
+_expected_confirm = """Gracias Agustin por confiar en nosotros. Tu cita es:
+
+martes, 22 de diciembre de 2026 a las 14:30
+
+Cualquier duda o consulta que tengas, no dudes en escribirnos. Para confirmar la cita, se solicita una seña de 30 €. Este importe no supone ningún coste adicional:
+
+• Si vienes a la cita y no te realizas ningún tratamiento, se te devuelven los 30 €.
+
+• Si te realizas el tratamiento, los 30 € se descuentan del importe total.
+
+Link de pago:
+https://buy.stripe.com/fZu4gz1gWVKQ84qqGYgIo00
+
+Una vez realizada la reserva, te pedimos que nos envíes el comprobante de pago. Si no recibimos el pago 48h antes de la cita, la cita se cancela automáticamente.
+
+La clínica está ubicada en:
+Carrer de Saragossa 58, Bajos 3, 08006 Barcelona
+https://maps.app.goo.gl/1r6n1yDg8Jf8Frrt7
+
+Parkings cercanos:
+- Parking Saragossa 71:
+https://maps.app.goo.gl/hAQit1BmDARADJSS8?g_st=ic
+
+- Parking Balmes 401:
+https://maps.app.goo.gl/dZNYAcbTuvTk7i2XA?g_st=ic
+
+- Parking BSM Travessera de Dalt:
+https://maps.app.goo.gl/9b7vqBuQW3UpAx1d7?g_st=ic"""
+check("confirmacion formato exacto 48h nombre capitalizado",
+      bot._confirmation_text("agustin", "2026-12-22", "14:30")
+      == _expected_confirm)
+check("confirmacion validador excepcion 1-6 lineas intacta",
+      bot._validate_replies([_expected_confirm], "confirmo", {})
+      == [_expected_confirm])
+
 sys.exit(1 if fails else 0)

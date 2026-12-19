@@ -1274,39 +1274,46 @@ def _cost_reply(state):
         return RESERVA_REPLY
     return VALORACION_REPLY
 
-# Docfav "Confirmacion de cita" (Notificaciones > Recordatorios,
-# canal Whatsapp Manual), copied verbatim 12 December 2026 - Agustin
-# confirmed this is THE confirmation message: seña 30 EUR with the
-# Stripe payment link, Barcelona address and parkings. {name} is
-# the patient name, {fecha_larga} the appointment day and time.
+# Confirmation message, exact structure Agustin pasted 19 December
+# 2026 so it reads easily: blank line between sections, seña 30 EUR
+# with the Stripe payment link, payment due 48h before the cita,
+# Barcelona address and parkings. {name} is the patient first name
+# (capitalized), {fecha_larga} the appointment day and time.
 DOCFAV_CONFIRM_TEXT = (
-    "Gracias {name} por confiar en nosotros.\n"
-    "Tu cita es:\n\n"
+    "Gracias {name} por confiar en nosotros. Tu cita es:\n\n"
     "{fecha_larga}\n\n"
-    "Cualquier duda o consulta que tengas, no dudes en escribirnos.\n\n"
-    "Para confirmar la cita, se solicita una seña de 30 €.\n\n"
-    "Este importe no supone ningún coste adicional:\n\n"
+    "Cualquier duda o consulta que tengas, no dudes en "
+    "escribirnos. Para confirmar la cita, se solicita una seña "
+    "de 30 €. Este importe no supone ningún coste adicional:\n\n"
     "• Si vienes a la cita y no te realizas ningún tratamiento, "
     "se te devuelven los 30 €.\n\n"
-    "• Si te realizas el tratamiento, los 30 € se descuentan del "
-    "importe total.\n\n"
+    "• Si te realizas el tratamiento, los 30 € se descuentan "
+    "del importe total.\n\n"
     "Link de pago:\n"
     "https://buy.stripe.com/fZu4gz1gWVKQ84qqGYgIo00\n\n"
     "Una vez realizada la reserva, te pedimos que nos envíes el "
-    "comprobante de pago.\n\n"
-    "Si no recibimos el pago 24 h antes de la cita, la cita se "
-    "cancela automáticamente.\n\n"
+    "comprobante de pago. Si no recibimos el pago 48h antes de "
+    "la cita, la cita se cancela automáticamente.\n\n"
     "La clínica está ubicada en:\n"
     "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona\n"
     "https://maps.app.goo.gl/1r6n1yDg8Jf8Frrt7\n\n"
     "Parkings cercanos:\n"
-    "Parking Saragossa 71:\n"
-    "https://maps.app.goo.gl/hAQit1BmDARADJSS8?g_st=ic\n"
-    "Parking Balmes 401:\n"
-    "https://maps.app.goo.gl/dZNYAcbTuvTk7i2XA?g_st=ic\n"
-    "Parking BSM Travessera de Dalt:\n"
+    "- Parking Saragossa 71:\n"
+    "https://maps.app.goo.gl/hAQit1BmDARADJSS8?g_st=ic\n\n"
+    "- Parking Balmes 401:\n"
+    "https://maps.app.goo.gl/dZNYAcbTuvTk7i2XA?g_st=ic\n\n"
+    "- Parking BSM Travessera de Dalt:\n"
     "https://maps.app.goo.gl/9b7vqBuQW3UpAx1d7?g_st=ic"
 )
+
+
+def _confirmation_text(name, day_iso, time_str):
+    """Booking confirmation in Agustin's exact 19 Dec 2026 format,
+    first name capitalized ("agustin" -> "Agustin")."""
+    first = (name or "").strip().split(" ")[0]
+    return DOCFAV_CONFIRM_TEXT.format(
+        name=first.capitalize(),
+        fecha_larga=_format_fecha_larga(day_iso, time_str))
 
 # Investigate-first question for a vague interest in a treatment
 # (Agustin, voice simulation 9 December 2026): never assume the
@@ -2258,9 +2265,7 @@ def _book_appointment(state, sender):
             name = (state.get("patient_name")
                     or state.get("booking_firstname")
                     or (state.get("booking_fullname") or "").split(" ")[0])
-            confirm = DOCFAV_CONFIRM_TEXT.format(
-                name=name or "",
-                fecha_larga=_format_fecha_larga(day_iso, time_str))
+            confirm = _confirmation_text(name, day_iso, time_str)
             state["stage"] = "done"
             state["topic"] = None
             state["booking_for"] = None
@@ -2322,9 +2327,7 @@ def _book_appointment(state, sender):
     name = (state.get("patient_name")
             or state.get("booking_firstname")
             or (state.get("booking_fullname") or "").split(" ")[0])
-    confirm = DOCFAV_CONFIRM_TEXT.format(
-        name=name or "",
-        fecha_larga=_format_fecha_larga(day_iso, time_str))
+    confirm = _confirmation_text(name, day_iso, time_str)
     state["stage"] = "done"
     state["topic"] = None
     state["booking_for"] = None
@@ -5434,6 +5437,13 @@ def _validate_replies(texts, text, state):
             "¿Prefieres por las mañanas o por las tardes? Así")]
     cleaned = []
     for t in texts:
+        # Approved booking confirmation (Agustin, 19 Dec 2026):
+        # exact multi-section format, exempt from the 1-6 lines
+        # rule and from sentence re-joining, which would destroy
+        # its blank lines.
+        if "Tu cita es:" in t and "Link de pago:" in t:
+            cleaned.append(t)
+            continue
         parts = re.split(r"(?<=[.!?])\s+", t)
         keep = []
         for part in parts:

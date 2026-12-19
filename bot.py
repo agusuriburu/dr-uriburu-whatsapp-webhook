@@ -856,7 +856,7 @@ TEAM_HANDOFF_REPLY = (
 
 def _team_handoff_reply(state):
     """Existing-cita handoff (Agustin, 16 December 2026, Chiara
-    case): greet by name and time of day, introduce Rumba once,
+    case): greet by name and time of day, introduce Alba once,
     then pass to the doctor. We ARE the doctor's team - never
     "le pasamos al equipo" as a third party, and never two
     handoff messages in a row."""
@@ -869,7 +869,7 @@ def _team_handoff_reply(state):
     name = (state.get("patient_name") or "").split()
     hello = "Hola %s, qué tal, %s." % (name[0], daypart) if name \
         else "Hola, qué tal, %s." % daypart
-    return (hello + " Soy Rumba, el asistente del doctor. "
+    return (hello + " Soy Alba, la asistente del doctor. "
             + TEAM_HANDOFF_REPLY)
 
 # Agustin, 12 December 2026 (Brenda example): his own answer when a
@@ -1063,7 +1063,7 @@ def _daypart_es():
 
 def _greeting_text(state):
     """Fresh-conversation greeting (Agustin, 16 December 2026):
-    "Hola, que tal? Buenas tardes. Un gusto, soy Rumba, el
+    "Hola, que tal? Buenas tardes. Un gusto, soy Alba, la
     asistente del doctor. En que te puedo ayudar hoy?" Known
     patient greeted by first name, never as a stranger, never a
     bare "en que te puedo ayudar" without greeting/introduction."""
@@ -1071,7 +1071,7 @@ def _greeting_text(state):
     hello = ("Hola %s, ¿qué tal? " % name.strip().split()[0].capitalize()
              if name else "Hola, ¿qué tal? ")
     return (hello + _daypart_es().capitalize() +
-            ". Un gusto, soy Rumba, el asistente del doctor. "
+            ". Un gusto, soy Alba, la asistente del doctor. "
             "¿En qué te puedo ayudar hoy?")
 
 
@@ -1272,7 +1272,7 @@ def _get_state(sender):
     """State for a sender; fresh when never seen or after 24h idle.
 
     A fresh state means greeted=False: the next reply introduces
-    Rumba once. That is the ONLY re-introduction allowed.
+    Alba once. That is the ONLY re-introduction allowed.
     """
     with _lock:
         state = _states.get(sender)
@@ -1345,7 +1345,7 @@ def _history_context(state):
             if "la valoracion es gratuita" in norm or \
                     "prefieres por las mananas o por las tardes" in norm:
                 valoracion_offered = True
-            if norm.startswith("hola") and "soy rumba" in norm:
+            if norm.startswith("hola") and ("soy alba" in norm or "soy rumba" in norm):
                 greeted = True
     return {"topics": topics, "zones_asked": zones_asked,
             "valoracion_offered": valoracion_offered, "greeted": greeted}
@@ -4225,7 +4225,7 @@ def _claude_system_prompt(state, text):
     for entry in history[-20:]:
         if not isinstance(entry, dict):
             continue
-        role = "Paciente" if entry.get("role") == "patient" else "Rumba"
+        role = "Paciente" if entry.get("role") == "patient" else "Alba"
         lines.append("%s: %s" % (role, entry.get("text") or ""))
     transcript = "\n".join(lines) if lines else "(conversación nueva)"
     if state.get("is_patient"):
@@ -4258,7 +4258,7 @@ def _claude_system_prompt(state, text):
                        "comprobar): trátala/o como persona nueva.")
     greeted = bool(state.get("greeted"))
     return (
-        "Eres Rumba, el asistente virtual del doctor de la clínica "
+        "Eres Alba, la asistente virtual del doctor de la clínica "
         "Dr. Uriburu. Respondes por WhatsApp a pacientes, en español "
         "de España, con trato de 'tú', cálido y profesional, como una "
         "persona del equipo, nunca como un robot. NUNCA digas que eres "
@@ -4386,7 +4386,7 @@ def _claude_system_prompt(state, text):
         "tratamiento el mismo día, o cualquier duda sobre su visita "
         "ya programada - NUNCA le preguntes mañana o tarde ni "
         "inicies una reserva nueva. Saluda por su nombre según la "
-        "hora (buenos días o buenas tardes), preséntate como Rumba "
+        "hora (buenos días o buenas tardes), preséntate como Alba "
         "una sola vez y responde: Ya mismo le pasamos la "
         "conversación al doctor para que lo revise y te confirme. "
         "Nosotros somos el equipo del doctor: nunca digas le "
@@ -4461,7 +4461,25 @@ def _claude_system_prompt(state, text):
         "recomendación parte de lo que ya tiene bien y solo lo sutil "
         "que falta, aclarando qué no cambiaría; fecha que propone el "
         "paciente se reconoce y se ofrece ese día si le parece bien, "
-        "sin reabrir el calendario.\n"
+        "sin reabrir el calendario. 11) Instagram ampliado (últimas "
+        "100 conversaciones, 19 de diciembre de 2026; solo pacientes, "
+        "personales excluidas; precios, direcciones y duraciones de "
+        "ahí son viejos, nunca usarlos): disculpa corta si hubo "
+        "demora; deseo contextual de buen día/semana; explicación "
+        "estándar reutilizada por tratamiento en el orden pedido; "
+        "ojeras se ramifica por causa (hueco, pigmentación o bolsas); "
+        "bruxismo beneficio estético secundario según anatomía, salud "
+        "primero; producto previo que se fue rápido: valida, "
+        "investiga qué y cuánto le pusieron sin criticar a otro "
+        "profesional, explica densidad y deriva a verlo en persona; "
+        "hinchazón o sesiones: primera sesión más revisión/retoque "
+        "15/20 días según objetivo y capacidad del labio, empatía y "
+        "adaptación sin presión; objeción de precio: sin descuento, "
+        "cierre corto dejando puerta abierta; elogio: agradece y "
+        "filosofía de resultado acorde a cada rostro y saber decir "
+        "no, sin vender encima; espeja el idioma del paciente. "
+        "Cierres cortos tipo 'Vale perfecto', 'Apuntado', 'más que "
+        "bienvenida', 'cualquier duda me escribes'.\n"
         "CONTEXTUALIZACIÓN OBLIGATORIA (Agustin, 14 de diciembre "
         "de 2026, caso Brenda): antes de responder, el sistema ya "
         "verificó en Docfav si es paciente y si YA TIENE CITA. Todo "
@@ -4584,7 +4602,7 @@ def _claude_parse(raw_text):
     # anyway, strip its introduction from the first message.
     if messages:
         first = re.sub(
-            r"^hola[^.!\n]*soy rumba[^.!\n]*\.\s*",
+            r"^hola[^.!\n]*soy (?:alba|rumba)[^.!\n]*\.\s*",
             "", messages[0], flags=re.IGNORECASE)
         messages[0] = first.strip() or messages[0]
     return messages[:6], None
@@ -4813,7 +4831,7 @@ def _validate_replies(texts, text, state):
             if info_intent and ("mananas o por las tardes" in pn or
                                 "busco un hueco" in pn):
                 continue
-            if ongoing and "soy rumba" in pn:
+            if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
             if "dejemos reservado" in pn:
                 continue

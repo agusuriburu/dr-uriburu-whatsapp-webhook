@@ -71,6 +71,17 @@ check("sin doble pregunta mananas",
 check("saludo completo", "Un gusto, soy Alba, la asistente del doctor" in bot._greeting_text({}) and "Rumba" not in bot._greeting_text({})
       and any(d in bot._greeting_text({}).lower()
               for d in ("buenos días", "buenas tardes", "buenas noches")))
+# Saludo segun hora Madrid (Agustin, 20 dic 2026, caso 01:35)
+for _h, _exp in [(0,"buenas noches"),(1,"buenas noches"),(5,"buenas noches"),
+                 (6,"buenos días"),(13,"buenos días"),(14,"buenas tardes"),
+                 (20,"buenas tardes"),(21,"buenas noches"),(23,"buenas noches")]:
+    check("daypart %dh" % _h, bot._daypart_es(_h) == _exp)
+_r, _st = bot._wrap(["¿En qué te puedo ayudar?"], {})
+_out = bot._validate_replies(_r, "Hola", _st)
+check("fresco conserva Alba", "soy Alba, la asistente del doctor" in _out[0])
+check("validador corrige daypart",
+      bot._daypart_es() in bot._validate_replies(
+          ["Buenos días. Buenas tardes. Buenas noches."], "Hola", {})[0].lower())
 check("chiara handoff unico",
       bot._team_handoff_reply({"patient_name": "Chiara",
                                "is_patient": True}).count("doctor") >= 1
@@ -351,12 +362,27 @@ https://maps.app.goo.gl/dZNYAcbTuvTk7i2XA?g_st=ic
 
 - Parking BSM Travessera de Dalt:
 https://maps.app.goo.gl/9b7vqBuQW3UpAx1d7?g_st=ic"""
-check("confirmacion formato exacto 48h nombre capitalizado",
+check("confirmacion formato exacto frase 48h",
       bot._confirmation_text("agustin", "2026-12-22", "14:30")
-      == _expected_confirm)
+      == _expected_confirm
+      and "Si no recibimos el pago 48h antes de la cita, la cita "
+          "se cancela automáticamente." in _expected_confirm)
 check("confirmacion validador excepcion 1-6 lineas intacta",
       bot._validate_replies([_expected_confirm], "confirmo", {})
       == [_expected_confirm])
+check("validador no quita frase 48h confirmacion",
+      bot._validate_replies([_expected_confirm], "confirmo", {})
+      == [_expected_confirm])
+check("validador no quita frase cancelacion seña",
+      "cancela automáticamente" in bot._validate_replies(
+          ["Te pedimos abonar la seña. Si no recibimos el pago 48h "
+           "antes de la cita, la cita se cancela automáticamente."],
+          "cuanto es la seña", {})[0])
+check("prompt frase 48h solo mensaje sin cancelacion interna",
+      "ninguna cita se cancela por falta de pago" in
+      bot._claude_system_prompt({}, "hola")
+      and "NUNCA digas que la cita se cancela" not in
+      bot._claude_system_prompt({}, "hola"))
 
 # Eventos estructurados para Agustin (19 Dec 2026): sin envio directo
 # desde la clinica; pending-approvals + cron al chat WhatsApp con Rumba.

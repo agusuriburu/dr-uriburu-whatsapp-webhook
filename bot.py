@@ -984,10 +984,7 @@ def _team_handoff_reply(state):
     handoff messages in a row."""
     if state.get("greeted"):
         return TEAM_HANDOFF_REPLY
-    from zoneinfo import ZoneInfo
-    hour = datetime.now(ZoneInfo("Europe/Madrid")).hour
-    daypart = ("buenos días" if hour < 14 else
-               "buenas tardes" if hour < 21 else "buenas noches")
+    daypart = _daypart_es()
     name = (state.get("patient_name") or "").split()
     hello = "Hola %s, qué tal, %s." % (name[0].capitalize(), daypart) if name \
         else "Hola, qué tal, %s." % daypart
@@ -1179,11 +1176,28 @@ _APPROVAL_WORDS = (
 #   permanently in learned-answers.json and reused next time.
 # ---------------------------------------------------------------------------
 
-def _daypart_es():
-    from zoneinfo import ZoneInfo
-    hour = datetime.now(ZoneInfo("Europe/Madrid")).hour
-    return ("buenos días" if hour < 14 else
-            "buenas tardes" if hour < 21 else "buenas noches")
+def _daypart_es(hour=None):
+    """Madrid daypart (Agustin, 20 Dec 2026): buenos dias
+    06:00-13:59, buenas tardes 14:00-20:59, buenas noches
+    21:00-05:59 (night and early morning included)."""
+    if hour is None:
+        from zoneinfo import ZoneInfo
+        hour = datetime.now(ZoneInfo("Europe/Madrid")).hour
+    if 6 <= hour < 14:
+        return "buenos días"
+    if 14 <= hour < 21:
+        return "buenas tardes"
+    return "buenas noches"
+
+
+def _fix_daypart(text):
+    """Correct any wrong daypart greeting before sending."""
+    correct = _daypart_es()
+    def _sub(m):
+        word = m.group(0)
+        return correct.capitalize() if word[0].isupper() else correct
+    return re.sub(r"buenos días|buenas tardes|buenas noches",
+                  _sub, text, flags=re.I)
 
 
 def _greeting_text(state):
@@ -1276,8 +1290,10 @@ def _cost_reply(state):
 
 # Confirmation message, exact structure Agustin pasted 19 December
 # 2026 so it reads easily: blank line between sections, seña 30 EUR
-# with the Stripe payment link, payment due 48h before the cita,
-# Barcelona address and parkings. {name} is the patient first name
+# with the Stripe payment link, Barcelona address and parkings.
+# The 48h sentence is only a message asking them to pay
+# (Agustin clarified 19 December 2026): internally no process
+# cancels a cita for non-payment. {name} is the patient first name
 # (capitalized), {fecha_larga} the appointment day and time.
 DOCFAV_CONFIRM_TEXT = (
     "Gracias {name} por confiar en nosotros. Tu cita es:\n\n"
@@ -4179,6 +4195,7 @@ def _wrap(replies, state):
     if not state.get("greeted"):
         state = dict(state)
         state["greeted"] = True
+        state["_greeting_just_added"] = True
         greet = _greeting_text(state)
         if replies and replies[0] in (GREETING_TEXT, greet):
             return replies, state
@@ -5070,7 +5087,10 @@ def _claude_system_prompt(state, text):
         "no te realizas nada, o se descuentan del tratamiento en el "
         "caso de realizarlo. NUNCA presentes los 30 € como el precio "
         "de la valoración: la valoración es gratuita, los 30 € son "
-        "solo la reserva. No la ofrezcas en el primer mensaje. Cuando "
+        "solo la reserva. La frase de la confirmación sobre el pago "
+        "48h antes es solo un mensaje para que abonen; internamente "
+        "ninguna cita se cancela por falta de pago. No la ofrezcas "
+        "en el primer mensaje. Cuando "
         "el paciente muestra interés en reservar, pregunta primero "
         "\"¿Prefieres por las mañanas o por las tardes?\" y solo "
         "después el día. NUNCA inventes un día ni una hora ni "
@@ -5114,7 +5134,7 @@ def _claude_system_prompt(state, text):
         "tratamiento el mismo día, o cualquier duda sobre su visita "
         "ya programada - NUNCA le preguntes mañana o tarde ni "
         "inicies una reserva nueva. Saluda por su nombre según la "
-        "hora (buenos días o buenas tardes), preséntate como Alba "
+        "hora de Madrid (buenos días 06-14, buenas tardes 14-21, buenas noches 21-06), preséntate como Alba "
         "una sola vez y responde: Ya mismo le pasamos la "
         "conversación al doctor para que lo revise y te confirme. "
         "Nosotros somos el equipo del doctor: nunca digas le "
@@ -5435,6 +5455,10 @@ def _claude_parse(raw_text):
             r"^(?:hola|buenos días|buenas tardes|buenas noches)"
             r"[^.!\n]*soy (?:alba|rumba)[^.!\n]*\.\s*",
             "", messages[0], flags=re.IGNORECASE)
+        first = re.sub(
+            r"^(?:hola[^.!\n]*[.!]\s*)?"
+            r"(?:buenos días|buenas tardes|buenas noches)[.!]\s*",
+            "", first, flags=re.IGNORECASE)
         messages[0] = first.strip() or messages[0]
     return messages[:10], None
 
@@ -5663,7 +5687,12 @@ def _validate_replies(texts, text, state):
                                  "quiero cita", "quiero una cita",
                                  "reservar", "agendar"))
     price_asked = _wants_price_or_more_info(norm)
-    ongoing = bool(state.get("history") or state.get("greeted"))
+    # _wrap marks a greeting it just added for a FRESH
+    # conversation; that introduction must survive. Only an
+    # already-ongoing conversation blocks re-introduction.
+    just_greeted = bool(state.pop("_greeting_just_added", False))
+    ongoing = bool(state.get("history")) or (
+        bool(state.get("greeted")) and not just_greeted)
     # Never ask mornings/afternoons twice in one batch (Agustin
     # test 16 Dec 2026): drop the generic duplicate when another
     # message already asks it in context.
@@ -5772,6 +5801,7 @@ def _validate_replies(texts, text, state):
                               part, count=1, flags=re.I)
             part = re.sub(r"\bmiercoles\b", "miércoles", part,
                           flags=re.I)
+            part = _fix_daypart(part)
             # Max one emoji per message.
             seen_emoji = [0]
             def _one_emoji(m):

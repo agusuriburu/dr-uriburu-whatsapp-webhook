@@ -604,9 +604,17 @@ out = bot._validate_replies(
      "recomendamos acudir a una cita presencial para hacer la "
      "valoración, que es gratuita y dura unos 30 minutos."],
     "Hola, quiero informacion del bruxismo y el precio", dict(_bx))
-check("bruxismo solo primer mensaje sin valoracion",
-      len(out) == 1 and "350" in out[0]
+check("bruxismo solo primer mensaje sin valoracion precio 340",
+      len(out) == 1 and "340 €" in out[0] and "350" not in out[0]
       and "valoración" not in out[0])
+r, _ = gen("Hola, cuanto cuesta el bruxismo?")
+check("bruxismo precio 340 script",
+      "340 €" in " ".join(r) and "350" not in " ".join(r))
+_pr = bot._claude_system_prompt(dict(_bx), "bruxismo")
+check("prompt bruxismo 340 trapecios hiperhidrosis 350",
+      "Bruxismo (maseteros): 340 €" in _pr
+      and "Trapecios/cervical: 350 €" in _pr
+      and "Hiperhidrosis: 350 €" in _pr)
 out = bot._validate_replies(
     ["¿Prefieres por las mañanas o por las tardes? Así te busco "
      "un hueco libre."],

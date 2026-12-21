@@ -684,7 +684,7 @@ SERVICES = [
             "complemento."
         ),
         "price": (
-            "El bruxismo cuesta 350 € e incluye una revisión a los "
+            "El bruxismo cuesta 340 € e incluye una revisión a los "
             "15-20 días. Suele durar de 3 a 4 meses aproximadamente, "
             "en algunos casos puede durar 5 meses."
         ),
@@ -5024,7 +5024,7 @@ PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
   meses aproximadamente, en algunos casos puede durar 5 meses,
   efecto visible 3-7 días, máximo a los 15 días, revisión 15-20 días
   con retoque sin coste. Sesión 15-20 min.
-- Bruxismo (maseteros): 350 €. Trapecios/cervical: 350 € (1 vial),
+- Bruxismo (maseteros): 340 €. Trapecios/cervical: 350 € (1 vial),
   600 € (2 viales). Hiperhidrosis: 350 €/vial. Sonrisa gingival: con
   toxina precio de 1 zona; con labios 290 €; combinado 290 € + 100 €.
 - Labios (ácido hialurónico): 290 €,
@@ -5197,7 +5197,7 @@ def _claude_system_prompt(state, text):
         "siempre recomendamos acudir a una cita presencial para "
         "realizar la valoración (Agustin, 15 de diciembre de "
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, lo pienso, te aviso, luego te escribo), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado. Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
-        "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica.\n"
+        "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 340 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "
         "responde a TODOS, cada uno en su propio mensaje, en el orden "
@@ -5885,6 +5885,12 @@ def _validate_replies(texts, text, state):
                     or ("valoracion" in pn and "gratuita" in pn
                         and "30 minutos" in pn)):
                 continue
+            # Precio bruxismo 340 (Agustin, 21 dic 2026): corregir
+            # 350 heredado solo en contexto bruxismo/maseteros;
+            # trapecios/cervical e hiperhidrosis siguen 350.
+            if _bruxismo_ctx and "350" in part and not _contains_any(
+                    pn, ("trapecio", "cervical", "hiperhidrosis")):
+                part = re.sub(r"\b350\s*€", "340 €", part)
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
             if _contains_any(pn, ("dejemos reservado", "lo dejamos reservado",

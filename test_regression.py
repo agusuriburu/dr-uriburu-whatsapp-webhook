@@ -165,7 +165,7 @@ check("Chiara nombre capitalizado Alba", "Hola Chiara" in r[0] and "Soy Alba, la
 r,st=bot._booking_intent(bot._norm("Puedo la próxima semana lunes martes o miércoles por las tardes"),{},"Puedo la próxima semana lunes martes o miércoles por las tardes",[],sender="34600000000")
 check("patron solo ofrece horas", r is not None and "tengo hueco" in r and "¿Qué día" not in r)
 r,st=bot._booking_intent(bot._norm("Quiero cita, dime próxima cita disponible"),{},"Quiero cita, dime próxima cita disponible",[],sender="34600000000")
-check("proxima disponible huecos reales", r is not None and "hueco" in r and "mañanas o por las tardes" not in r)
+check("proxima disponible huecos reales", r is not None and ("tengo hueco" in r or "Lo más cercano que hay" in r) and "mañanas o por las tardes" not in r)
 check("delay ~1 minuto total", bot._batch_wait_seconds()==55.0 and all(0 <= bot._human_delay_seconds() <= 5 for _ in range(20)) and 55 <= bot._batch_wait_seconds()+bot._human_delay_seconds() <= 60)
 check("urgencia no espera minuto", bot._is_urgent_text("Tengo la piel blanca y me duele mucho") and bot._is_urgent_text("Se me puso el mentón verde/morado") and not bot._is_urgent_text("Hola, quiero información de labios") and not bot._is_urgent_text("¿Cuánto duran los posibles moretones?"))
 p=bot._claude_system_prompt({},"hola")
@@ -239,6 +239,40 @@ r,st=gen("Me hice los labios hace una semana y siguen hinchados")
 check("decision3 hinchazon semana urgente", r==[bot.URGENT_REPLY])
 check("decision4 alarma deriva doctor llama",
       "doctor" in bot.URGENT_REPLY and "684 73 33 62" in bot.URGENT_REPLY)
+# Janis 21 Dec 2026: "me puse" contenia "pus" y disparo la
+# urgencia post tratamiento. Tratamiento pasado sin sintomas no
+# es urgencia; sabados no, martes a viernes, producto que bajo
+# se ve con el doctor. Pus de verdad sigue siendo alarma.
+janis = ("Hola Doctor, quería saber si los sábados atendéis y de "
+         "ser así, si pudiera agendar cita porque ahora mismo "
+         "entre semana me es imposible ir a BCN; en marzo me "
+         "puse un poquito de ácido hialurónico en los labios y "
+         "quisiera ahora que se ha perdido un poco, retocar y "
+         "poner otro poquito más. Gracias!")
+r, st = gen(janis)
+check("janis no urgencia sabados martes a viernes",
+      r != [bot.URGENT_REPLY]
+      and "no estamos atendiendo los sábados" in r[0]
+      and "martes a viernes" in r[0]
+      and "bajó el producto" in r[0]
+      and "verlo con el doctor" in r[0]
+      and "mañanas o por las tardes" not in r[0]
+      and not st.get("takeover_until"))
+r, st, engine = bot.generate_replies_claude(
+    janis, {}, sender=None)
+check("janis claude no escalacion",
+      engine != "script-escalation"
+      and "martes a viernes" in r[0])
+check("janis no espera como urgencia",
+      not bot._is_urgent_text(janis)
+      and not bot._is_urgent_text(
+          "Me puse botox el año pasado y quiero información"))
+r, _ = gen("Tengo pus en el labio")
+check("pus de verdad sigue alarma", r == [bot.URGENT_REPLY]
+      and bot._is_urgent_text("Me sale pus de la zona"))
+check("prompt horario martes a viernes sin sabados",
+      "martes a viernes" in p
+      and "no estamos atendiendo los sábados" in p)
 check("decision5 validador no equipo",
       bot._validate_replies(["Se lo paso al equipo."],"hola",{})==[])
 check("decision6 Alba asistente del doctor",

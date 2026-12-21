@@ -900,7 +900,7 @@ def _mild_swelling_reply(norm, state, sender, text):
             "dolor", "duele", "piel blanca", "piel palida",
             "piel moteada", "piel violacea", "piel grisacea",
             "piel grisea", "piel fria", "zona fria", "fiebre",
-            "pus", "calor", "enrojecimiento", "ampollas", "costras",
+            "calor", "enrojecimiento", "ampollas", "costras",
             "vision", "respirar", "tragar", "garganta", "lengua",
             "ronchas", "crece", "aumenta", "empeora", "peor",
             "intenso", "repentino", "me asusta", "sangra",
@@ -1041,6 +1041,59 @@ def _norm(text):
 
 def _contains_any(norm, keywords):
     return any(k in norm for k in keywords)
+
+
+def _alarm_match(norm):
+    """Alarm sign present as whole words, never as a substring.
+
+    Janis case (Agustin, 21 December 2026): "en marzo me puse un
+    poquito de acido hialuronico en los labios y quisiera...
+    retocar" matched the alarm keyword "pus" inside "puse" and
+    was sent the post-treatment urgency reply. A past treatment
+    mentioned without symptoms is information/booking, not
+    urgency. Alarm phrases therefore match on word boundaries
+    (allowing a plural s/es), so "tengo pus" still alarms and
+    "me puse / me pusieron" never does by itself.
+    """
+    for keyword in ALARM_KEYWORDS:
+        if re.search(r"\b" + re.escape(keyword) + r"(?:e?s)?\b",
+                     norm):
+            return True
+    return False
+
+
+def _saturday_hours_reply(norm):
+    """Saturday-opening question (Janis case, 21 December 2026).
+
+    Agustin's concept, not verbatim: for now the clinic does not
+    attend on Saturdays, it opens Tuesday to Friday; whether a
+    past product has gone down is something to see with the
+    doctor. Never answer this with the mornings/afternoons
+    booking question, least of all when she already said
+    weekdays are impossible for her.
+    """
+    if "sabado" not in norm:
+        return None
+    if not _contains_any(norm, (
+            "atendeis", "atienden", "atendes", "atiendes", "abren",
+            "abris", "abierto", "hay atencion", "se atiende",
+            "puedo ir", "podria ir", "agendar", "cita", "turno",
+            "solo puedo", "solamente puedo", "unicamente puedo")):
+        return None
+    reply = ("Por el momento no estamos atendiendo los sábados, "
+             "la clínica abre de martes a viernes.")
+    past_product = _contains_any(norm, (
+        "se ha perdido", "se me fue", "bajo el producto",
+        "se bajo", "retocar", "retoque", "poner otro",
+        "poner un poco mas", "me puse", "me pusieron",
+        "me hice", "me realice"))
+    if past_product:
+        reply += (" Con respecto a si bajó el producto, "
+                  "deberíamos verlo con el doctor.")
+    if "imposible" not in norm:
+        reply += (" ¿Algún día de martes a viernes te podría "
+                  "venir bien?")
+    return [reply]
 
 
 def _find_service(norm):
@@ -4493,7 +4546,7 @@ def generate_replies(text, state=None, sender=None):
     mild = _mild_swelling_reply(norm, state, sender, text)
     if mild:
         return mild
-    if _contains_any(norm, ALARM_KEYWORDS):
+    if _alarm_match(norm):
         if sender:
             _queue_unknown(sender, "REVISAR URGENTE: " + text)
         return [URGENT_REPLY], dict(
@@ -4520,6 +4573,9 @@ def generate_replies(text, state=None, sender=None):
         if sender:
             _queue_unknown(sender, "REVISAR derivacion: " + text)
         return _wrap([HUMAN_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
+    saturday = _saturday_hours_reply(norm)
+    if saturday:
+        return _wrap(saturday, state)
     appt_info = _appointment_info_reply(norm, state, sender)
     if appt_info:
         return _wrap([appt_info[0]], appt_info[1])
@@ -5090,7 +5146,20 @@ def _claude_system_prompt(state, text):
         "solo la reserva. La frase de la confirmación sobre el pago "
         "48h antes es solo un mensaje para que abonen; internamente "
         "ninguna cita se cancela por falta de pago. No la ofrezcas "
-        "en el primer mensaje. Cuando "
+        "en el primer mensaje.\n"
+        "- Horario de atención (Agustin, 21 de diciembre de 2026, "
+        "caso Janis): la clínica abre de martes a viernes; por el "
+        "momento no estamos atendiendo los sábados. Si preguntan "
+        "por sábados, dilo así con naturalidad, sin ofrecer huecos "
+        "de sábado y sin preguntar mañanas o tardes como si "
+        "pudiera venir entre semana cuando ya dijo que no puede. "
+        "Un tratamiento pasado mencionado sin síntomas (por "
+        "ejemplo, hialurónico en labios en marzo que bajó y "
+        "quiere retocar) NO es urgencia post tratamiento: es "
+        "información o cita, y si bajó el producto eso "
+        "deberíamos verlo con el doctor. Solo hay urgencia si "
+        "reporta síntomas o un efecto adverso presente. "
+        "Cuando "
         "el paciente muestra interés en reservar, pregunta primero "
         "\"¿Prefieres por las mañanas o por las tardes?\" y solo "
         "después el día. NUNCA inventes un día ni una hora ni "
@@ -5542,7 +5611,7 @@ def generate_replies_claude(text, state=None, sender=None):
     mild = _mild_swelling_reply(norm, state, sender, text)
     if mild:
         return mild + ("script-escalation",)
-    if _contains_any(norm, ALARM_KEYWORDS):
+    if _alarm_match(norm):
         if sender:
             _queue_unknown(sender, "REVISAR URGENTE: " + text)
         return [URGENT_REPLY], dict(
@@ -5573,6 +5642,9 @@ def generate_replies_claude(text, state=None, sender=None):
             _queue_unknown(sender, "REVISAR derivacion: " + text)
         return _wrap([HUMAN_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
+    saturday = _saturday_hours_reply(norm)
+    if saturday:
+        return _wrap(saturday, state) + ("script-learned",)
     appt_info = _appointment_info_reply(norm, state, sender)
     if appt_info:
         return _wrap([appt_info[0]], appt_info[1]) + ("script-learned",)
@@ -6288,7 +6360,7 @@ def _is_urgent_text(text):
     if _contains_any(norm, ("cuanto duran", "posibles moretones",
                             "pueden salir", "es normal que salgan")):
         return False
-    return _contains_any(norm, ALARM_KEYWORDS) or _contains_any(
+    return _alarm_match(norm) or _contains_any(
         norm, ADVERSE_EFFECT_KEYWORDS)
 
 

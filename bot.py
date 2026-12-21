@@ -4266,7 +4266,7 @@ def _postpone_or_comparing_reply(norm, state):
     """Cierre/postergacion y comparando precios (Agustin, 21 dic
     2026, bruxismo +34664159465): tras info/precio la paciente dijo
     "Gracias / Me pongo en contacto mañana" y Alba empujo
-    mañanas/tardes ("queda como necesitado"); luego "Me va bien por
+    mañanas/tardes ("queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos)"); luego "Me va bien por
     la tarde pero estoy mirando precios tambien" y Alba solto la
     seña de 30 EUR sin que la pidiera. Regla general: postergar =
     acuse breve, sin pregunta de franja ni huecos. Comparando
@@ -4274,12 +4274,11 @@ def _postpone_or_comparing_reply(norm, state):
     reserva; la seña solo si pregunta coste de valoracion/reserva
     o ya esta cerrando cita. Una pregunta real en el mismo mensaje
     (cuanto/que precio/?) no se secuestra: se responde eso."""
-    if _contains_any(norm, ("cuanto cuesta", "cuanto vale",
+    _price_q = _contains_any(norm, ("cuanto cuesta", "cuanto vale",
                             "cuanto sale", "que precio",
                             "cuanto es", "tiene coste",
                             "cuesta la valoracion",
-                            "precio de la valoracion")):
-        return None
+                            "precio de la valoracion"))
     comparing = _contains_any(norm, (
         "mirando precios", "comparando precios", "viendo precios",
         "mirando precio", "comparando precio", "viendo precio",
@@ -4299,9 +4298,35 @@ def _postpone_or_comparing_reply(norm, state):
         "te confirmo manana", "te confirmo luego",
         "luego te escribo", "despues te escribo",
         "mas adelante te escribo", "en unos dias te escribo",
-        "me pongo en contacto", "ya me pongo en contacto"))
+        "me pongo en contacto", "ya me pongo en contacto",
+        # Sandra Vibet, 21 dic 2026 22:19: batch "primera vez,
+        # tengo 48 años / Disculpe las horas. Mañana recontacto. /
+        # Buenas noches." y Alba empujo mañanas/tardes. El cierre
+        # final del batch manda sobre respuestas anteriores.
+        "recontacto", "manana recontacto", "manana contacto",
+        "manana escribo", "manana hablamos", "hablamos manana",
+        "te contacto manana", "disculpe las horas",
+        "disculpa las horas", "perdon las horas",
+        "perdona las horas", "manana te contacto",
+        "manana me pongo en contacto"))
     if not comparing and not postpone:
         return None
+    if _price_q and not postpone:
+        return None
+    if _price_q and postpone:
+        # Cierre final manda: solo si la postergacion viene despues
+        # de la pregunta de precio en el batch; si pregunta despues
+        # de postergar, se responde la pregunta.
+        _pq = max(norm.rfind(x) for x in (
+            "cuanto cuesta", "cuanto vale", "cuanto sale",
+            "que precio", "cuanto es", "tiene coste",
+            "cuesta la valoracion", "precio de la valoracion"))
+        _pp = max((norm.rfind(x) for x in (
+            "recontacto", "manana", "te aviso", "lo pienso",
+            "me lo pienso", "lo consulto", "te escribo",
+            "me pongo en contacto", "buenas noches")), default=-1)
+        if _pp < _pq:
+            return None
     # Explicit booking in same breath wins ("te aviso" alone in a
     # booking confirmation context is handled by booking stages
     # with slots/name already chosen).
@@ -4318,6 +4343,9 @@ def _postpone_or_comparing_reply(norm, state):
         return ("Perfecto, tómate tu tiempo. Cuando quieras, la "
                 "valoración con el doctor es gratuita y ahí te "
                 "explica todo con calma.", new_state)
+    if "buenas noches" in norm:
+        return ("Perfecto, sin problema. Buenas noches, cuando "
+                "quieras me escribes y lo vemos.", new_state)
     return ("Perfecto, sin problema. Cuando quieras me escribes "
             "y lo vemos.", new_state)
 
@@ -5196,7 +5224,7 @@ def _claude_system_prompt(state, text):
         "caso la zona a tratar la definiría con el doctor, y "
         "siempre recomendamos acudir a una cita presencial para "
         "realizar la valoración (Agustin, 15 de diciembre de "
-        "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, lo pienso, te aviso, luego te escribo), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado. Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
+        "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, lo pienso, te aviso, luego te escribo), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 340 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "

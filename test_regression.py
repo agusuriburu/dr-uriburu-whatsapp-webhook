@@ -627,4 +627,32 @@ check("prompt posterga/compara/bruxismo",
       and "para bruxismo no aplica" in bot._claude_system_prompt(
           dict(_bx), "bruxismo"))
 
+# Sandra Vibet 21 dic 2026 22:19: cierre final del batch manda
+_sv = {"greeted": True, "topic": "armonizacion", "stage": "asked",
+       "history": ["x"]}
+r, st = bot.generate_replies(
+    "primera vez, tengo 48 años\nDisculpe las horas. Mañana "
+    "recontacto.\nBuenas noches.", dict(_sv), sender="34600000001")
+check("Sandra recontacto buenas noches sin franja",
+      len(r) == 1 and "Buenas noches" in r[0]
+      and "mañanas" not in r[0] and "hueco" not in r[0]
+      and "?" not in r[0] and st.get("stage") == "done")
+for _t in ("Mañana recontacto", "Recontacto mañana",
+           "Disculpe las horas, mañana contacto",
+           "Mañana hablamos, buenas noches",
+           "Te contacto mañana", "Mañana escribo",
+           "primera vez\nMañana hablamos"):
+    r, st = bot.generate_replies(_t, dict(_sv), sender="34600000002")
+    check("recontacto variante: " + _t.replace("\n", " / "),
+          len(r) == 1 and "mañanas" not in r[0]
+          and "hueco" not in r[0] and "?" not in r[0])
+out = bot._validate_replies(
+    ["¿Prefieres por las mañanas o por las tardes? Así te busco "
+     "un hueco libre."],
+    "primera vez, tengo 48 años\nDisculpe las horas. Mañana "
+    "recontacto.\nBuenas noches.", dict(_sv))
+check("validador Sandra acuse buenas noches",
+      len(out) == 1 and "Buenas noches" in out[0]
+      and "mañanas" not in out[0])
+
 sys.exit(1 if fails else 0)

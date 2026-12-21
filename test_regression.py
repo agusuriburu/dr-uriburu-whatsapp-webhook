@@ -604,17 +604,22 @@ out = bot._validate_replies(
      "recomendamos acudir a una cita presencial para hacer la "
      "valoración, que es gratuita y dura unos 30 minutos."],
     "Hola, quiero informacion del bruxismo y el precio", dict(_bx))
-check("bruxismo solo primer mensaje sin valoracion precio 340",
-      len(out) == 1 and "340 €" in out[0] and "350" not in out[0]
+check("bruxismo solo primer mensaje sin valoracion precio 320",
+      len(out) == 1 and "320 €" in out[0] and "350" not in out[0] and "340" not in out[0]
       and "valoración" not in out[0])
 r, _ = gen("Hola, cuanto cuesta el bruxismo?")
-check("bruxismo precio 340 script",
-      "340 €" in " ".join(r) and "350" not in " ".join(r))
+check("bruxismo precio 320 script",
+      "320 €" in " ".join(r) and "350" not in " ".join(r) and "340" not in " ".join(r))
 _pr = bot._claude_system_prompt(dict(_bx), "bruxismo")
-check("prompt bruxismo 340 trapecios hiperhidrosis 350",
-      "Bruxismo (maseteros): 340 €" in _pr
+check("prompt bruxismo 320 trapecios hiperhidrosis 350",
+      "Bruxismo (maseteros): 320 €" in _pr
       and "Trapecios/cervical: 350 €" in _pr
       and "Hiperhidrosis: 350 €" in _pr)
+out = bot._validate_replies(
+    ["Para el bruxismo el precio es de 340 €."],
+    "Hola, quiero informacion del bruxismo y el precio", dict(_bx))
+check("validador bruxismo 340 heredado a 320",
+      len(out) == 1 and "320 €" in out[0] and "340" not in out[0])
 out = bot._validate_replies(
     ["¿Prefieres por las mañanas o por las tardes? Así te busco "
      "un hueco libre."],
@@ -654,5 +659,43 @@ out = bot._validate_replies(
 check("validador Sandra acuse buenas noches",
       len(out) == 1 and "Buenas noches" in out[0]
       and "mañanas" not in out[0])
+
+
+# Auditoria variantes cierre 21 dic 2026: ninguna dispara franja/seña
+for _t in ("luego te escribo", "luego te aviso", "ya te digo",
+           "ya te aviso", "lo pienso", "lo consulto",
+           "mañana te digo", "en otro momento", "ahora no puedo",
+           "estoy ocupada", "hablamos luego", "hablamos más tarde",
+           "cuando pueda", "más adelante", "lo dejo para mañana",
+           "lo dejo para otro día", "te escribo en unos días",
+           "gracias, lo valoro", "me lo pienso", "déjame pensarlo",
+           "me lo tengo que pensar", "lo veo y te digo",
+           "primera vez\nahora no puedo, hablamos luego"):
+    r, st = bot.generate_replies(_t, dict(_sv), sender="34600000004")
+    check("cierre variante sin franja/sena: " + _t.replace("\n", " / "),
+          len(r) == 1 and "mañanas" not in r[0]
+          and "hueco" not in r[0] and "30 euros" not in r[0]
+          and "?" not in r[0] and st.get("stage") == "done")
+# No secuestrar cita explicita ni coste posterior al cierre
+r, st = bot.generate_replies(
+    "hablamos luego, pero quiero pedir cita", dict(_sv),
+    sender="34600000005")
+check("cierre + cita explicita posterior si franja",
+      "mañanas" in " ".join(r))
+r, st = bot.generate_replies(
+    "lo pienso, ¿cuánto cuesta la valoración?", dict(_sv),
+    sender="34600000006")
+check("cierre + coste posterior si sena",
+      "30 euros de reserva" in " ".join(r))
+r, st = bot.generate_replies(
+    "quiero pedir cita, mañana te digo", dict(_sv),
+    sender="34600000007")
+check("cita + cierre final manda sin franja",
+      "mañanas" not in " ".join(r) and st.get("stage") == "done")
+out = bot._validate_replies(
+    ["¿Prefieres por las mañanas o por las tardes? Así te busco "
+     "un hueco libre."], "gracias, lo valoro", dict(_sv))
+check("validador lo valoro acuse sin franja",
+      len(out) == 1 and "mañanas" not in out[0])
 
 sys.exit(1 if fails else 0)

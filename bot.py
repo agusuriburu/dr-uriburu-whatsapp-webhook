@@ -684,7 +684,7 @@ SERVICES = [
             "complemento."
         ),
         "price": (
-            "El bruxismo cuesta 340 € e incluye una revisión a los "
+            "El bruxismo cuesta 320 € e incluye una revisión a los "
             "15-20 días. Suele durar de 3 a 4 meses aproximadamente, "
             "en algunos casos puede durar 5 meses."
         ),
@@ -4274,11 +4274,14 @@ def _postpone_or_comparing_reply(norm, state):
     reserva; la seña solo si pregunta coste de valoracion/reserva
     o ya esta cerrando cita. Una pregunta real en el mismo mensaje
     (cuanto/que precio/?) no se secuestra: se responde eso."""
-    _price_q = _contains_any(norm, ("cuanto cuesta", "cuanto vale",
-                            "cuanto sale", "que precio",
-                            "cuanto es", "tiene coste",
-                            "cuesta la valoracion",
-                            "precio de la valoracion"))
+    _price_phrases = ("cuanto cuesta", "cuanto vale",
+                      "cuanto sale", "que precio",
+                      "cuanto es", "tiene coste",
+                      "cuesta la valoracion",
+                      "precio de la valoracion",
+                      "coste de la valoracion",
+                      "cuanto seria", "que cuesta")
+    _price_q = _contains_any(norm, _price_phrases)
     comparing = _contains_any(norm, (
         "mirando precios", "comparando precios", "viendo precios",
         "mirando precio", "comparando precio", "viendo precio",
@@ -4308,25 +4311,62 @@ def _postpone_or_comparing_reply(norm, state):
         "te contacto manana", "disculpe las horas",
         "disculpa las horas", "perdon las horas",
         "perdona las horas", "manana te contacto",
-        "manana me pongo en contacto"))
+        "manana me pongo en contacto",
+        # Auditoria variantes cierre 21 dic 2026 (Agustin: "si hay
+        # otra variable, que se tenga en cuenta"): estas caian a
+        # mañanas/tardes o a otra respuesta.
+        "manana te digo", "te digo manana", "luego te digo",
+        "luego te contacto", "luego te aviso", "despues te aviso",
+        "despues te digo", "te aviso luego", "te aviso manana",
+        "te aviso mas adelante", "ya te escribo",
+        "en otro momento", "otro momento", "ahora no puedo",
+        "ahora no gracias", "estoy ocupada", "estoy ocupado",
+        "ahora estoy ocupada", "ahora estoy ocupado",
+        "hablamos luego", "hablamos mas tarde", "luego hablamos",
+        "cuando pueda", "mas adelante", "lo dejo para manana",
+        "lo dejo para otro dia", "para otro dia",
+        "te escribo en unos dias", "en unos dias te digo",
+        "en unos dias te contacto", "lo valoro",
+        "dejame pensarlo", "me lo tengo que pensar",
+        "tengo que pensarlo", "lo veo y te digo",
+        "lo miro y te digo", "lo reviso y te digo",
+        "lo pienso y te digo", "lo consulto y te digo"))
     if not comparing and not postpone:
         return None
     if _price_q and not postpone:
         return None
-    if _price_q and postpone:
-        # Cierre final manda: solo si la postergacion viene despues
-        # de la pregunta de precio en el batch; si pregunta despues
-        # de postergar, se responde la pregunta.
-        _pq = max(norm.rfind(x) for x in (
-            "cuanto cuesta", "cuanto vale", "cuanto sale",
-            "que precio", "cuanto es", "tiene coste",
-            "cuesta la valoracion", "precio de la valoracion"))
-        _pp = max((norm.rfind(x) for x in (
-            "recontacto", "manana", "te aviso", "lo pienso",
-            "me lo pienso", "lo consulto", "te escribo",
-            "me pongo en contacto", "buenas noches")), default=-1)
-        if _pp < _pq:
-            return None
+    # Cierre final manda solo si viene despues de la pregunta de
+    # precio/coste o de la cita explicita en el batch; si la
+    # paciente pregunta/pide cita despues de postergar, eso manda
+    # y no se secuestra.
+    _explicit_phrases = ("quiero pedir cita", "pedir cita",
+                         "pedir una cita", "quiero una cita",
+                         "quiero cita", "quiero reservar",
+                         "reservar una cita", "quiero agendar",
+                         "necesito una cita", "que disponibilidad",
+                         "disponibilidad hay", "hay hueco",
+                         "huecos libres", "quiero turno",
+                         "quiero una valoracion",
+                         "pedir valoracion")
+    _postpone_phrases = (
+        "recontacto", "te aviso", "lo pienso", "me lo pienso",
+        "lo consulto", "te escribo", "me pongo en contacto",
+        "buenas noches", "te digo", "en otro momento",
+        "ahora no puedo", "estoy ocupada", "estoy ocupado",
+        "hablamos luego", "hablamos mas tarde", "cuando pueda",
+        "mas adelante", "lo dejo para", "para otro dia",
+        "en unos dias", "lo valoro", "pensarlo", "te contacto",
+        "manana hablamos", "hablamos manana", "lo comento",
+        "lo hablo con", "comparando", "mirando precios",
+        "mirando presupuestos")
+    _pp = max((norm.rfind(x) for x in _postpone_phrases),
+              default=-1)
+    _pq = max((norm.rfind(x) for x in _price_phrases),
+              default=-1)
+    _eb = max((norm.rfind(x) for x in _explicit_phrases),
+              default=-1)
+    if (_price_q and _pq > _pp) or _eb > _pp:
+        return None
     # Explicit booking in same breath wins ("te aviso" alone in a
     # booking confirmation context is handled by booking stages
     # with slots/name already chosen).
@@ -5052,7 +5092,7 @@ PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
   meses aproximadamente, en algunos casos puede durar 5 meses,
   efecto visible 3-7 días, máximo a los 15 días, revisión 15-20 días
   con retoque sin coste. Sesión 15-20 min.
-- Bruxismo (maseteros): 340 €. Trapecios/cervical: 350 € (1 vial),
+- Bruxismo (maseteros): 320 €. Trapecios/cervical: 350 € (1 vial),
   600 € (2 viales). Hiperhidrosis: 350 €/vial. Sonrisa gingival: con
   toxina precio de 1 zona; con labios 290 €; combinado 290 € + 100 €.
 - Labios (ácido hialurónico): 290 €,
@@ -5224,8 +5264,8 @@ def _claude_system_prompt(state, text):
         "caso la zona a tratar la definiría con el doctor, y "
         "siempre recomendamos acudir a una cita presencial para "
         "realizar la valoración (Agustin, 15 de diciembre de "
-        "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, lo pienso, te aviso, luego te escribo), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
-        "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 340 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
+        "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
+        "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "
         "responde a TODOS, cada uno en su propio mensaje, en el orden "
@@ -5913,12 +5953,12 @@ def _validate_replies(texts, text, state):
                     or ("valoracion" in pn and "gratuita" in pn
                         and "30 minutos" in pn)):
                 continue
-            # Precio bruxismo 340 (Agustin, 21 dic 2026): corregir
-            # 350 heredado solo en contexto bruxismo/maseteros;
+            # Precio bruxismo 320 (Agustin, 21 dic 2026): corregir
+            # 350/340 heredados solo en contexto bruxismo/maseteros;
             # trapecios/cervical e hiperhidrosis siguen 350.
-            if _bruxismo_ctx and "350" in part and not _contains_any(
+            if _bruxismo_ctx and ("350" in part or "340" in part) and not _contains_any(
                     pn, ("trapecio", "cervical", "hiperhidrosis")):
-                part = re.sub(r"\b350\s*€", "340 €", part)
+                part = re.sub(r"\b(?:350|340)\s*€", "320 €", part)
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
             if _contains_any(pn, ("dejemos reservado", "lo dejamos reservado",

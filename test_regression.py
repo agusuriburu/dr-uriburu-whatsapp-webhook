@@ -558,4 +558,65 @@ check("evento recordatorio cita no avisa", rec["notify"] is False)
 bot._pending_approvals[:] = _saved_pending
 bot.PENDING_FILE = _saved_pending_file
 
+# Bruxismo 21 dic 2026 (+34664159465): posterga/compara, sin empuje
+_bx = {"greeted": True, "topic": "Bruxismo", "stage": "informed",
+       "history": ["x"]}
+r, st = bot.generate_replies(
+    "Gracias\nMe pongo en contacto mañana", dict(_bx),
+    sender="34664159465")
+check("bruxismo posterga sin mananas/tardes",
+      len(r) == 1 and "mañanas" not in r[0] and "hueco" not in r[0]
+      and "30 euros" not in r[0] and st.get("stage") == "done")
+r, st = bot.generate_replies(
+    "Me va bien por la tarde pero estoy mirando precios también",
+    dict(_bx, topic="reserva", stage="part", booking_for="Bruxismo"),
+    sender="34664159465")
+check("bruxismo comparando sin sena ni valoracion",
+      len(r) == 1 and "30 euros" not in r[0] and "seña" not in r[0]
+      and "valoración" not in r[0] and "mañanas" not in r[0])
+for _t in ("Lo pienso y te aviso", "Te escribo mañana",
+           "Gracias, lo consulto y te digo algo"):
+    r, st = bot.generate_replies(_t, dict(_bx), sender="34664159466")
+    check("posterga variante: " + _t,
+          len(r) == 1 and "mañanas" not in r[0]
+          and "hueco" not in r[0])
+for _t in ("Estoy comparando presupuestos",
+           "Estoy mirando precios en otras clínicas"):
+    r, st = bot.generate_replies(
+        _t, dict(_bx, topic="reserva", stage="part"),
+        sender="34664159467")
+    check("comparando variante sin sena: " + _t,
+          "30 euros" not in " ".join(r) and "seña" not in " ".join(r))
+# Sena solo si pregunta coste valoracion; cita explicita si entra
+r, st = bot.generate_replies("¿Cuánto cuesta la valoración?",
+                             dict(_bx), sender="34664159468")
+check("sena si pregunta coste valoracion",
+      "30 euros de reserva" in " ".join(r))
+r, st = bot.generate_replies("Quiero pedir cita para bruxismo",
+                             dict(_bx), sender="34664159469")
+check("cita explicita bruxismo si franja",
+      "mañanas" in " ".join(r))
+# Bruxismo: sin segundo mensaje valoracion (validador)
+out = bot._validate_replies(
+    ["Para el bruxismo se utiliza toxina botulínica en los "
+     "maseteros. El precio es de 350 €.",
+     "La zona a tratar la definiría contigo el doctor, y siempre "
+     "recomendamos acudir a una cita presencial para hacer la "
+     "valoración, que es gratuita y dura unos 30 minutos."],
+    "Hola, quiero informacion del bruxismo y el precio", dict(_bx))
+check("bruxismo solo primer mensaje sin valoracion",
+      len(out) == 1 and "350" in out[0]
+      and "valoración" not in out[0])
+out = bot._validate_replies(
+    ["¿Prefieres por las mañanas o por las tardes? Así te busco "
+     "un hueco libre."],
+    "Gracias, me pongo en contacto mañana", dict(_bx))
+check("validador posterga acuse sin franja",
+      len(out) == 1 and "mañanas" not in out[0])
+check("prompt posterga/compara/bruxismo",
+      "queda como necesitado" in bot._claude_system_prompt(
+          dict(_bx), "bruxismo")
+      and "para bruxismo no aplica" in bot._claude_system_prompt(
+          dict(_bx), "bruxismo"))
+
 sys.exit(1 if fails else 0)

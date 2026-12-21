@@ -3892,6 +3892,9 @@ def _reserva_reply(norm, state, text, sender=None):
     name -> done."""
     state = dict(state)
     stage = state.get("stage")
+    _pc = _postpone_or_comparing_reply(norm, state)
+    if _pc:
+        return _pc
     if _contains_any(norm, ("ya nos conocemos", "nos conocemos")):
         # Acknowledgement, not an answer to the pending question:
         # acknowledge warmly and ask the pending question once, in
@@ -4257,6 +4260,66 @@ def _wrap(replies, state):
         if replies:
             replies = [_greeting_prefix(state) + replies[0]] + replies[1:]
     return replies, state
+
+
+def _postpone_or_comparing_reply(norm, state):
+    """Cierre/postergacion y comparando precios (Agustin, 21 dic
+    2026, bruxismo +34664159465): tras info/precio la paciente dijo
+    "Gracias / Me pongo en contacto mañana" y Alba empujo
+    mañanas/tardes ("queda como necesitado"); luego "Me va bien por
+    la tarde pero estoy mirando precios tambien" y Alba solto la
+    seña de 30 EUR sin que la pidiera. Regla general: postergar =
+    acuse breve, sin pregunta de franja ni huecos. Comparando
+    precios = acuse breve puerta abierta, sin seña ni presion de
+    reserva; la seña solo si pregunta coste de valoracion/reserva
+    o ya esta cerrando cita. Una pregunta real en el mismo mensaje
+    (cuanto/que precio/?) no se secuestra: se responde eso."""
+    if _contains_any(norm, ("cuanto cuesta", "cuanto vale",
+                            "cuanto sale", "que precio",
+                            "cuanto es", "tiene coste",
+                            "cuesta la valoracion",
+                            "precio de la valoracion")):
+        return None
+    comparing = _contains_any(norm, (
+        "mirando precios", "comparando precios", "viendo precios",
+        "mirando precio", "comparando precio", "viendo precio",
+        "comparando presupuestos", "mirando presupuestos",
+        "viendo presupuestos", "comparando opciones",
+        "mirando opciones", "viendo opciones",
+        "mirando en otros sitios", "mirando otras clinicas",
+        "comparando clinicas", "estoy comparando",
+        "sigo mirando", "estoy mirando tambien"))
+    postpone = _contains_any(norm, (
+        "me pongo en contacto manana", "me pongo en contacto luego",
+        "me pongo en contacto mas adelante", "te contacto manana",
+        "te escribo manana", "manana te escribo",
+        "te aviso", "ya te aviso", "te digo algo", "ya te digo",
+        "lo pienso", "me lo pienso", "lo pensare", "lo voy a pensar",
+        "lo consulto", "lo hablo con", "lo comento",
+        "te confirmo manana", "te confirmo luego",
+        "luego te escribo", "despues te escribo",
+        "mas adelante te escribo", "en unos dias te escribo",
+        "me pongo en contacto", "ya me pongo en contacto"))
+    if not comparing and not postpone:
+        return None
+    # Explicit booking in same breath wins ("te aviso" alone in a
+    # booking confirmation context is handled by booking stages
+    # with slots/name already chosen).
+    if state.get("stage") in ("slots", "name") and \
+            state.get("booking_slots"):
+        return None
+    new_state = dict(state, stage="done", greeted=True,
+                     part_asked=False)
+    if comparing:
+        if state.get("topic") in ("Bruxismo", "bruxismo") or \
+                state.get("booking_for") in ("Bruxismo", "bruxismo"):
+            return ("Perfecto, tómate tu tiempo. Cuando quieras "
+                    "me escribes y lo vemos con calma.", new_state)
+        return ("Perfecto, tómate tu tiempo. Cuando quieras, la "
+                "valoración con el doctor es gratuita y ahí te "
+                "explica todo con calma.", new_state)
+    return ("Perfecto, sin problema. Cuando quieras me escribes "
+            "y lo vemos.", new_state)
 
 
 def _booking_in_progress(norm, state, text, sender, topics):
@@ -4635,6 +4698,9 @@ def generate_replies(text, state=None, sender=None):
     # _booking_in_progress. A named treatment in the answer wins
     # over the motive question, and a new treatment raised
     # mid-booking falls through to the switch logic below.
+    _pc = _postpone_or_comparing_reply(norm, state)
+    if _pc:
+        return _wrap([_pc[0]], _pc[1])
     reply, state = _booking_in_progress(norm, state, text, sender,
                                         topics)
     if reply is not None:
@@ -5130,6 +5196,8 @@ def _claude_system_prompt(state, text):
         "caso la zona a tratar la definiría con el doctor, y "
         "siempre recomendamos acudir a una cita presencial para "
         "realizar la valoración (Agustin, 15 de diciembre de "
+        "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, lo pienso, te aviso, luego te escribo), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado. Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
+        "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica.\n"
         "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "
         "responde a TODOS, cada uno en su propio mensaje, en el orden "
@@ -5680,6 +5748,9 @@ def generate_replies_claude(text, state=None, sender=None):
     # engines. A booking in progress, or a new booking intent, is
     # handled here and never reaches Claude (Claude must never
     # invent a day or time, and never confirm a booking itself).
+    _pc = _postpone_or_comparing_reply(norm, state)
+    if _pc:
+        return _wrap([_pc[0]], _pc[1]) + ("script-escalation",)
     topics = _detect_topics(norm)
     reply, state = _booking_in_progress(norm, state, text, sender,
                                         topics)
@@ -5759,6 +5830,11 @@ def _validate_replies(texts, text, state):
                                  "quiero cita", "quiero una cita",
                                  "reservar", "agendar"))
     price_asked = _wants_price_or_more_info(norm)
+    _pc_validator = _postpone_or_comparing_reply(norm, state)
+    _bruxismo_ctx = ("bruxismo" in norm or "masetero" in norm
+                     or state.get("topic") in ("Bruxismo", "bruxismo")
+                     or state.get("booking_for") in ("Bruxismo",
+                                                     "bruxismo"))
     # _wrap marks a greeting it just added for a FRESH
     # conversation; that introduction must survive. Only an
     # already-ongoing conversation blocks re-introduction.
@@ -5789,6 +5865,25 @@ def _validate_replies(texts, text, state):
             if info_intent and ("manana" in pn and "tarde" in pn or
                                 "busco un hueco" in pn or
                                 "que dia te viene" in pn):
+                continue
+            # Posterga/compara precios (21 dic 2026): nunca franja,
+            # huecos ni seña no pedida.
+            if _pc_validator and (
+                    ("manana" in pn and "tarde" in pn)
+                    or "busco un hueco" in pn or "hueco libre" in pn
+                    or "30 euros de reserva" in pn
+                    or "sena de 30" in pn or "seña de 30" in pn):
+                continue
+            # Bruxismo (Agustin, 21 dic 2026): tras explicacion/
+            # precio NO va el segundo mensaje "la zona a tratar la
+            # definiria... valoracion gratuita 30 min"; no aplica.
+            # Solo el primer mensaje. (Si pregunta coste de
+            # valoracion, la respuesta de seña aprobada no contiene
+            # esa frase y pasa intacta.)
+            if _bruxismo_ctx and (
+                    "zona a tratar la definiria" in pn
+                    or ("valoracion" in pn and "gratuita" in pn
+                        and "30 minutos" in pn)):
                 continue
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
@@ -5885,6 +5980,8 @@ def _validate_replies(texts, text, state):
         t2 = " ".join(keep).strip()
         if t2:
             cleaned.extend(_split_long_message(t2))
+    if not cleaned and _pc_validator:
+        cleaned = [_pc_validator[0]]
     return cleaned
 
 

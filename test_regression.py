@@ -345,7 +345,7 @@ r,_=gen("Botox en frente, cuanto dura?")
 check("noche3 toxina 3-4 meses a veces 5",
       "3 a 4 meses aproximadamente" in r[0]
       and "puede durar 5 meses" in r[0] and "4-6" not in r[0])
-r,_=gen("Hola, cuanto cuesta el bruxismo?")
+r,_=gen("Hola, cuanto dura el bruxismo?")
 check("noche3 bruxismo toxina 3-4 meses",
       "3 a 4 meses aproximadamente" in r[0] and "4-6" not in r[0])
 check("noche4 espejo con referente arrugas",
@@ -609,7 +609,7 @@ check("bruxismo solo primer mensaje sin valoracion precio 320",
       and "valoración" not in out[0])
 r, _ = gen("Hola, cuanto cuesta el bruxismo?")
 check("bruxismo precio 320 script",
-      "320 €" in " ".join(r) and "350" not in " ".join(r) and "340" not in " ".join(r))
+      "320€" in " ".join(r) and "350" not in " ".join(r) and "340" not in " ".join(r))
 _pr = bot._claude_system_prompt(dict(_bx), "bruxismo")
 check("prompt bruxismo 320 trapecios hiperhidrosis 350",
       "Bruxismo (maseteros): 320 €" in _pr
@@ -766,5 +766,42 @@ check("prompt Alexia valoracion una vez",
       bot._claude_system_prompt(dict(_ax), "armonizacion")
       and "aclararlo una vez se entiende" in
       bot._claude_system_prompt(dict(_ax), "armonizacion"))
+
+
+# Liseth bruxismo 22 dic 2026 (capturas Agustin)
+r, _ = gen("Tengo problemas de bruxismo, quiero informacion")
+check("Liseth explicacion Alba sin equipo",
+      "soy Alba" in r[0] and "equipo" not in " ".join(r)
+      and "relajar la musculatura" in r[0]
+      and "fuerza de contracción" in r[0]
+      and "dolores matutinos" in r[0]
+      and "toxina botulínica" in r[0])
+_lx = {"greeted": True, "topic": "Bruxismo", "stage": "informed"}
+r, _ = bot.generate_replies(
+    "Y como es el procedimiento\nY cuál es el precio x sección "
+    "o es solo una vez", dict(_lx), sender=None)
+check("Liseth procedimiento precio revision separados",
+      r == ["Se pincha en ambos laterales del rostro y en el "
+            "músculo temporal, se utiliza un vial de toxina "
+            "botulínica.", "Tiene un valor de 320€",
+            "Se realiza una revisión a los 15/20 días"])
+r, _ = bot.generate_replies(
+    "Pero cada cuanto se tiene que pinchar\nCada mes",
+    dict(_lx, stage="priced"), sender=None)
+check("Liseth repeticion desde 4 meses no cada mes",
+      len(r) == 1 and "no es cada mes" in r[0]
+      and "a partir de los 4 meses" in r[0]
+      and "cuando desees" in r[0])
+r, _ = gen("Hola, cuanto cuesta el bruxismo?")
+check("Liseth precio corto separado revision aparte",
+      r[1:] == ["Tiene un valor de 320€",
+                "Se realiza una revisión a los 15/20 días"])
+check("prompt Liseth ejemplo Alba no equipo",
+      "Ejemplo Liseth bruxismo" in bot._claude_system_prompt(
+          dict(_lx), "bruxismo")
+      and "nunca 'somos el equipo" in bot._claude_system_prompt(
+          dict(_lx), "bruxismo")
+      and "Tiene un valor de 320€" in bot._claude_system_prompt(
+          dict(_lx), "bruxismo"))
 
 sys.exit(1 if fails else 0)

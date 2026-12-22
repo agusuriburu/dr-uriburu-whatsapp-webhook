@@ -675,17 +675,14 @@ SERVICES = [
             "o que aprietas los dientes por la noche?"
         ),
         "info": (
-            "Para el bruxismo aplicamos toxina botulínica en los "
-            "maseteros, los músculos que aprietan la mandíbula. Al "
-            "relajarlos disminuye la tensión, el dolor y el desgaste "
-            "dental, y además suele afinar el contorno de la cara. La "
-            "tensión baja a los pocos días y el efecto completo llega a "
-            "las 2-3 semanas. No sustituye a la férula: suele ser un "
-            "complemento."
+            "El tratamiento de bruxismo busca relajar la "
+            "musculatura, logrando reducir la fuerza de contracción. "
+            "De esta forma alivia los dolores matutinos o cotidianos "
+            "en la mandíbula. Se utiliza toxina botulínica."
         ),
         "price": (
-            "El bruxismo cuesta 320 € e incluye una revisión a los "
-            "15-20 días. Suele durar de 3 a 4 meses aproximadamente, "
+            "Tiene un valor de 320€. Se realiza una revisión a los "
+            "15/20 días. Suele durar de 3 a 4 meses aproximadamente, "
             "en algunos casos puede durar 5 meses."
         ),
     },
@@ -3154,6 +3151,66 @@ def _labios_reply_for(norm, state):
             state)
 
 
+# Ejemplo Liseth (Agustin, 22 dic 2026, capturas): saludo corto por
+# nombre (identidad Alba, nunca "somos el equipo"), explicacion
+# breve, procedimiento/precio/revision en mensajes cortos separados.
+BRUXISMO_INFO = (
+    "El tratamiento de bruxismo busca relajar la musculatura, "
+    "logrando reducir la fuerza de contracción. De esta forma "
+    "alivia los dolores matutinos o cotidianos en la mandíbula. "
+    "Se utiliza toxina botulínica.")
+BRUXISMO_PROCEDURE = (
+    "Se pincha en ambos laterales del rostro y en el músculo "
+    "temporal, se utiliza un vial de toxina botulínica.")
+BRUXISMO_PRICE = "Tiene un valor de 320€"
+BRUXISMO_REVISION = "Se realiza una revisión a los 15/20 días"
+BRUXISMO_REPEAT = (
+    "No, no es cada mes. El tratamiento se puede repetir a "
+    "partir de los 4 meses, luego de eso cuando desees.")
+
+
+def _bruxismo_reply_for(norm, state):
+    """Liseth flow; returns (reply_or_list_or_None, state)."""
+    state = dict(state)
+    stage = state.get("stage") if state.get("topic") == "Bruxismo" else None
+    if _contains_any(norm, ("cada cuanto", "cada mes",
+                            "cuando se repite", "cuando repetir",
+                            "cada cuanto tiempo", "frecuencia")):
+        state["stage"] = "informed"
+        return (BRUXISMO_REPEAT, state)
+    procedure = _contains_any(norm, (
+        "procedimiento", "como se hace", "como se aplica",
+        "como se pincha", "donde se pincha", "donde pinchan",
+        "como es el tratamiento", "en que consiste"))
+    if procedure:
+        replies = [BRUXISMO_PROCEDURE]
+        if _wants_price_or_more_info(norm):
+            replies += [BRUXISMO_PRICE, BRUXISMO_REVISION]
+            state["stage"] = "priced"
+        else:
+            state["stage"] = "informed"
+        return (replies, state)
+    if _asks_duration(norm) and not _wants_price_or_more_info(norm):
+        state["stage"] = "informed"
+        return ("Suele durar de 3 a 4 meses aproximadamente, en "
+                "algunos casos puede durar 5 meses. Se puede "
+                "repetir a partir de los 4 meses.", state)
+    if _wants_price_or_more_info(norm):
+        state["stage"] = "priced"
+        if stage in ("informed", "priced", "asked"):
+            return ([BRUXISMO_PRICE, BRUXISMO_REVISION], state)
+        return ([BRUXISMO_INFO, BRUXISMO_PRICE,
+                 BRUXISMO_REVISION], state)
+    if stage == "asked" or _contains_any(norm, (
+            "formulario", "no se como funciona",
+            "no sabes como funciona", "informacion",
+            "quiero saber", "problemas de bruxismo",
+            "tengo bruxismo")):
+        state["stage"] = "informed"
+        return (BRUXISMO_INFO, state)
+    return (None, state)
+
+
 def _service_reply_for(norm, service, state):
     """Reply for one SERVICES entry, in that treatment's own context."""
     state = dict(state)
@@ -3262,6 +3319,10 @@ def _handle_topic(topic, norm, state, text):
         return _botox_reply_for(norm, state)
     if topic == "labios":
         return _labios_reply_for(norm, state)
+    if topic == "Bruxismo":
+        reply, state = _bruxismo_reply_for(norm, state)
+        if reply is not None:
+            return (reply, state)
     svc = next((s for s in SERVICES if s["name"] == topic), None)
     if svc is not None:
         return _service_reply_for(norm, svc, state)
@@ -4248,6 +4309,10 @@ def _wrap(replies, state):
     ongoing conversation the bot just continues, like a person.
     The urgent alarm reply is never prefixed with a greeting.
     """
+    flat = []
+    for _r in replies or []:
+        flat.extend(_r if isinstance(_r, list) else [_r])
+    replies = flat
     if not state.get("greeted"):
         state = dict(state)
         state["greeted"] = True
@@ -4900,7 +4965,8 @@ def generate_replies(text, state=None, sender=None):
                 sub["result"] = None
             reply, sub = _handle_topic(topic, norm, sub, text)
             if reply is not None:
-                replies.append(reply)
+                replies.extend(reply if isinstance(reply, list)
+                               else [reply])
                 state = sub
         if replies:
             state["topics"] = topics
@@ -4925,7 +4991,8 @@ def generate_replies(text, state=None, sender=None):
             sub = dict(state, topic=topic, stage="informed")
             reply, sub = _handle_topic(topic, norm, sub, text)
             if reply is not None:
-                replies.append(reply)
+                replies.extend(reply if isinstance(reply, list)
+                               else [reply])
         if replies:
             return _wrap(replies, state)
     if state.get("topic"):
@@ -5266,6 +5333,7 @@ def _claude_system_prompt(state, text):
         "realizar la valoración (Agustin, 15 de diciembre de "
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
+        "- Ejemplo Liseth bruxismo (Agustin, 22 de diciembre de 2026, capturas de su respuesta manual): saludo corto por nombre y presentándote como Alba, la asistente del doctor (nunca 'somos el equipo del Dr Uriburu'); explicación breve en un mensaje: el tratamiento busca relajar la musculatura, reducir la fuerza de contracción y aliviar los dolores matutinos o cotidianos en la mandíbula, se utiliza toxina botulínica. Si pregunta el procedimiento: se pincha en ambos laterales del rostro y en el músculo temporal, se utiliza un vial de toxina botulínica. Precio en mensaje corto separado: 'Tiene un valor de 320€', y aparte: 'Se realiza una revisión a los 15/20 días' (mensajes separados con ---MSG---). Si pregunta cada cuánto / si es cada mes: no, se puede repetir a partir de los 4 meses, luego de eso cuando desee.\n"
         "- Valoración presencial una sola vez (Agustin, 22 de diciembre de 2026, caso Alexia nariz/ojeras/armonización): el concepto de que la zona se define/termina de valorar con el doctor en una cita/consulta presencial para la valoración se dice UNA sola vez por conversación. Si ya lo dijiste en un mensaje anterior, NO lo repitas en las respuestas siguientes (ej. ojeras 320 € o armonización desde 580 € se responden sin volver a decirlo), ni repitas el cierre '¿Quieres que te cuente más, o te paso el presupuesto?'. Solo vuelve a mencionarse si la paciente lo vuelve a preguntar, pregunta cómo seguir o por la cita, o al cerrar la reserva; aclararlo una vez se entiende.\n"
         "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "

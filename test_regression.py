@@ -804,4 +804,12 @@ check("prompt Liseth ejemplo Alba no equipo",
       and "Tiene un valor de 320€" in bot._claude_system_prompt(
           dict(_lx), "bruxismo"))
 
+check("prompt regla general sencilla directa Liseth",
+      "Respuestas sencillas y directas" in bot._claude_system_prompt(
+          dict(_lx), "bruxismo")
+      and "una idea por mensaje" in bot._claude_system_prompt(
+          dict(_lx), "bruxismo")
+      and "sin rodeos" in bot._claude_system_prompt(
+          dict(_lx), "bruxismo"))
+
 sys.exit(1 if fails else 0)

@@ -6010,6 +6010,34 @@ def _asks_how_to_continue(norm):
         "hay que ir", "tengo que ir", "debo ir"))
 
 
+# Jonathan/Martina, 22 December 2026: ONE derivation to the doctor
+# per batch/conversation. Alba sent "Ya mismo le paso la
+# conversación al doctor..." and immediately "No obstante, le paso
+# la conversación al doctor..." (Claude derived, then the
+# existing-cita closing was appended). Validator strips the second
+# derivation sentence whatever its wording, keeping greeting/context.
+_DERIVATION_PATTERNS = (
+    r"\bpas\w*\b[^.]{0,40}\b(?:conversacion|mensaje|caso|consulta)\b"
+    r"[^.]{0,30}\bdoctor\b",
+    r"\bpas\w*\b[^.]{0,20}\bal doctor\b",
+    r"\bderiv\w*\b[^.]{0,40}\bdoctor\b",
+    r"\bdoctor\b[^.]{0,40}\bpara que lo revise\b",
+)
+
+
+def _is_derivation(norm_text):
+    return any(re.search(pat, norm_text or "")
+               for pat in _DERIVATION_PATTERNS)
+
+
+def _derivation_said(state):
+    for entry in state.get("history") or []:
+        if isinstance(entry, dict) and entry.get("role") == "bot" and \
+                _is_derivation(_norm(entry.get("text") or "")):
+            return True
+    return False
+
+
 def _validate_replies(texts, text, state):
     """Pre-send validator (Agustin, 16 December 2026, Claudia case):
     contextualize the whole conversation; if the patient asks for
@@ -6044,6 +6072,7 @@ def _validate_replies(texts, text, state):
         _asks_how_to_continue(norm)
         or state.get("stage") in ("part", "day", "slots", "name",
                                   "motive_part", "motive_day"))
+    _derivation_said_flag = _derivation_said(state)
     # Never ask mornings/afternoons twice in one batch (Agustin
     # test 16 Dec 2026): drop the generic duplicate when another
     # message already asks it in context.
@@ -6094,6 +6123,13 @@ def _validate_replies(texts, text, state):
             if _bruxismo_ctx and ("350" in part or "340" in part) and not _contains_any(
                     pn, ("trapecio", "cervical", "hiperhidrosis")):
                 part = re.sub(r"\b(?:350|340)\s*€", "320 €", part)
+            # Una sola derivación (Jonathan/Martina 22 dic): la
+            # segunda frase de derivación se quita aunque cambie
+            # el wording; saludo y contexto quedan.
+            if _is_derivation(pn):
+                if _derivation_said_flag:
+                    continue
+                _derivation_said_flag = True
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
             if _contains_any(pn, ("dejemos reservado", "lo dejamos reservado",

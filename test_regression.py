@@ -812,4 +812,56 @@ check("prompt regla general sencilla directa Liseth",
       and "sin rodeos" in bot._claude_system_prompt(
           dict(_lx), "bruxismo"))
 
+# Jonathan/Martina 22 dic 2026: doble derivación
+out = bot._validate_replies(
+    ["Hola Jonathan, ¿qué tal? Buenos días. Un gusto, soy Alba, "
+     "la asistente del doctor. Muy bien, gracias. No me "
+     "complicas nada, para eso estamos.",
+     "Ya mismo le paso la conversación al doctor para que revise "
+     "el cambio de hora de tu cita del 22 de diciembre y te "
+     "confirme.",
+     "No obstante, le paso la conversación al doctor para que "
+     "lo revise y te confirme."],
+    "Podríamos moverlo a las 16:30-17?", {})
+check("Jonathan una sola derivacion, saludo queda",
+      len(out) == 2 and "soy Alba" in out[0]
+      and "cambio de hora" in out[1]
+      and "No obstante" not in " ".join(out))
+out = bot._validate_replies(
+    ["Hola Martina, ¿qué tal? Buenos días. Un gusto, soy Alba, "
+     "la asistente del doctor. Apuntado que estarás por la zona "
+     "desde las 12. Ya mismo le pasamos la conversación al "
+     "doctor para que lo revise y te confirme.",
+     "No obstante, le paso la conversación al doctor para que "
+     "lo revise y te confirme."],
+    "voy a estar desde las 12, si se libera antes me avisas?", {})
+check("Martina una sola derivacion, contexto queda",
+      len(out) == 1 and "Apuntado" in out[0]
+      and out[0].count("conversación al doctor") == 1)
+for _second in (
+        "Se lo pasamos al doctor para que lo revise.",
+        "Te derivo con el doctor para que te confirme.",
+        "Le paso tu caso al doctor y te confirmamos.",
+        "Ya mismo se lo paso al doctor."):
+    out = bot._validate_replies(
+        ["Ya mismo le pasamos la conversación al doctor para "
+         "que lo revise y te confirme.", _second],
+        "quiero mover mi cita", {})
+    check("derivacion variante quitada: " + _second[:30],
+          len(out) == 1 and "Ya mismo" in out[0])
+out = bot._validate_replies(
+    ["No obstante, le paso la conversación al doctor para que "
+     "lo revise y te confirme."],
+    "gracias",
+    {"history": [{"role": "bot", "text":
+                  "Ya mismo le pasamos la conversación al doctor "
+                  "para que lo revise y te confirme."}]})
+check("derivacion ya dicha en conversacion no se repite",
+      out == [])
+out = bot._validate_replies(
+    ["Ya mismo le pasamos la conversación al doctor para que "
+     "lo revise y te confirme."],
+    "quiero mover mi cita", {})
+check("primera derivacion si se dice", len(out) == 1)
+
 sys.exit(1 if fails else 0)

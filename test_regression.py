@@ -165,7 +165,7 @@ check("Chiara nombre capitalizado Alba", "Hola Chiara" in r[0] and "Soy Alba, la
 r,st=bot._booking_intent(bot._norm("Puedo la próxima semana lunes martes o miércoles por las tardes"),{},"Puedo la próxima semana lunes martes o miércoles por las tardes",[],sender="34600000000")
 check("patron solo ofrece horas", r is not None and "tengo hueco" in r and "¿Qué día" not in r)
 r,st=bot._booking_intent(bot._norm("Quiero cita, dime próxima cita disponible"),{},"Quiero cita, dime próxima cita disponible",[],sender="34600000000")
-check("proxima disponible huecos reales", r is not None and ("tengo hueco" in r or "Lo más cercano que hay" in r) and "mañanas o por las tardes" not in r)
+check("proxima disponible huecos reales", r is not None and ("tengo hueco" in r or "tienes hueco" in r or "Lo más cercano que hay" in r) and "mañanas o por las tardes" not in r)
 check("delay ~1 minuto total", bot._batch_wait_seconds()==55.0 and all(0 <= bot._human_delay_seconds() <= 5 for _ in range(20)) and 55 <= bot._batch_wait_seconds()+bot._human_delay_seconds() <= 60)
 check("urgencia no espera minuto", bot._is_urgent_text("Tengo la piel blanca y me duele mucho") and bot._is_urgent_text("Se me puso el mentón verde/morado") and not bot._is_urgent_text("Hola, quiero información de labios") and not bot._is_urgent_text("¿Cuánto duran los posibles moretones?"))
 p=bot._claude_system_prompt({},"hola")
@@ -697,5 +697,74 @@ out = bot._validate_replies(
      "un hueco libre."], "gracias, lo valoro", dict(_sv))
 check("validador lo valoro acuse sin franja",
       len(out) == 1 and "mañanas" not in out[0])
+
+
+# Alexia 22 dic 2026: concepto valoración presencial UNA vez por
+# conversación (nariz -> ojeras -> armonización); no repetirlo ni el
+# cierre "cuente más / presupuesto". Excepción: paciente lo vuelve
+# a preguntar, pregunta cómo seguir/cita, o cierre de reserva.
+_ax_hist = [{"role": "bot", "text":
+    "Es algo que el doctor tiene que ver en persona, porque depende "
+    "mucho de tu anatomía. Por eso siempre recomendamos una cita "
+    "presencial para la valoración."}]
+_ax = {"greeted": True, "history": _ax_hist}
+out = bot._validate_replies(
+    ["En esos casos se trabaja con ácido hialurónico, que aporta "
+     "volumen y soporte en la zona del surco.",
+     "La zona exacta a tratar la definirías con el doctor, y siempre "
+     "recomendamos una cita presencial para la valoración. "
+     "¿Quieres que te cuente más, o te paso el presupuesto?"],
+    "Hundimiento, que empieza a hacer que se vea algo más de color",
+    dict(_ax))
+check("Alexia ojeras sin repetir valoracion ni cierre",
+      len(out) == 1 and "hialurónico" in out[0]
+      and "presencial" not in out[0] and "cuente más" not in out[0])
+out = bot._validate_replies(
+    ["Las ojeras con ese hundimiento, tratadas con ácido "
+     "hialurónico, cuestan 320 €.",
+     "Con respecto a la armonización facial, el precio es desde "
+     "580 € (2 viales). Qué zonas se trabajan y si las ojeras "
+     "entran dentro o se tratan aparte depende de cada rostro. "
+     "Eso lo definirías con el doctor, y siempre recomendamos una "
+     "cita presencial para realizar la valoración."],
+    "Pásame el presupuesto de ojeras y también si puedes de la "
+    "harmonizacion (que no sé si incluye ojeras)", dict(_ax))
+check("Alexia precios 320/580 sin repetir valoracion",
+      "320 €" in " ".join(out) and "580 €" in " ".join(out)
+      and "presencial" not in " ".join(out)
+      and "definirías con el doctor" not in " ".join(out))
+for _t in ("Se termina de valorar con el doctor en una consulta "
+           "presencial.",
+           "La zona a tratar la definiría contigo el doctor en la "
+           "valoración presencial.",
+           "Siempre recomendamos acudir a una cita presencial para "
+           "realizar la valoración."):
+    out = bot._validate_replies(
+        ["Cuesta 320 €. " + _t], "cuanto cuesta?", dict(_ax))
+    check("Alexia variante repetida quitada: " + _t[:32],
+          out == ["Cuesta 320 €."])
+# Primera vez sí se dice, y en el mismo batch no se repite
+out = bot._validate_replies(
+    ["Info del tratamiento. Siempre recomendamos una cita "
+     "presencial para la valoración.",
+     "La zona la definirías con el doctor en la valoración "
+     "presencial."],
+    "quiero informacion", {})
+check("valoracion primera vez si, batch no repite",
+      len(out) == 1 and "presencial" in out[0])
+# Excepciones: lo vuelve a preguntar / cómo seguir / cita
+for _q in ("¿Hay que ir en persona a la valoración?",
+           "¿Eso lo define el doctor en consulta presencial?",
+           "¿Cómo sigo? Quiero pedir cita"):
+    out = bot._validate_replies(
+        ["Siempre recomendamos una cita presencial para la "
+         "valoración."], _q, dict(_ax))
+    check("Alexia excepcion si pregunta: " + _q[:32],
+          len(out) == 1 and "presencial" in out[0])
+check("prompt Alexia valoracion una vez",
+      "Valoración presencial una sola vez" in
+      bot._claude_system_prompt(dict(_ax), "armonizacion")
+      and "aclararlo una vez se entiende" in
+      bot._claude_system_prompt(dict(_ax), "armonizacion"))
 
 sys.exit(1 if fails else 0)

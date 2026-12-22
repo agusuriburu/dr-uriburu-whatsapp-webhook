@@ -5266,6 +5266,7 @@ def _claude_system_prompt(state, text):
         "realizar la valoración (Agustin, 15 de diciembre de "
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
+        "- Valoración presencial una sola vez (Agustin, 22 de diciembre de 2026, caso Alexia nariz/ojeras/armonización): el concepto de que la zona se define/termina de valorar con el doctor en una cita/consulta presencial para la valoración se dice UNA sola vez por conversación. Si ya lo dijiste en un mensaje anterior, NO lo repitas en las respuestas siguientes (ej. ojeras 320 € o armonización desde 580 € se responden sin volver a decirlo), ni repitas el cierre '¿Quieres que te cuente más, o te paso el presupuesto?'. Solo vuelve a mencionarse si la paciente lo vuelve a preguntar, pregunta cómo seguir o por la cita, o al cerrar la reserva; aclararlo una vez se entiende.\n"
         "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "
         "responde a TODOS, cada uno en su propio mensaje, en el orden "
@@ -5881,6 +5882,65 @@ def generate_replies_claude(text, state=None, sender=None):
     return replies, state, "claude"
 
 
+
+# Alexia, 22 December 2026: the "define it with the doctor in an
+# in-person valoración" concept is said ONCE per conversation. Alba
+# repeated it in three straight replies (nose, ojeras, armonización
+# price). Deterministic validator below strips the repeated sentence
+# (keeping the rest of the reply, e.g. the 320/580 prices) unless the
+# patient asks how to continue / for a cita, or booking is closing.
+_VALORACION_CONCEPT_PATTERNS = (
+    r"cita presencial.{0,40}valoracion",
+    r"valoracion presencial",
+    r"consulta presencial.{0,40}valoracion",
+    r"valoracion.{0,40}consulta presencial",
+    r"recomendamos acudir a una cita presencial",
+    r"siempre recomendamos.{0,40}presencial",
+    r"zona[^.]{0,60}definir\w*[^.]{0,30}doctor",
+    r"definir\w*[^.]{0,30}con el doctor",
+    r"lo definir\w* con el doctor",
+    r"se termina de valorar con el doctor",
+    r"termina de valorar[^.]{0,40}presencial",
+    r"doctor tiene que ver[^.]{0,30}en persona",
+    r"verlo en persona[^.]{0,40}valoracion",
+    r"en la valoracion se (?:determina|define|decide)",
+    r"valoracion se determina que puntos",
+)
+
+
+def _is_valoracion_concept(norm_text):
+    return any(re.search(pat, norm_text or "")
+               for pat in _VALORACION_CONCEPT_PATTERNS)
+
+
+def _valoracion_concept_said(state):
+    """True if a previous bot turn already said the concept."""
+    for entry in state.get("history") or []:
+        if isinstance(entry, dict) and entry.get("role") == "bot" and \
+                _is_valoracion_concept(_norm(entry.get("text") or "")):
+            return True
+    return False
+
+
+def _asks_how_to_continue(norm):
+    return _contains_any(norm, (
+        "como seguir", "como sigo", "siguiente paso", "que sigue",
+        "como hago", "como puedo pedir", "pedir cita", "pedir una cita",
+        "quiero cita", "quiero una cita", "quiero reservar", "reservar",
+        "agendar", "buscame un hueco", "busca un hueco", "hueco libre",
+        "disponibilidad", "que dias", "cuando puedo ir",
+        "quiero la valoracion", "quiero una valoracion",
+        "valoracion presencial", "cita presencial",
+        # Agustin 22 dic: excepcion si la paciente lo vuelve a
+        # preguntar (valoracion / presencial / definir con doctor).
+        "valoracion", "presencial", "en persona",
+        "consulta presencial", "consulta con el doctor",
+        "definir con el doctor", "define el doctor",
+        "lo valora el doctor", "valorar con el doctor",
+        "tiene que ver el doctor", "ver el doctor",
+        "hay que ir", "tengo que ir", "debo ir"))
+
+
 def _validate_replies(texts, text, state):
     """Pre-send validator (Agustin, 16 December 2026, Claudia case):
     contextualize the whole conversation; if the patient asks for
@@ -5909,6 +5969,12 @@ def _validate_replies(texts, text, state):
     just_greeted = bool(state.pop("_greeting_just_added", False))
     ongoing = bool(state.get("history")) or (
         bool(state.get("greeted")) and not just_greeted)
+    # Alexia 22 dic 2026: concepto valoración presencial una vez.
+    _concept_said = _valoracion_concept_said(state)
+    _concept_allowed = (
+        _asks_how_to_continue(norm)
+        or state.get("stage") in ("part", "day", "slots", "name",
+                                  "motive_part", "motive_day"))
     # Never ask mornings/afternoons twice in one batch (Agustin
     # test 16 Dec 2026): drop the generic duplicate when another
     # message already asks it in context.
@@ -5977,7 +6043,15 @@ def _validate_replies(texts, text, state):
                                   "mirar huecos libres",
                                   "por que tratamiento preguntas")):
                 continue
-            if price_asked and "quieres que te cuente mas" in pn:
+            # Alexia: si el concepto ya se dijo (historial o este
+            # mismo batch), quitar solo esa frase; el resto (precio
+            # ojeras 320 / armonización desde 580) queda intacto.
+            if _is_valoracion_concept(pn):
+                if _concept_said and not _concept_allowed:
+                    continue
+                _concept_said = True
+            if "quieres que te cuente mas" in pn and (
+                    price_asked or ongoing or _concept_said):
                 continue
             # Corrections 19 Dec 2026 (night): brands only when
             # asked; hyaluronic lasts at least a year/year and a

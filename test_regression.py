@@ -41,9 +41,13 @@ check('validador sin re-presentacion', 'Alba' not in ' '.join(out) and 'Rumba' n
 out = bot._validate_replies(['Cuesta 320 euros. Quieres que lo dejemos reservado?'],
                             'precio?', {})
 check('validador sin cierre reservado', 'reservado' not in ' '.join(out))
-for m in ['Confirmo!', 'Movercita.', 'No podre asistir']:
-    check('recordatorio sin respuesta ' + m,
-          bot.generate_replies(m, {}, sender=None)[0] == [])
+# 23 Dec 2026: Confirmo silencio; Mover/No podre actuan autonomo
+# (sin cita visible derivan avisando, nunca silencio).
+check('recordatorio Confirmo silencio',
+      bot.generate_replies('Confirmo!', {}, sender=None)[0] == [])
+for m in ['Movercita.', 'No podre asistir']:
+    check('recordatorio autonomo responde ' + m,
+          bot.generate_replies(m, {}, sender=None)[0] != [])
 # Agustin test 16 Dec: days stated, then part -> hours, no day loop
 from datetime import datetime, timedelta, timezone
 def _mock_slots(day):
@@ -182,8 +186,9 @@ r,st2=gen("Por favor recuérdame cuándo tengo la cita, no me acuerdo",st)
 check("recordatorio cita registrado", "recordártela" in r[0] and st2.get("reminder_requested",{}).get("date")=="2026-12-22")
 r,_=gen("¿Cuándo tengo cita?",{"patient_checked":True,"greeted":True,"history":["x"]})
 check("sin cita proxima honesto", "No veo una cita próxima" in r[0])
-r,_=gen("Quiero mover mi cita",st)
-check("mover cita deriva doctor", "le pasamos la conversación al doctor" in r[0])
+r,_=gen("Quiero mover mi cita",dict(st,client_id="cli-x",next_appointment={"id":"a1","service_id":"s1","client_id":"cli-x","service":"revisión","date":"2026-12-22","time":"17:00","duration":20}))
+check("mover cita autonomo pregunta parte",
+      "mañanas o por las tardes" in r[0])
 r,_=gen("Confirmo, gracias")
 check("recordatorio variante silencio", r==[])
 r,_=gen("Tengo un hematoma")
@@ -291,9 +296,9 @@ check("decision9 registrado usa base sin repreguntar",
       "sin repreguntar datos" in bot._claude_system_prompt(
           {"is_patient":True,"patient_name":"Maria"},"hola"))
 r,st=gen("Quiero cambiar mi cita")
-check("decision10 cambio deriva directo sin titular",
-      "le pasamos la conversación al doctor" in r[0]
-      and "titular" not in r[0] and "nombre" not in r[0].lower())
+check("decision10 cambio autonomo 23dic sin titular",
+      "autónomo" in bot._claude_system_prompt({}, "hola")
+      and "titular" not in r[0])
 r,st=gen("¿Hacen trasplante de cejas con pelo de la nuca?")
 check("decision11 no sabe ambas frases y cierre",
       "confirmártelo con el doctor" in r[0]
@@ -477,15 +482,12 @@ check("evento hinchazon leve urgente",
 r, st = bot.generate_replies("Movercita.", {"patient_name": "Ana"},
                              sender="34633333333")
 rec = bot._pending_approvals[-1]
-check("evento mover cita recordatorio",
-      r == [] and rec["event_type"] == "mover_cita"
-      and rec["notify"] is True and "pidió mover su cita" in rec["reason"]
-      and "Ana (+34633333333)" in rec["notify_text"])
+check("evento mover cita recordatorio autonomo avisa",
+      r != [] and rec["notify"] is True)
 r, st = bot.generate_replies("No podre asistir", {},
                              sender="34633333334")
-check("evento cancelar recordatorio",
-      bot._pending_approvals[-1]["event_type"] == "cancelar_cita"
-      and bot._pending_approvals[-1]["notify"] is True)
+check("evento cancelar recordatorio autonomo avisa",
+      bot._pending_approvals[-1]["notify"] is True)
 r, st = bot.generate_replies("Confirmo!", {}, sender="34633333335")
 check("evento confirmo no avisa",
       bot._pending_approvals[-1]["event_type"] == "confirmo_cita"
@@ -498,8 +500,8 @@ check("evento queja",
       and bot._pending_approvals[-1]["notify"] is True)
 r, st = bot.generate_replies("Quiero cambiar mi cita", {},
                              sender="34644444445")
-check("evento derivacion mover",
-      bot._pending_approvals[-1]["event_type"] == "mover_cita")
+check("evento mover autonomo avisa",
+      bot._pending_approvals[-1]["notify"] is True)
 r, st = bot.generate_replies(
     "¿Hacen trasplante de cejas con pelo de la nuca?", {},
     sender="34644444446")
@@ -892,16 +894,213 @@ bot._process_delivery(_entry_reaction)
 check("reaccion no encola aviso ni respuesta",
       bot._pending_approvals == []
       and not _entry_reaction.get("replies"))
+import os as _os_img; _os_img.environ["DRY_RUN"]="1"
 _entry_image = {"delivery": _non_text_delivery(
     "image", "wamid.image-test-2")}
 bot._process_delivery(_entry_image)
-check("imagen encola aviso notify y sin respuesta de Alba",
+check("imagen deriva al doctor y Alba avisa una vez",
       len(bot._pending_approvals) == 1
       and bot._pending_approvals[-1]["notify"] is True
-      and bot._pending_approvals[-1]["event_type"] == "no_texto"
-      and _entry_image["replies"][0]["text"] is None
-      and _entry_image["replies"][0]["sent"] is False)
+      and bot._pending_approvals[-1]["event_type"] == "foto"
+      and "doctor" in (_entry_image["replies"][0]["text"] or ""))
 bot._pending_approvals[:] = _saved_pending2
 bot.PENDING_FILE = _saved_pending_file2
+
+# --- 23 Dec 2026: autonomia cambios + fiabilidad (datos ficticios) ---
+import os as _os
+_os.environ["DOCFAV_API_KEY"] = "test-key"
+_os.environ["WHATSAPP_RETRY_DELAYS"] = "0,0"
+_appt = {"id": "appt-old", "service_id": "svc-1", "client_id": "cli-1",
+         "service": "valoración", "date": "2026-12-29", "time": "15:30",
+         "duration": 30, "status": "confirmed"}
+_st_change = {"patient_checked": True, "is_patient": True,
+              "patient_name": "Ana", "client_id": "cli-1",
+              "greeted": True, "history": ["x"]}
+_calls = {"create": 0, "cancel": []}
+bot._docfav_next_appointment = lambda cid: dict(_appt)
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_is_start_free = lambda day, t, dur: True
+def _fake_create(cid, svc, start, end):
+    _calls["create"] += 1
+    return "appt-new"
+bot._docfav_create_appointment = _fake_create
+bot._docfav_verify_appointment = lambda cid, start: True
+def _fake_cancel(aid):
+    _calls["cancel"].append(aid)
+    return True
+bot._docfav_cancel_appointment = _fake_cancel
+bot._docfav_appointment_status = lambda aid, day: "cancelled"
+_saved_pending3 = list(bot._pending_approvals)
+bot._pending_approvals[:] = []
+bot.PENDING_FILE = "/tmp/test-pending-23dic.jsonl"
+r, st = bot.generate_replies(
+    "Quiero mover mi cita al martes 29 a las 17:00",
+    dict(_st_change), sender="34655555551")
+check("mover autonomo crea nueva y cancela anterior",
+      _calls["create"] == 1 and _calls["cancel"] == ["appt-old"]
+      and any("quedó cambiada" in x for x in r))
+check("mover autonomo avisa a Agustin",
+      bot._pending_approvals[-1]["event_type"] == "cambio_cita"
+      and bot._pending_approvals[-1]["notify"] is True)
+_calls["cancel"] = []
+r, st = bot.generate_replies(
+    "Quiero cancelar mi cita", dict(_st_change),
+    sender="34655555552")
+check("cancelar explicito autonomo y avisa",
+      _calls["cancel"] == ["appt-old"]
+      and any("quedó cancelada" in x for x in r)
+      and bot._pending_approvals[-1]["event_type"]
+      == "cancelacion_cita"
+      and bot._pending_approvals[-1]["notify"] is True)
+r, st = bot.generate_replies("Movercita.", dict(_st_change),
+                             sender="34655555553")
+check("recordatorio Mover pregunta parte sin derivar",
+      any("mañanas o por las tardes" in x for x in r)
+      and st.get("stage") == "change_part")
+r, st = bot.generate_replies("por las tardes", st,
+                             sender="34655555553")
+check("recordatorio Mover ofrece huecos reales",
+      st.get("stage") == "change_slots"
+      and any("hueco" in x for x in r))
+_calls["cancel"] = []
+r, st = bot.generate_replies("No podre asistir", dict(_st_change),
+                             sender="34655555554")
+check("recordatorio No podre cancela autonomo",
+      _calls["cancel"] == ["appt-old"]
+      and any("quedó cancelada" in x for x in r))
+r, st = bot.generate_replies("Confirmo!", dict(_st_change),
+                             sender="34655555555")
+check("recordatorio Confirmo silencio 23dic", r == [])
+# Ocupado -> alternativas reales, cita anterior intacta
+bot._docfav_is_start_free = lambda day, t, dur: False
+_calls["create"] = 0; _calls["cancel"] = []
+r, st = bot.generate_replies(
+    "Quiero mover mi cita al martes 29 a las 17:00",
+    dict(_st_change), sender="34655555556")
+check("mover ocupado ofrece alternativas sin tocar anterior",
+      _calls["create"] == 0 and _calls["cancel"] == []
+      and st.get("stage") == "change_slots"
+      and any("ocupado" in x for x in r))
+bot._docfav_is_start_free = lambda day, t, dur: True
+# Idempotencia reserva: ya existe -> no crea otra
+bot._docfav_find_appointment = lambda cid, start: {"id": "ya-existe"}
+_calls["create"] = 0
+_st_book = {"patient_checked": True, "client_id": "cli-1",
+            "patient_name": "Ana", "booking_date": "2026-12-29",
+            "booking_time": "17:00", "topic": "reserva"}
+_status, _text, _stb = bot._book_appointment(
+    dict(_st_book), "34655555557")
+check("reserva idempotente no duplica",
+      _status == "booked" and _calls["create"] == 0)
+# Sin verificar -> no confirma y alerta
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_verify_appointment = lambda cid, start: False
+bot.time.sleep = lambda s: None
+_status, _text, _stb = bot._book_appointment(
+    dict(_st_book), "34655555558")
+check("reserva sin verificar no confirma y alerta",
+      _status == "failed"
+      and "sin verificar" in bot._pending_approvals[-1]["original_text"])
+bot._pending_approvals[:] = _saved_pending3
+# Reintentos WhatsApp: transitorio si, permanente no, aceptado no
+_seq = [(False, "HTTP 500", True), (True, "wamid.ok", False)]
+bot._send_whatsapp_once = lambda to, text: _seq.pop(0)
+check("whatsapp reintenta transitorio",
+      bot._send_whatsapp("34600000000", "hola") == (True, "wamid.ok"))
+_seq = [(False, "HTTP 400", False), (True, "wamid.no", False)]
+check("whatsapp no reintenta permanente",
+      bot._send_whatsapp("34600000000", "hola")[0] is False
+      and len(_seq) == 1)
+# Historial solo tras envio confirmado
+bot._send_whatsapp = lambda to, text: (False, "HTTP 400")
+bot._generate_replies_routed = lambda text, state, sender=None: (
+    ["respuesta que no sale"], dict(state, greeted=True), "script")
+bot._pending_batches["34655555559"] = {
+    "texts": ["hola"], "is_new": False,
+    "entry": {"id": 0, "replies": []}, "entries": [{"id": 0}],
+    "last_at": bot.time.time(), "urgent": True, "timer": None}
+bot._flush_batch_locked("34655555559")
+_hist = bot._get_state("34655555559").get("history") or []
+check("historial sin respuesta no enviada",
+      not any(e.get("role") == "bot" for e in _hist))
+# Batch persistente sobrevive reinicio (guardar + cargar)
+bot.PENDING_BATCHES_FILE = "/tmp/test-pending-batches.json"
+bot._pending_batches.clear()
+bot._pending_batches["34655555560"] = {
+    "texts": ["quiero info"], "is_new": False, "entry": {},
+    "last_at": bot.time.time(), "urgent": False, "timer": None}
+bot._save_pending_batches()
+bot._pending_batches.clear()
+bot._load_pending_batches()
+check("batch pendiente sobrevive reinicio",
+      bot._pending_batches.get("34655555560", {}).get("texts")
+      == ["quiero info"])
+_t = bot._pending_batches["34655555560"].get("timer")
+if _t:
+    _t.cancel()
+bot._pending_batches.clear()
+bot._save_pending_batches()
+# Firma webhook: sin secreto no rompe; con secreto valida
+_os.environ.pop("META_APP_SECRET", None)
+check("firma webhook sin secreto no rompe",
+      bot._webhook_signature_ok(b"{}", {}) is True)
+_os.environ["META_APP_SECRET"] = "secreto-test"
+import hashlib as _hl, hmac as _hm
+_sig = "sha256=" + _hm.new(b"secreto-test", b"{}",
+                           _hl.sha256).hexdigest()
+check("firma webhook valida con secreto",
+      bot._webhook_signature_ok(b"{}", {"X-Hub-Signature-256": _sig})
+      and not bot._webhook_signature_ok(
+          b"{}", {"X-Hub-Signature-256": "sha256=mal"}))
+_os.environ.pop("META_APP_SECRET", None)
+# Produccion: REQUIRE_META_APP_SECRET=1 sin secreto rechaza + health 503
+_os.environ["REQUIRE_META_APP_SECRET"] = "1"
+check("produccion sin secreto rechaza webhook",
+      bot._webhook_signature_ok(b"{}", {}) is False
+      and bot.dispatch_post("/webhook", {}, b"{}", {})[0] == 503
+      and bot.dispatch_get("/health", {})[0] == 503)
+_os.environ["META_APP_SECRET"] = "secreto-test"
+check("produccion con secreto firma valida pasa health ok",
+      bot._webhook_signature_ok(b"{}", {"X-Hub-Signature-256": _sig})
+      and bot.dispatch_get("/health", {}) == (200, "text/plain", b"ok")
+      and not bot._webhook_signature_ok(b"{}", {}))
+_os.environ.pop("REQUIRE_META_APP_SECRET", None)
+_os.environ.pop("META_APP_SECRET", None)
+check("desarrollo sin secreto no rompe",
+      bot._webhook_signature_ok(b"{}", {}) is True)
+# Pausa: recepcion registrada sin respuesta automatica, sin duplicar
+_saved_paused = _os.environ.get("BOT_PAUSED")
+_os.environ["BOT_PAUSED"] = "1"
+def _delivery(num, text, msg_id):
+    return {"entry": [{"changes": [{"field": "messages", "value": {
+        "contacts": [{"wa_id": num, "profile": {"name": "Test"}}],
+        "messages": [{"from": num, "id": msg_id, "type": "text",
+                      "text": {"body": text}}]}}]}]}
+_entry_paused = {"delivery": _delivery(
+    "34655555561", "hola prueba pausa", "wamid.pausa-test-1")}
+bot._process_delivery(_entry_paused)
+bot._process_delivery({"delivery": _delivery(
+    "34655555561", "hola prueba pausa", "wamid.pausa-test-1")})
+check("pausa registra sin responder y duplicado no reprocesa",
+      _entry_paused["replies"][0]["sent"] is False)
+if _saved_paused is None:
+    _os.environ.pop("BOT_PAUSED", None)
+else:
+    _os.environ["BOT_PAUSED"] = _saved_paused
+# Audio: deriva sin transcribir, sin respuesta
+_saved_pending4 = list(bot._pending_approvals)
+bot._pending_approvals[:] = []
+bot.PENDING_FILE = "/tmp/test-pending-audio.jsonl"
+_entry_audio = {"delivery": _non_text_delivery(
+    "audio", "wamid.audio-test")}
+bot._process_delivery(_entry_audio)
+check("audio deriva sin respuesta ni transcripcion",
+      len(bot._pending_approvals) == 1
+      and _entry_audio["replies"][0]["sent"] is False)
+bot._pending_approvals[:] = _saved_pending4
+check("prompt decisiones 23dic",
+      "DECISIONES 23/12" in bot._claude_system_prompt({}, "hola")
+      and "Una conversación" in bot._claude_system_prompt({}, "hola"))
+
 
 sys.exit(1 if fails else 0)

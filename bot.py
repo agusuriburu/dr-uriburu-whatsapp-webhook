@@ -6,11 +6,11 @@ Stdlib only. No dependencies.
 Source of truth for prices and replies: Base de conocimiento IA -
 Dr. Uriburu (PDF, 9 December 2026), extracted to
 base-conocimiento-dr-uriburu.md. Its price table overrides Docfav.
-The bot always answers as Dr. Uriburu, in Spanish from Spain, warm,
-using "tu", in short messages of 2 to 4 lines. It never promises an
-exact result or duration, never diagnoses, and never invents prices,
-hours or services. Brands: hyaluronic acid Teoxane and Vivacy,
-botulinum toxin Azzalure, from Galderma. No other brands are named.
+The bot answers as Alba, la asistente del doctor (never as the
+doctor), warm, using "tu", in short messages of 1 to 6 lines. It
+never promises an exact result or duration, never diagnoses, and
+never invents prices, hours or services. Brands are named only
+when the patient asks.
 
 Conversation engine (rebuilt from scratch 10 December 2026, at
 Agustin's demand - the old engine could not hold a conversation in
@@ -22,8 +22,10 @@ conversation - the ONLY re-introduction allowed is after 24h without
 contact, when the conversation restarts. After the greeting the bot
 waits for the patient and never assumes the treatment. The price is
 sent ONLY when the patient asks for more information or the price;
-the first explanation has no price and ends "¿Quieres que te cuente
-más, o te paso el presupuesto?" Each treatment is answered with its
+the first explanation has no price; once the price is asked it is
+given in that same reply, with no repeated closing question and
+the valoración-presencial concept said only once per conversation.
+Each treatment is answered with its
 own mechanism and active ingredient only, never mixed. When the
 patient names several treatments at once, the bot answers EVERY one,
 each in its own short message, in order. When the patient raises a
@@ -42,7 +44,7 @@ name + the WhatsApp phone number, it books in Docfav: it creates
 the client first when the number is not a Docfav client yet,
 then the appointment. It never uses force=true and never invents
 availability: if Docfav is unreachable it passes the booking to
-the team and creates nothing. After creating, it re-reads Docfav
+the doctor and creates nothing. After creating, it re-reads Docfav
 to verify the appointment exists before confirming it to the
 patient. The confirmation states the exact day/time in
 Europe/Madrid wording and, for a valoración, the 30 EUR seña
@@ -200,9 +202,8 @@ Reply rules (Agustin, 9 December 2026, voice simulation):
   - Investigate first: when the zone or result matters, ask the
     specific question before giving developed info (zone, result
     wanted, area, since when...). The first developed explanation
-    has NO price and ends "¿Quieres que te cuente más, o te paso el
-    presupuesto?" The price/budget is given only when the patient
-    asks for more info or specifically asks the price.
+    has NO price. The price is given only when the patient asks
+    for more info or specifically asks the price, in that reply.
   - Labios, exact flow: first reply explains the treatment and asks
     what result they want; once they say the result, ONLY "Todo eso
     te lo explica el doctor antes de realizar el tratamiento,
@@ -229,24 +230,28 @@ Reply rules (Agustin, 9 December 2026, voice simulation):
     is answered in the context of the treatment already discussed,
     never with the fallback. generate_reply takes the sender's
     context {"topic", "stage"} and returns the updated context.
-  - Alarm signals, complaints, medical questions, appointment changes
-    or cancellations, and requests to talk to a person are escalated:
-    the bot says it passes the conversation to the team or doctor
-    instead of answering, and gives the urgent message from the PDF
-    when the signal is an alarm.
+  - Alarm signals, complaints, medical questions and requests to
+    talk to a person are escalated to the doctor. Appointment
+    changes are autonomous (Agustin, 23 Dec 2026): Alba moves the
+    cita in Docfav and notifies Agustin of every change; cancelling
+    only on the patient's explicit request, also notified. Photos
+    are passed to the doctor for him to see and answer; audio is
+    derived/notified without transcription.
   - Botox prices depend on women or men and on the number of zones.
     Women are given first when the message does not say; men prices
     are noted as different.
-  - A plain greeting gets the Dr. Uriburu greeting and asks which
-    treatment the patient is interested in.
-  - Anything else gets "¿Por qué tratamiento preguntas?" Never say
-    "Te confirmo eso con la clínica y te digo". Never ask for a
-    day/time except when the patient asks availability or shows
-    interest in booking a valoración.
-  - Replies are short, 2 to 4 lines, in Spanish, always as
-    Dr. Uriburu.
+  - A plain greeting gets the Alba greeting by Madrid time of day
+    and asks how she can help; the treatment is never assumed.
+  - Never say "Te confirmo eso con la clínica y te digo". Never
+    ask for a day/time except when the patient asks availability
+    or shows interest in booking.
+  - Replies are short, 1 to 6 lines, simple and direct, always
+    as Alba, la asistente del doctor. One conversation at a time
+    (global send/generation lock, Agustin 23 Dec 2026).
 """
 import copy
+import hashlib
+import hmac
 import json
 import os
 import random
@@ -301,6 +306,7 @@ def _state_dir():
 
 STATE_DIR = _state_dir()
 LOG_FILE = os.path.join(STATE_DIR, "incoming-messages.jsonl")
+PENDING_BATCHES_FILE = os.path.join(STATE_DIR, "pending-batches.json")
 GRAPH_BASE = "https://graph.facebook.com/v21.0"
 BUSINESS_NUMBER = "34684733362"
 RESET_AFTER = timedelta(hours=24)
@@ -795,8 +801,6 @@ MEDICAL_KEYWORDS = [
 ESCALATE_KEYWORDS = [
     "hablar con una persona", "hablar con el doctor", "quiero hablar con alguien",
     "pasame con una persona", "atencion humana", "quiero hablar con una persona",
-    "cambiar mi cita", "cancelar mi cita", "cambiar la cita",
-    "cancelar la cita", "mover mi cita", "cambiar la hora",
     # Agustin, 19 Dec 2026: data rights / invoices derive.
     "borrar mis datos", "eliminar mis datos", "acceso a mis datos",
     "mis derechos sobre mis datos", "necesito una factura",
@@ -1023,8 +1027,8 @@ def _existing_appointment_question(norm):
                                  "misma visita"))
     return bringing and addon
 PHOTO_REPLY = (
-    "Gracias por la foto, se la paso al doctor para una primera orientación. El plan y "
-    "el presupuesto exacto se dan en la valoración presencial."
+    "Gracias por la foto. Se la paso al doctor para que la vea y "
+    "te responda él."
 )
 
 
@@ -1426,7 +1430,7 @@ def _fresh_state():
             "booking_slots": [], "booking_service_id": None,
             "booking_service_name": None, "booking_duration": 30,
             "booking_fullname": None, "booking_firstname": None,
-            "booking_lastname": None, "booking_client_id": None,
+            "booking_lastname": None, "booking_client_id": None, "change_appointment": None,
             "history": []}
 
 
@@ -1723,9 +1727,17 @@ def _docfav_next_appointment(client_id):
     if best is None: return None
     when = _parse_utc(best["booked_from"])
     local = when.astimezone(MADRID_TZ) if when else None
+    end = _parse_utc(best.get("booked_to") or "")
+    duration = int((end - when).total_seconds() // 60) if when and end else 30
     return {"service": (best.get("service_name") or "").strip().rstrip("."),
             "date": local.date().isoformat() if local else best["booked_from"][:10],
-            "time": local.strftime("%H:%M") if local else ""}
+            "time": local.strftime("%H:%M") if local else "",
+            "id": best.get("id"), "service_id": best.get("service_id"),
+            "client_id": best.get("client_id"),
+            "booked_from": best.get("booked_from"),
+            "booked_to": best.get("booked_to"),
+            "duration": duration if duration > 0 else 30,
+            "status": best.get("status")}
 
 
 def _docfav_patient_lookup(sender):
@@ -1752,6 +1764,7 @@ def _docfav_patient_lookup(sender):
         info["next_service"] = nxt["service"]
         info["next_date"] = nxt["date"]
         info["next_time"] = nxt["time"]
+        info["next_appointment"] = nxt
     return info
 
 
@@ -1891,6 +1904,82 @@ def _docfav_post(path, payload):
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return None
+
+
+def _docfav_write(method, path, payload=None):
+    """One Docfav API write (PUT/DELETE). Parsed JSON or None."""
+    key = _env("DOCFAV_API_KEY")
+    if not key:
+        return None
+    url = DOCFAV_BASE + path.replace("{clinic}", DOCFAV_CLINIC_ID)
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=body, method=method, headers={
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Muse-Docfav-Connector/1.0",
+        "X-Api-Key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {"data": {}}
+    except Exception:
+        return None
+
+
+def _docfav_appointments_on(day):
+    """All appointments on one Madrid date, or None if unreadable."""
+    path = ("/backofficeclinics/{clinic}/availability?"
+            "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
+            "result_type=appointments&local_start_date=%s&"
+            "local_end_date=%s"
+            % ((day - timedelta(days=1)).isoformat(), day.isoformat(),
+               day.isoformat(), day.isoformat()))
+    data = _docfav_get(path)
+    if data is None:
+        return None
+    return (data.get("data") or {}).get("appointments") or []
+
+
+def _docfav_find_appointment(client_id, start_utc):
+    """Existing non-cancelled appointment for client at start, or
+    None; "LOOKUP_FAILED" when Docfav could not be read.
+    Idempotency check before creating/retrying (23 Dec 2026)."""
+    start = _parse_utc(start_utc)
+    if start is None:
+        return None
+    appts = _docfav_appointments_on(start.astimezone(MADRID_TZ).date())
+    if appts is None:
+        return "LOOKUP_FAILED"
+    for appt in appts:
+        if appt.get("client_id") != client_id:
+            continue
+        if appt.get("status") in ("cancelled", "no_show"):
+            continue
+        if _parse_utc(appt.get("booked_from") or "") == start:
+            return appt
+    return None
+
+
+def _docfav_appointment_status(appointment_id, day):
+    """Status of one appointment re-read from Docfav: its status
+    string, "gone" when absent, or None when unreadable."""
+    appts = _docfav_appointments_on(day)
+    if appts is None:
+        return None
+    for appt in appts:
+        if appt.get("id") == appointment_id:
+            return appt.get("status") or "confirmed"
+    return "gone"
+
+
+def _docfav_cancel_appointment(appointment_id):
+    """Cancel via behaviour endpoint. True when Docfav accepted."""
+    data = _docfav_write(
+        "PUT",
+        "/backofficeclinics/{clinic}/appointments/%s/behaviour"
+        % appointment_id,
+        {"behaviour": "cancelled"})
+    return data is not None
 
 
 def _docfav_day_slots(day):
@@ -2369,21 +2458,48 @@ def _book_appointment(state, sender):
         if not client_id:
             return ("failed", _team_booking_reply(state), state)
         state["booking_client_id"] = client_id
+    # Idempotency (23 Dec 2026): never create a second cita for the
+    # same client at the same start - a previous attempt may have
+    # created it and timed out, or the patient repeated the choice.
+    existing = _docfav_find_appointment(client_id, start_iso)
+    if existing == "LOOKUP_FAILED":
+        return ("failed", _team_booking_reply(state), state)
+    if existing:
+        name = (state.get("patient_name")
+                or state.get("booking_firstname")
+                or (state.get("booking_fullname") or "").split(" ")[0])
+        state["stage"] = "done"
+        state["topic"] = None
+        state["booking_for"] = None
+        return ("booked", _confirmation_text(name, day_iso, time_str),
+                state)
     appt_id = _docfav_create_appointment(client_id, service_id,
                                          start_iso, end_iso)
     if not appt_id:
-        return ("failed", _team_booking_reply(state), state)
+        # The POST may have created it and timed out: re-read before
+        # declaring failure, so a retry never duplicates it.
+        existing = _docfav_find_appointment(client_id, start_iso)
+        if not existing or existing == "LOOKUP_FAILED":
+            return ("failed", _team_booking_reply(state), state)
     verified = _docfav_verify_appointment(client_id, start_iso)
     for _ in range(3):
         if verified:
             break
         time.sleep(2)
         verified = _docfav_verify_appointment(client_id, start_iso)
-    # Docfav returned a creation id: the cita exists even if the
-    # re-read lags. Confirm it; never pass a created booking to
-    # the team as unconfirmed.
-    # verified True, or None (re-read failed but creation returned
-    # an id): the booking exists as far as Docfav reported it.
+    if not verified:
+        # Created (or possibly created) but NOT verified on re-read:
+        # never confirm an unverified cita to the patient. Alert
+        # Agustin; the idempotency check above prevents a duplicate
+        # if the patient writes again.
+        if sender:
+            _queue_unknown(
+                sender,
+                "REVISAR: cita creada sin verificar en Docfav %s %s"
+                % (day_iso, time_str))
+        state["stage"] = "escalated"
+        state["takeover_until"] = _takeover_until_iso()
+        return ("failed", _team_booking_reply(state), state)
     # Agustin (11 December 2026, Paula case): once the appointment
     # is closed, send the Docfav pre-confirmation message
     # ("Confirmacion de cita 2") with the patient's name and the
@@ -2584,6 +2700,17 @@ def _structured_event(sender, text):
                     dedupe_key="cita|%s|%s" % (sender, norm),
                     window_hours=24 * 30,
                     notify_text="Se agendó una nueva cita al paciente %s." % who)
+    if raw.startswith(("CAMBIO CITA:", "CANCELACION CITA:")):
+        kind = ("cambio_cita" if raw.startswith("CAMBIO")
+                else "cancelacion_cita")
+        detail = raw.split(":", 1)[-1].strip()
+        return dict(base, event_type=kind, notify=True,
+                    reason=detail,
+                    dedupe_key="%s|%s|%s" % (kind, sender, norm[:160]),
+                    window_hours=24 * 30,
+                    notify_text="%s: paciente %s. %s" % (
+                        "CAMBIO DE CITA" if kind == "cambio_cita"
+                        else "CANCELACIÓN DE CITA", who, detail))
     if raw.startswith("REVISAR RECORDATORIO"):
         return dict(base, event_type="recordatorio_cita", notify=False,
                     reason="pidió que se le recuerde su cita",
@@ -2692,6 +2819,8 @@ def _structured_event(sender, text):
 def _event_question_text(event):
     """Clear one-line label for the cron / pending list."""
     labels = {"nueva_cita": "NUEVA CITA",
+              "cambio_cita": "CAMBIO DE CITA",
+              "cancelacion_cita": "CANCELACIÓN DE CITA",
               "urgente_post_tratamiento": "URGENTE post tratamiento"}
     label = labels.get(event["event_type"], "REVISAR")
     text = "%s: %s" % (label, event["notify_text"])
@@ -4654,8 +4783,335 @@ def _appointment_info_reply(norm, state, sender=None):
     return None
 
 
+# --- Autonomous appointment changes (Agustin, 23 Dec 2026) -------------
+# "Cambios, se puede realizar como autónomo, que se me avise frente a
+# cada cambio": Alba moves the cita in Docfav herself and notifies
+# Agustin of EVERY change (structured CAMBIO/CANCELACION event).
+# Cancelling only on the patient's explicit request. Reminder replies:
+# Mover -> autonomous move flow, No podré asistir -> autonomous
+# cancel, Confirmo -> silence. Docfav is verified before and after;
+# never duplicate (create new + verify, then cancel old + verify);
+# occupied target -> real alternatives from Docfav.
+
+_CANCEL_PHRASES = (
+    "cancelar mi cita", "cancelar la cita", "cancelar cita",
+    "quiero cancelar", "anular mi cita", "anular la cita",
+    "anular cita", "no podre asistir", "no puedo asistir",
+    "no podre ir a mi cita", "no puedo ir a mi cita",
+    "no voy a poder asistir", "no voy a poder ir",
+)
+_MOVE_PHRASES = (
+    "mover mi cita", "mover la cita", "mover cita", "moverlo",
+    "moverla", "cambiar mi cita", "cambiar la cita", "cambiar cita",
+    "cambiar la hora", "cambiar el dia", "cambiarlo", "cambiarla",
+    "reprogramar", "pasar mi cita", "pasar la cita",
+    "adelantar mi cita", "adelantar la cita", "atrasar mi cita",
+    "mover mi turno", "cambiar mi turno", "mover el turno",
+    "cambiar el turno",
+)
+
+
+def _fresh_next_appointment(state, sender):
+    """Next cita re-read from Docfav (never stale state), or None.
+    Returns (appointment_or_None, state, checked_bool)."""
+    state = _ensure_docfav_checked(sender, state)
+    client_id = state.get("client_id")
+    if not client_id:
+        return None, state, bool(state.get("patient_checked"))
+    if not _env("DOCFAV_API_KEY"):
+        return state.get("next_appointment"), state, False
+    nxt = _docfav_next_appointment(client_id)
+    state = dict(state)
+    if nxt:
+        state["next_appointment"] = nxt
+        state["next_date"] = nxt["date"]
+        state["next_time"] = nxt["time"]
+        state["next_service"] = nxt["service"]
+    else:
+        state["next_appointment"] = None
+        state["next_date"] = None
+        state["next_time"] = None
+        state["next_service"] = None
+    return nxt, state, True
+
+
+def _appt_when_es(appt):
+    try:
+        return _format_fecha_larga(appt["date"], appt["time"])
+    except Exception:
+        return "%s a las %s" % (appt.get("date"), appt.get("time"))
+
+
+def _change_fail(state, sender, text, reason):
+    if sender:
+        _queue_unknown(sender, "REVISAR: %s: %s" % (reason, text))
+    return _wrap([TEAM_HANDOFF_REPLY], dict(
+        state, stage="escalated", greeted=True,
+        takeover_until=_takeover_until_iso()))
+
+
+def _execute_cancel(state, sender, text, appt):
+    """Cancel the cita in Docfav, verify, notify Agustin."""
+    old_day = date.fromisoformat(appt["date"])
+    if not _docfav_cancel_appointment(appt["id"]):
+        # May have cancelled and timed out: verify before failing.
+        status = _docfav_appointment_status(appt["id"], old_day)
+        if status not in ("cancelled", "gone"):
+            return _change_fail(state, sender, text,
+                                "no se pudo cancelar la cita en Docfav")
+    status = _docfav_appointment_status(appt["id"], old_day)
+    if status not in ("cancelled", "gone"):
+        return _change_fail(state, sender, text,
+                            "cancelación sin verificar en Docfav")
+    if sender:
+        _queue_unknown(
+            sender,
+            "CANCELACION CITA: canceló su cita del %s (%s); "
+            "verificado en Docfav" % (_appt_when_es(appt),
+                                      appt.get("service") or "cita"))
+    state = dict(state, stage="done", topic=None,
+                 change_appointment=None, next_appointment=None,
+                 next_date=None, next_time=None, next_service=None,
+                 takeover_until=_takeover_until_iso())
+    return _wrap([
+        "Listo, tu cita del %s quedó cancelada." % _appt_when_es(appt),
+        "Cuando quieras retomarla, escríbenos y te buscamos hueco.",
+    ], state)
+
+
+def _execute_move(state, sender, text, appt, day, time_str):
+    """Move: create new (idempotent) + verify, cancel old + verify,
+    notify Agustin. Occupied -> real alternatives, old cita kept."""
+    duration = int(appt.get("duration") or 30)
+    client_id = appt.get("client_id") or state.get("client_id")
+    service_id = appt.get("service_id")
+    if not client_id or not service_id:
+        return _change_fail(state, sender, text,
+                            "cita sin datos para mover en Docfav")
+    start_local = datetime(day.year, day.month, day.day,
+                           int(time_str[:2]), int(time_str[3:5]),
+                           tzinfo=MADRID_TZ)
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = start_utc + timedelta(minutes=duration)
+    start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if appt.get("date") == day.isoformat() and \
+            appt.get("time") == time_str:
+        return _wrap(["Tu cita ya está para el %s."
+                      % _format_fecha_larga(day.isoformat(), time_str)],
+                     dict(state, stage="done", change_appointment=None))
+    existing = _docfav_find_appointment(client_id, start_iso)
+    if existing == "LOOKUP_FAILED":
+        return _change_fail(state, sender, text,
+                            "Docfav no responde al mover la cita")
+    if not existing:
+        free = _docfav_is_start_free(day, time_str, duration)
+        if free is None:
+            return _change_fail(state, sender, text,
+                                "Docfav no responde al mover la cita")
+        if not free:
+            offered = _docfav_offer_slots(day, state.get("part"),
+                                          duration)
+            if offered is None:
+                return _change_fail(state, sender, text,
+                                    "Docfav no responde al mover la cita")
+            if not offered:
+                return _wrap([
+                    "Ese hueco está ocupado y no queda ninguno libre "
+                    "en los próximos días. Tu cita sigue como estaba, "
+                    "para el %s." % _appt_when_es(appt)],
+                    dict(state, stage="done", change_appointment=None))
+            state = dict(state, stage="change_slots",
+                         change_appointment=appt,
+                         booking_slots=offered)
+            return _wrap([
+                "Ese hueco está ocupado. Lo más cercano que hay es "
+                "%s. ¿Te viene bien alguno? Tu cita actual sigue "
+                "reservada mientras tanto."
+                % _format_slot_options(offered)], state)
+        new_id = _docfav_create_appointment(client_id, service_id,
+                                            start_iso, end_iso)
+        if not new_id:
+            existing = _docfav_find_appointment(client_id, start_iso)
+            if not existing or existing == "LOOKUP_FAILED":
+                return _change_fail(
+                    state, sender, text,
+                    "no se pudo crear la nueva cita al moverla")
+    verified = _docfav_verify_appointment(client_id, start_iso)
+    for _ in range(3):
+        if verified:
+            break
+        time.sleep(2)
+        verified = _docfav_verify_appointment(client_id, start_iso)
+    if not verified:
+        return _change_fail(state, sender, text,
+                            "nueva cita sin verificar al moverla")
+    old_day = date.fromisoformat(appt["date"])
+    if not _docfav_cancel_appointment(appt["id"]):
+        status = _docfav_appointment_status(appt["id"], old_day)
+        if status not in ("cancelled", "gone"):
+            return _change_fail(
+                state, sender, text,
+                "nueva cita creada pero la anterior no se canceló")
+    status = _docfav_appointment_status(appt["id"], old_day)
+    if status not in ("cancelled", "gone"):
+        return _change_fail(
+            state, sender, text,
+            "nueva cita creada pero la anterior sigue activa")
+    if sender:
+        _queue_unknown(
+            sender,
+            "CAMBIO CITA: movió su cita del %s al %s (%s); "
+            "verificado en Docfav" % (
+                _appt_when_es(appt),
+                _format_fecha_larga(day.isoformat(), time_str),
+                appt.get("service") or "cita"))
+    state = dict(state, stage="done", topic=None,
+                 change_appointment=None, booking_slots=[],
+                 next_date=day.isoformat(), next_time=time_str,
+                 next_service=appt.get("service"),
+                 takeover_until=_takeover_until_iso())
+    return _wrap([
+        "Listo, tu cita quedó cambiada para el %s."
+        % _format_fecha_larga(day.isoformat(), time_str),
+        "Te esperamos en Carrer de Saragossa 58, Bajos 3, "
+        "08006 Barcelona.",
+    ], state)
+
+
+def _offer_change_slots(state, sender, text, appt, day, part):
+    duration = int(appt.get("duration") or 30)
+    offered = _docfav_offer_slots(day, part, duration)
+    if offered is None:
+        return _change_fail(state, sender, text,
+                            "Docfav no responde al mover la cita")
+    if not offered:
+        return _wrap([
+            "No queda ningún hueco libre en los próximos días. "
+            "Tu cita sigue como estaba, para el %s."
+            % _appt_when_es(appt)],
+            dict(state, stage="done", change_appointment=None))
+    state = dict(state, stage="change_slots", change_appointment=appt,
+                 booking_slots=offered, part=part)
+    return _wrap([
+        "Claro. Tu cita es el %s. Tengo hueco %s. ¿Cuál te viene "
+        "mejor?" % (_appt_when_es(appt),
+                    _format_slot_options(offered))], state)
+
+
+def _change_cancel_reply(norm, state, text, sender):
+    """Autonomous move/cancel. (replies, state) or None."""
+    stage = state.get("stage")
+    in_change = stage in ("change_slots", "change_part")
+    wants_cancel = _contains_any(norm, _CANCEL_PHRASES)
+    wants_move = _contains_any(norm, _MOVE_PHRASES)
+    if not (in_change or wants_cancel or wants_move):
+        return None
+    # A question about cancelling/changing is information, not an
+    # order: "¿puedo cancelar?" / "¿se puede mover?" still act -
+    # the patient is asking to do it. Pure policy questions derive
+    # through the normal flow instead.
+    if _contains_any(norm, ("politica de cancelacion",
+                            "que pasa si cancelo",
+                            "penalizacion por cancelar")):
+        return None
+    appt = state.get("change_appointment") if in_change else None
+    if not appt:
+        appt, state, checked = _fresh_next_appointment(state, sender)
+    if not appt:
+        if sender:
+            _queue_unknown(
+                sender,
+                "REVISAR: pidió %s pero no se ve cita próxima: %s"
+                % ("cancelar" if wants_cancel else "mover", text))
+        return _wrap([
+            "No veo una cita próxima a tu nombre en la agenda. "
+            "Se lo paso al doctor para que lo revise y te confirme."],
+            dict(state, stage="escalated", greeted=True,
+                 takeover_until=_takeover_until_iso()))
+    if wants_cancel and not in_change:
+        return _execute_cancel(state, sender, text, appt)
+    if wants_cancel and in_change:
+        return _execute_cancel(state, sender, text, appt)
+    # Move: explicit day/time in this message closes it.
+    day = _resolve_day(text, norm)
+    time_str = _parse_time_in_text(norm)
+    offered = state.get("booking_slots") or []
+    if in_change and offered:
+        # Bare number matching an offered hour closes that slot.
+        bare = re.fullmatch(r"(\d{1,2})(?:\s*(?:hs|h))?", norm.strip())
+        if bare:
+            hour = int(bare.group(1))
+            matches = [o for o in offered
+                       if int(o["time"][:2]) == hour]
+            if len(matches) == 1:
+                slot = matches[0]
+                return _execute_move(
+                    state, sender, text, appt,
+                    date.fromisoformat(slot["date"]), slot["time"])
+            if matches and day is None:
+                return _wrap([
+                    "Disculpa, ¿de qué día me estás hablando?"],
+                    dict(state, pending_slot_time="%02d:00" % hour))
+        if time_str:
+            matches = [o for o in offered if o["time"] == time_str]
+            if day is not None:
+                return _execute_move(state, sender, text, appt,
+                                     day, time_str)
+            if len(matches) == 1:
+                slot = matches[0]
+                return _execute_move(
+                    state, sender, text, appt,
+                    date.fromisoformat(slot["date"]), slot["time"])
+            if len(matches) > 1:
+                return _wrap([
+                    "Disculpa, ¿de qué día me estás hablando?"],
+                    dict(state, pending_slot_time=time_str))
+            # Named a time that was not offered: check it for the
+            # offered day (or the cita day) in Docfav.
+            target_day = day or date.fromisoformat(offered[0]["date"])
+            return _execute_move(state, sender, text, appt,
+                                 target_day, time_str)
+        if day is not None:
+            pending = state.get("pending_slot_time")
+            if pending:
+                return _execute_move(state, sender, text, appt,
+                                     day, pending)
+            return _offer_change_slots(state, sender, text, appt,
+                                       day, state.get("part"))
+        part = _part_of_day(norm)
+        if part:
+            return _offer_change_slots(
+                state, sender, text, appt,
+                date.fromisoformat(appt["date"]), part)
+        return _wrap([
+            "¿Cuál de esos huecos te viene mejor?"], state)
+    if day is not None and time_str:
+        return _execute_move(state, sender, text, appt, day, time_str)
+    if time_str and not in_change:
+        # "moverlo a las 17" - same day as the cita unless that
+        # time already passed today for a today cita.
+        return _execute_move(state, sender, text, appt,
+                             date.fromisoformat(appt["date"]), time_str)
+    part = _part_of_day(norm)
+    if day is not None:
+        return _offer_change_slots(state, sender, text, appt, day, part)
+    if part:
+        return _offer_change_slots(
+            state, sender, text, appt,
+            date.fromisoformat(appt["date"]), part)
+    if stage == "change_part":
+        return _wrap([
+            "¿Prefieres por las mañanas o por las tardes?"], state)
+    return _wrap([
+        "Claro, te la muevo. Tu cita es el %s. ¿Prefieres por las "
+        "mañanas o por las tardes?" % _appt_when_es(appt)],
+        dict(state, stage="change_part", change_appointment=appt))
+
+
 def _reminder_reply_action(norm):
-    """Recordatorio template quick reply: silence + Agustin."""
+    """Recordatorio template quick reply (Agustin 23 Dec 2026):
+    Confirmo silence; Mover/No podré act autonomously + notify."""
     lines = norm.splitlines() or [norm]
     # Combined batch norm joins lines with spaces: also try prefixes.
     if len(lines) == 1:
@@ -4717,12 +5173,19 @@ def generate_replies(text, state=None, sender=None):
         state["gender"] = "female"
 
     reminder_action = _reminder_reply_action(norm)
-    if reminder_action:
+    if reminder_action == "CONFIRMO":
         if sender:
             _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
                            + reminder_action + ": " + text)
         return [], dict(state, stage="escalated",
                         takeover_until=_takeover_until_iso())
+    if reminder_action:
+        # Mover / No podrá asistir: autonomous (23 Dec 2026).
+        change = _change_cancel_reply(
+            "quiero mover la cita" if reminder_action == "MOVER CITA"
+            else "quiero cancelar la cita", state, text, sender)
+        if change:
+            return change
     # The whole open conversation is the context (Agustin,
     # 10 December 2026): answer like Rumba - from the full history,
     # never from the latest message alone. Rebuild any context the
@@ -4765,6 +5228,9 @@ def generate_replies(text, state=None, sender=None):
         if sender:
             _queue_unknown(sender, "REVISAR clinico: " + text)
         return _wrap([MEDICAL_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
+    change = _change_cancel_reply(norm, state, text, sender)
+    if change:
+        return change
     if _contains_any(norm, ESCALATE_KEYWORDS):
         if sender:
             _queue_unknown(sender, "REVISAR derivacion: " + text)
@@ -5321,22 +5787,20 @@ def _claude_system_prompt(state, text):
         "pidió el precio, dáselo directamente en la misma "
         "respuesta: NUNCA le preguntes antes \"¿Quieres que te "
         "cuente más, o te paso el presupuesto?\" (Agustin, 15 de "
-        "diciembre de 2026, caso Sol). Esa pregunta de cierre solo "
-        "va cuando todavía no pidió precio ni más información, y "
-        "nunca al final de cada mensaje si se sigue hablando del "
-        "mismo tema: una sola pregunta de cierre por tema.\n"
+        "diciembre de 2026, caso Sol), ni repitas esa pregunta de "
+        "cierre al final de cada mensaje del mismo tema.\n"
         "- Nunca cierres con \"¿Quieres que lo dejemos "
         "reservado?\" En su lugar, cierra con este concepto, "
         "redactado con naturalidad y no siempre textual: en su "
         "caso la zona a tratar la definiría con el doctor, y "
         "siempre recomendamos acudir a una cita presencial para "
-        "realizar la valoración (Agustin, 15 de diciembre de "
+        "realizar la valoración (Agustin, 15 de diciembre de 2026), "
+        "una sola vez por conversación.\n"
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "- Ejemplo Liseth bruxismo (Agustin, 22 de diciembre de 2026, capturas de su respuesta manual): saludo corto por nombre y presentándote como Alba, la asistente del doctor (nunca 'somos el equipo del Dr Uriburu'); explicación breve en un mensaje: el tratamiento busca relajar la musculatura, reducir la fuerza de contracción y aliviar los dolores matutinos o cotidianos en la mandíbula, se utiliza toxina botulínica. Si pregunta el procedimiento: se pincha en ambos laterales del rostro y en el músculo temporal, se utiliza un vial de toxina botulínica. Precio en mensaje corto separado: 'Tiene un valor de 320€', y aparte: 'Se realiza una revisión a los 15/20 días' (mensajes separados con ---MSG---). Si pregunta cada cuánto / si es cada mes: no, se puede repetir a partir de los 4 meses, luego de eso cuando desee.\n"
         "- Respuestas sencillas y directas (Agustin, 22 de diciembre de 2026, ejemplo Liseth como variable general de respuesta en conversación): responde sencillo y directo, mensajes cortos separados, una idea por mensaje, sin rodeos, sin repetir la valoración y sin textos largos de relleno. El precio, cuando lo preguntan, va corto y aparte en su propio mensaje (ej. 'Tiene un valor de 320€'); la revisión u otro dato breve también aparte si encaja. Separa con ---MSG---.\n"
         "- Valoración presencial una sola vez (Agustin, 22 de diciembre de 2026, caso Alexia nariz/ojeras/armonización): el concepto de que la zona se define/termina de valorar con el doctor en una cita/consulta presencial para la valoración se dice UNA sola vez por conversación. Si ya lo dijiste en un mensaje anterior, NO lo repitas en las respuestas siguientes (ej. ojeras 320 € o armonización desde 580 € se responden sin volver a decirlo), ni repitas el cierre '¿Quieres que te cuente más, o te paso el presupuesto?'. Solo vuelve a mencionarse si la paciente lo vuelve a preguntar, pregunta cómo seguir o por la cita, o al cerrar la reserva; aclararlo una vez se entiende.\n"
-        "2026).\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "
         "responde a TODOS, cada uno en su propio mensaje, en el orden "
         "en que los nombró, sin mezclarlos y sin dejar ninguno sin "
@@ -5633,7 +6097,7 @@ def _claude_system_prompt(state, text):
         "que no estén en la base. Deriva al doctor, además de lo ya "
         "reglado, si: pide una persona o al doctor, hay queja o "
         "resultado que no le gusta, preguntas clínicas/de salud/de "
-        "candidatura, fotos para valorar, datos médicos, no está en "
+        "candidatura, datos médicos, no está en "
         "la base, pagos/devoluciones/facturas no resolubles, "
         "derechos sobre sus datos, la conversación da vueltas sin "
         "avanzar tras dos intentos, o es menor de 18 (nunca "
@@ -5668,8 +6132,11 @@ def _claude_system_prompt(state, text):
         "de 1 a 6 líneas, partiendo explicaciones si hace falta. "
         "9) Número no registrado en Docfav: paciente nuevo; "
         "registrado: responde siempre con la información de la "
-        "base de datos, sin repreguntar. 10) Cambiar o cancelar "
-        "cita: deriva directo al doctor, sin verificar titular. "
+        "base de datos, sin repreguntar. 10) Cambiar cita: "
+        "autónomo en Docfav avisando a Agustin en cada cambio; "
+        "cancelar solo si el paciente lo pide explícito, también "
+        "avisando (Agustin, 23 de diciembre de 2026; el sistema lo "
+        "ejecuta, tú nunca confirmes un cambio por tu cuenta). "
         "11) Si no sabes: frase de confirmarlo con el doctor y "
         "flujo de borrador aprobado por Agustin. 12) Queja: "
         "recoger y derivar al doctor, sin pedir foto ni día. "
@@ -5693,6 +6160,14 @@ def _claude_system_prompt(state, text):
         "espejo con respecto a las arrugas de expresión? Así te "
         "explico con precisión lo que mejor encaja.' Nunca esa "
         "pregunta genérica sin referente.\n"
+        "DECISIONES 23/12 (Agustin, prevalecen): cambios de cita "
+        "autónomos con aviso a Agustin en cada cambio; cancelar "
+        "solo a pedido explícito del paciente. Una conversación "
+        "por vez. Fotos: se valoran en contexto sin diagnosticar "
+        "ni decidir tratamiento y se derivan al doctor para que "
+        "las vea y responda él; el bot no sigue esa conversación. "
+        "Audio: sin transcripción, se deriva/avisa como hasta "
+        "ahora.\n"
         "FORMATO DE RESPUESTA: devuelve solo el texto de los mensajes, "
         "un mensaje por tema, separados por una línea que sea "
         "exactamente ---MSG---. Nada de explicaciones fuera de los "
@@ -5805,13 +6280,19 @@ def generate_replies_claude(text, state=None, sender=None):
         state["stage"] = "asked"
 
     reminder_action = _reminder_reply_action(norm)
-    if reminder_action:
+    if reminder_action == "CONFIRMO":
         if sender:
             _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
                            + reminder_action + ": " + text)
         return [], dict(state, stage="escalated",
                         takeover_until=_takeover_until_iso()), \
             "script-escalation"
+    if reminder_action:
+        change = _change_cancel_reply(
+            "quiero mover la cita" if reminder_action == "MOVER CITA"
+            else "quiero cancelar la cita", state, text, sender)
+        if change:
+            return change + ("script-booking",)
     # Safety replies never depend on the model: same order as the
     # script engine (escalations first, then closing, then learned).
     mild = _mild_swelling_reply(norm, state, sender, text)
@@ -5843,6 +6324,9 @@ def generate_replies_claude(text, state=None, sender=None):
             _queue_unknown(sender, "REVISAR clinico: " + text)
         return _wrap([MEDICAL_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
+    change = _change_cancel_reply(norm, state, text, sender)
+    if change:
+        return change + ("script-booking",)
     if _contains_any(norm, ESCALATE_KEYWORDS):
         if sender:
             _queue_unknown(sender, "REVISAR derivacion: " + text)
@@ -6522,18 +7006,14 @@ def _load_manual_takeovers_from_env():
             _set_state(number, state)
 
 
-def _send_whatsapp(to, text):
-    """Send one text message. Returns (ok, message_id or error).
-
-    A single attempt only, no retry loop. In DRY_RUN mode no request is
-    made to Meta; the reply is only recorded. The token is never logged.
-    """
+def _send_whatsapp_once(to, text):
+    """One Meta send attempt. (ok, message_id_or_error, transient)."""
     if _env("DRY_RUN") == "1":
-        return True, None
+        return True, None, False
     token = _env("WHATSAPP_TOKEN")
     phone_id = _env("WHATSAPP_PHONE_NUMBER_ID")
     if not token or not phone_id:
-        return False, "missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID"
+        return False, "missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID", False
     body = json.dumps({
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -6553,17 +7033,45 @@ def _send_whatsapp(to, text):
         if messages and messages[0].get("id"):
             with _lock:
                 _bot_sent_ids.add(messages[0]["id"])
-            return True, messages[0]["id"]
-        return False, "unexpected response from Meta"
+            return True, messages[0]["id"], False
+        return False, "unexpected response from Meta", True
     except urllib.error.HTTPError as e:
         try:
             detail = e.read().decode(errors="replace")
         except Exception:
             detail = "HTTP %s" % e.code
-        return False, detail[:500]
+        # Meta rejected the request: 429/5xx are transient and safe
+        # to retry (nothing was accepted); other 4xx are permanent.
+        return False, detail[:500], e.code == 429 or e.code >= 500
     except Exception as e:
-        return False, str(e)[:500]
+        return False, str(e)[:500], True
 
+
+def _send_whatsapp(to, text):
+    """Send one text message with controlled retries.
+
+    Returns (ok, message_id or error). Transient failures (Meta
+    429/5xx rejection, network error, unexpected response) retry
+    with backoff, at most 3 attempts total; a message Meta accepted
+    (id returned) is never resent, and permanent 4xx never retries,
+    so retries do not duplicate a delivered message. In DRY_RUN no
+    request is made. The token is never logged.
+    """
+    delays = [1.0, 3.0]
+    override = _env("WHATSAPP_RETRY_DELAYS")
+    if override:
+        try:
+            delays = [max(0.0, float(x)) for x in override.split(",")]
+        except ValueError:
+            pass
+    ok, result, transient = _send_whatsapp_once(to, text)
+    attempt = 0
+    while not ok and transient and attempt < len(delays):
+        if delays[attempt]:
+            time.sleep(delays[attempt])
+        ok, result, transient = _send_whatsapp_once(to, text)
+        attempt += 1
+    return ok, result
 
 def _extract_text_messages(data):
     """Yield (from_number, message_id, text) for incoming text messages."""
@@ -6625,6 +7133,23 @@ def _extract_non_text_messages(data):
                 sender = (msg.get("from") or "").lstrip("+")
                 if sender and sender != BUSINESS_NUMBER:
                     yield sender, msg.get("id"), msg.get("type") or "unknown"
+
+
+def _non_text_caption(data, msg_id):
+    """Caption of an image/video message, for context. No diagnosis:
+    only what the patient wrote alongside the photo."""
+    for entry in data.get("entry") or []:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            for msg in value.get("messages") or []:
+                if msg.get("id") != msg_id:
+                    continue
+                for kind in ("image", "video", "document"):
+                    cap = ((msg.get(kind) or {}).get("caption")
+                           or "").strip()
+                    if cap:
+                        return cap
+    return ""
 
 
 def _extract_human_takeovers(data):
@@ -6748,9 +7273,71 @@ def _batch_wait_seconds():
 # Pending message batches, one per sender: {"texts": [...],
 # "is_new": bool, "entry": first delivery entry, "timer": Timer}.
 _pending_batches = {}
-# One conversation is answered at a time: only one reply is ever sent
-# at once, so conversations never overlap or mix.
+# One conversation is answered at a time (Agustin, 23 Dec 2026:
+# "una conversación por vez la mantenemos"): the global lock covers
+# generation + sending, so conversations never overlap or mix.
 _send_lock = threading.Lock()
+
+
+def _save_pending_batches():
+    """Persist pending batches so a restart never loses a patient
+    message waiting in the ~55s collection window."""
+    with _lock:
+        snapshot = {}
+        for sender, batch in _pending_batches.items():
+            if not batch.get("texts"):
+                continue
+            snapshot[sender] = {
+                "texts": list(batch["texts"]),
+                "is_new": bool(batch.get("is_new")),
+                "last_at": batch.get("last_at"),
+                "urgent": bool(batch.get("urgent")),
+            }
+    tmp = "%s.%d.tmp" % (PENDING_BATCHES_FILE, threading.get_ident())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(snapshot, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PENDING_BATCHES_FILE)
+    except OSError:
+        pass
+
+
+def _load_pending_batches():
+    """Restore batches saved before a restart and re-arm timers.
+    A batch whose wait already elapsed flushes at once."""
+    try:
+        with open(PENDING_BATCHES_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for sender, saved in data.items():
+        if not isinstance(saved, dict) or not saved.get("texts"):
+            continue
+        entry = {"id": 0, "received_at": _now_iso(),
+                 "acknowledged": False, "delivery": {},
+                 "replies": [], "reply": None, "restored": True}
+        batch = {"texts": list(saved["texts"]),
+                 "is_new": bool(saved.get("is_new")),
+                 "entry": entry, "entries": [entry],
+                 "last_at": saved.get("last_at") or time.time(),
+                 "urgent": bool(saved.get("urgent")), "timer": None}
+        with _lock:
+            if sender in _pending_batches:
+                continue
+            _pending_batches[sender] = batch
+        if batch["urgent"]:
+            wait = 0.0
+        else:
+            wait = max(0.0, batch["last_at"] + _batch_wait_seconds()
+                       - time.time())
+        timer = threading.Timer(wait, _flush_batch, args=(sender,))
+        timer.daemon = True
+        batch["timer"] = timer
+        timer.start()
 
 
 def _flush_batch(sender):
@@ -6770,6 +7357,7 @@ def _flush_batch(sender):
 def _flush_batch_locked(sender):
     with _lock:
         batch = _pending_batches.pop(sender, None)
+    _save_pending_batches()
     if not batch or not batch["texts"]:
         return
     # If Agustin took over this conversation while the batch was
@@ -6840,22 +7428,21 @@ def _flush_batch_locked(sender):
             if old_timer is not None:
                 old_timer.cancel()
             timer.start()
+            _save_pending_batches()
             return
     state["last_activity"] = _now_iso()
-    # Keep the full conversation transcript: every patient message
-    # and every bot reply goes into the persisted history, so the
-    # next reply is generated from the whole conversation, and a
-    # restart never loses what was already discussed.
+    # Transcript: patient messages now; bot replies ONLY after Meta
+    # confirms each send (23 Dec 2026 audit: history must never
+    # claim a reply was sent when it was not).
     for t in batch["texts"]:
         _history_append(state, "patient", t)
-    for t in texts:
-        _history_append(state, "bot", t)
     _set_state(sender, state)
     # Multi-topic replies: one short message per topic, in order, with
     # a short human pause between them - never one long mixed reply.
     reply = {
         "to": sender,
         "texts": texts,
+        "sent_texts": [],
         "text": "\n\n".join(texts),
         "sent": True,
         "engine": engine,
@@ -6866,13 +7453,21 @@ def _flush_batch_locked(sender):
         if i > 0:
             time.sleep(random.uniform(2, 4))
         ok, result = _send_whatsapp(sender, text)
-        if ok and result:
-            reply["message_ids"].append(result)
-            with _lock:
-                _bot_sent_ids.add(result)
+        if ok:
+            if result:
+                reply["message_ids"].append(result)
+                with _lock:
+                    _bot_sent_ids.add(result)
+            _history_append(state, "bot", text)
+            reply["sent_texts"].append(text)
+            _set_state(sender, state)
         if not ok:
             reply["sent"] = False
             reply["error"] = result
+            _queue_unknown(
+                sender,
+                "REVISAR: no se pudo enviar la respuesta de Alba "
+                "por WhatsApp: %s" % text)
             break
     entry = batch["entry"]
     with _lock:
@@ -6928,6 +7523,45 @@ def _process_delivery(entry):
                 continue
             if msg_id:
                 _seen_message_ids.add(msg_id)
+        if mtype == "image":
+            # Fotos (Agustin, 23 Dec 2026): valued in context only
+            # (what the patient sent/wrote, never a diagnosis or a
+            # treatment decision), derived to Agustin to see and
+            # answer himself; Alba does not continue the chat.
+            caption = _non_text_caption(data, msg_id)
+            state = _get_state(sender)
+            topic = state.get("topic")
+            context = caption or (
+                "tema en curso: %s" % topic if topic else "sin texto")
+            _queue_unknown(sender, "REVISAR foto: %s" % context)
+            state["takeover_until"] = _takeover_until_iso()
+            state["stage"] = "escalated"
+            if caption:
+                _history_append(state, "patient",
+                                "[foto] " + caption)
+            _set_state(sender, state)
+            reply = {"to": sender, "text": None, "sent": False,
+                     "skipped": "photo_derived",
+                     "needs_manual_reply": True}
+            if _env("BOT_PAUSED") != "1":
+                with _send_lock:
+                    ok, result = _send_whatsapp(sender, PHOTO_REPLY)
+                if ok:
+                    reply = {"to": sender, "texts": [PHOTO_REPLY],
+                             "text": PHOTO_REPLY, "sent": True,
+                             "engine": "script-escalation",
+                             "message_ids": [result] if result else [],
+                             "needs_manual_reply": True}
+                    _history_append(state, "bot", PHOTO_REPLY)
+                    _set_state(sender, state)
+                else:
+                    reply["error"] = result
+            with _lock:
+                entry.setdefault("replies", []).append(reply)
+                entry["reply"] = reply
+            continue
+        # Audio and other non-text: no transcription (Agustin,
+        # 23 Dec 2026) - derive/notify as before, no reply.
         _queue_unknown(sender, "REVISAR: mensaje %s de paciente, "
                        "revisar en la app" % mtype)
         reply = {"to": sender, "text": None, "sent": False,
@@ -6945,6 +7579,7 @@ def _process_delivery(entry):
             batch = _pending_batches.pop(customer, None)
         if batch is not None and batch.get("timer") is not None:
             batch["timer"].cancel()
+        _save_pending_batches()
     if _env("BOT_PAUSED") == "1":
         for sender, msg_id, text in _extract_text_messages(data):
             with _lock:
@@ -7027,6 +7662,7 @@ def _process_delivery(entry):
             if old_timer is not None:
                 old_timer.cancel()
             timer.start()
+        _save_pending_batches()
 
 
 def _store_delivery(data):
@@ -7053,6 +7689,9 @@ def _store_delivery(data):
 def dispatch_get(path, query):
     """Core GET handler. Returns (status, content_type, body_bytes)."""
     if path == "/health":
+        if _env("REQUIRE_META_APP_SECRET") == "1" and not (
+                _env("META_APP_SECRET") or _env("WHATSAPP_APP_SECRET")):
+            return 503, "text/plain", b"error: META_APP_SECRET missing"
         return 200, "text/plain", b"ok"
     if path == "/webhook":
         mode = query.get("hub.mode", [""])[0]
@@ -7065,7 +7704,7 @@ def dispatch_get(path, query):
     if path == "/messages":
         expected = _queue_key()
         given = query.get("key", [""])[0]
-        if not expected or given != expected:
+        if not expected or not hmac.compare_digest(given, expected):
             return 401, "text/plain", b"unauthorized"
         with _lock:
             pending = [d for d in _deliveries if not d["acknowledged"]]
@@ -7076,7 +7715,7 @@ def dispatch_get(path, query):
         # Same queue key as /messages.
         expected = _queue_key()
         given = query.get("key", [""])[0]
-        if not expected or given != expected:
+        if not expected or not hmac.compare_digest(given, expected):
             return 401, "text/plain", b"unauthorized"
         with _lock:
             pending = [r for r in _pending_approvals
@@ -7089,7 +7728,7 @@ def dispatch_get(path, query):
         # set and the last fallback errors recorded in the log.
         expected = _queue_key()
         given = query.get("key", [""])[0]
-        if not expected or given != expected:
+        if not expected or not hmac.compare_digest(given, expected):
             return 401, "text/plain", b"unauthorized"
         errors = []
         try:
@@ -7111,13 +7750,44 @@ def dispatch_get(path, query):
     return 404, "text/plain", b"not found"
 
 
-def dispatch_post(path, query, raw):
+def _webhook_signature_ok(raw, headers):
+    """Meta X-Hub-Signature-256 check, prepared for when the app
+    secret is configured (META_APP_SECRET / WHATSAPP_APP_SECRET in
+    the host environment, never in code). Production sets
+    REQUIRE_META_APP_SECRET=1 (Agustin, 23 Dec 2026): then a
+    missing secret rejects every unverified webhook. Development
+    and tests leave the flag unset and may run without a secret.
+    With a secret, an invalid or missing signature is rejected."""
+    secret = _env("META_APP_SECRET") or _env("WHATSAPP_APP_SECRET")
+    if not secret:
+        return _env("REQUIRE_META_APP_SECRET") != "1"
+    given = ""
+    for name, value in (headers or {}).items():
+        if name.lower() == "x-hub-signature-256":
+            given = value or ""
+            break
+    expected = "sha256=" + hmac.new(
+        secret.encode(), raw or b"", hashlib.sha256).hexdigest()
+    return hmac.compare_digest(given, expected)
+
+
+def dispatch_post(path, query, raw, headers=None):
     """Core POST handler. Returns (status, content_type, body_bytes)."""
     try:
         data = json.loads(raw.decode() or "{}")
     except Exception:
         data = {"_raw": raw.decode(errors="replace")}
     if path == "/webhook":
+        if not _webhook_signature_ok(raw, headers):
+            if _env("REQUIRE_META_APP_SECRET") == "1" and not (
+                    _env("META_APP_SECRET")
+                    or _env("WHATSAPP_APP_SECRET")):
+                print("ERROR: META_APP_SECRET missing with "
+                      "REQUIRE_META_APP_SECRET=1; webhook rejected",
+                      flush=True)
+                return 503, "text/plain", \
+                    b"META_APP_SECRET not configured"
+            return 403, "text/plain", b"bad signature"
         entry = _store_delivery(data)
         threading.Thread(
             target=_process_delivery, args=(entry,), daemon=True).start()
@@ -7131,7 +7801,7 @@ def dispatch_post(path, query, raw):
         # window passed - then a template is needed instead).
         expected = _queue_key()
         given = query.get("key", [""])[0]
-        if not expected or given != expected:
+        if not expected or not hmac.compare_digest(given, expected):
             return 401, "text/plain", b"unauthorized"
         rec_id = data.get("id")
         reply_text = (data.get("reply") or "").strip()
@@ -7159,7 +7829,7 @@ def dispatch_post(path, query, raw):
         # {"topic": "botox", "stage": "informed", "greeted": true}.
         expected = _queue_key()
         given = query.get("key", [""])[0]
-        if not expected or given != expected:
+        if not expected or not hmac.compare_digest(given, expected):
             return 401, "text/plain", b"unauthorized"
         number = str(data.get("number") or "").lstrip("+").strip()
         if not number.isdigit():
@@ -7195,7 +7865,7 @@ def dispatch_post(path, query, raw):
     if path == "/ack":
         expected = _queue_key()
         given = query.get("key", [""])[0]
-        if not expected or given != expected:
+        if not expected or not hmac.compare_digest(given, expected):
             return 401, "text/plain", b"unauthorized"
         ack_id = data.get("id")
         with _lock:
@@ -7229,7 +7899,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         length = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(length) if length else b"{}"
-        code, ctype, body = dispatch_post(parsed.path, parse_qs(parsed.query), raw)
+        code, ctype, body = dispatch_post(
+            parsed.path, parse_qs(parsed.query), raw,
+            headers=dict(self.headers.items()))
         self._respond(code, ctype, body)
 
 
@@ -7246,7 +7918,12 @@ def application(environ, start_response):
         except ValueError:
             length = 0
         raw = environ["wsgi.input"].read(length) if length else b"{}"
-        code, ctype, body = dispatch_post(path, query, raw)
+        headers = {}
+        if environ.get("HTTP_X_HUB_SIGNATURE_256"):
+            headers["X-Hub-Signature-256"] = \
+                environ["HTTP_X_HUB_SIGNATURE_256"]
+        code, ctype, body = dispatch_post(path, query, raw,
+                                          headers=headers)
     else:
         code, ctype, body = 404, "text/plain", b"not found"
     status_text = {200: "OK", 401: "Unauthorized", 403: "Forbidden",
@@ -7255,6 +7932,9 @@ def application(environ, start_response):
                    [("Content-Type", ctype),
                     ("Content-Length", str(len(body)))])
     return [body]
+
+
+_load_pending_batches()
 
 
 if __name__ == "__main__":

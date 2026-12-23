@@ -190,11 +190,11 @@ r,_=gen("Tengo un hematoma")
 check("adverso hematoma urgente", r==[bot.URGENT_REPLY])
 check("patron rango", bot._availability_pattern(bot._norm("de lunes a viernes por las tardes"))=={i:["tarde"] for i in range(5)})
 check("hora coloquial 4 tarde", bot._parse_time_in_text(bot._norm("a las 4"))=="16:00")
-st={"stage":"slots","topic":"reserva","booking_slots":[{"date":"2026-12-22","time":"16:00"},{"date":"2026-12-29","time":"16:00"}]}
+st={"stage":"slots","topic":"reserva","booking_slots":[{"date":"2026-12-29","time":"16:00"},{"date":"2027-01-05","time":"16:00"}]}
 r,st=bot._slots_reply(bot._norm("16"),st,"16","34600000000")
 check("bare 16 dos dias pregunta", "de qué día" in r)
 r,st=bot._slots_reply(bot._norm("el martes"),st,"el martes","34600000000")
-check("pendiente martes cierra", "22 de diciembre" in r)
+check("pendiente martes cierra", "29 de diciembre" in r)
 
 
 # Bloque Agustin 19 Dec: agregados sin contradecir correcciones
@@ -863,5 +863,45 @@ out = bot._validate_replies(
      "lo revise y te confirme."],
     "quiero mover mi cita", {})
 check("primera derivacion si se dice", len(out) == 1)
+
+# Gina Cravero 23 dic 2026: Agustin "No me avises más por reacciones".
+# Una reacción no encola aviso ni respuesta; una imagen sí sigue avisando.
+def _non_text_delivery(mtype, msg_id):
+    return {"entry": [{"changes": [{"field": "messages", "value": {
+        "contacts": [{"wa_id": "34600752784",
+                      "profile": {"name": "Gina Cravero"}}],
+        "messages": [{"from": "34600752784", "id": msg_id,
+                      "type": mtype,
+                      mtype: {"emoji": "❤️"} if mtype == "reaction"
+                      else {"id": "media-test"}}]}}]}]}
+
+check("reaccion no es mensaje no-texto para avisar",
+      list(bot._extract_non_text_messages(
+          _non_text_delivery("reaction", "wamid.reaction-test"))) == [])
+check("imagen sigue siendo mensaje no-texto para avisar",
+      list(bot._extract_non_text_messages(
+          _non_text_delivery("image", "wamid.image-test")))
+      == [("34600752784", "wamid.image-test", "image")])
+_saved_pending2 = list(bot._pending_approvals)
+_saved_pending_file2 = bot.PENDING_FILE
+bot._pending_approvals[:] = []
+bot.PENDING_FILE = "/tmp/test-pending-approvals-reaction.jsonl"
+_entry_reaction = {"delivery": _non_text_delivery(
+    "reaction", "wamid.reaction-test-2")}
+bot._process_delivery(_entry_reaction)
+check("reaccion no encola aviso ni respuesta",
+      bot._pending_approvals == []
+      and not _entry_reaction.get("replies"))
+_entry_image = {"delivery": _non_text_delivery(
+    "image", "wamid.image-test-2")}
+bot._process_delivery(_entry_image)
+check("imagen encola aviso notify y sin respuesta de Alba",
+      len(bot._pending_approvals) == 1
+      and bot._pending_approvals[-1]["notify"] is True
+      and bot._pending_approvals[-1]["event_type"] == "no_texto"
+      and _entry_image["replies"][0]["text"] is None
+      and _entry_image["replies"][0]["sent"] is False)
+bot._pending_approvals[:] = _saved_pending2
+bot.PENDING_FILE = _saved_pending_file2
 
 sys.exit(1 if fails else 0)

@@ -6602,7 +6602,13 @@ def _extract_text_messages(data):
 
 
 def _extract_non_text_messages(data):
-    """Audio/image/sticker/unsupported: never lose a patient message."""
+    """Audio/image/sticker/unsupported: never lose a patient message.
+
+    Reactions are excluded (Agustin, 23 December 2026: "No me
+    avises más por reacciones"): a reaction is not a new message,
+    so it must not queue a REVISAR notice, notify Agustin, or get
+    a reply from Alba. Every other non-text type still queues.
+    """
     try:
         entries = data.get("entry") or []
     except AttributeError:
@@ -6613,7 +6619,8 @@ def _extract_non_text_messages(data):
             if change.get("field") != "messages":
                 continue
             for msg in value.get("messages") or []:
-                if msg.get("type") in ("text", "button", "interactive"):
+                if msg.get("type") in ("text", "button", "interactive",
+                                       "reaction"):
                     continue
                 sender = (msg.get("from") or "").lstrip("+")
                 if sender and sender != BUSINESS_NUMBER:
@@ -6914,6 +6921,8 @@ def _process_delivery(entry):
                         _set_state(_wa_id, _st)
                     _remember_patient_name(_wa_id, _st)
     for sender, msg_id, mtype in _extract_non_text_messages(data):
+        if mtype == "reaction":
+            continue
         with _lock:
             if msg_id and msg_id in _seen_message_ids:
                 continue

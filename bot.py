@@ -1640,6 +1640,27 @@ def _client_sort_key(client):
             client.get("id") or "")
 
 
+def _client_fullname(client):
+    return _norm(client.get("fullname")
+                 or "%s %s" % (client.get("firstname") or "",
+                               client.get("lastname") or ""))
+
+
+def _names_concordant(want_name, registered_name):
+    """Nombre+apellido concordance (Agustin, 24 Dec 2026). Only a
+    full name (2+ tokens) can contradict the registered one; a
+    missing second surname in either record is not a contradiction
+    ("Ana Garcia" vs "Ana Garcia Lopez"), but a different first
+    name or a surname with nothing in common is."""
+    want = want_name.split()
+    reg = registered_name.split()
+    if len(want) < 2 or len(reg) < 2:
+        return True
+    if want[0] != reg[0]:
+        return False
+    return bool(set(want[1:]) & set(reg[1:]))
+
+
 def _docfav_find_client(sender, fullname=None):
     """The existing Docfav client for this person, or None.
 
@@ -1648,7 +1669,11 @@ def _docfav_find_client(sender, fullname=None):
     phone matches, an exact normalized full-name match selects the
     existing patient. Several exact-name records with no phone
     match are ambiguous ("AMBIGUOUS_CLIENT"): derive, never create
-    another. "LOOKUP_FAILED" when the list could not be read in
+    another. "IDENTITY_MISMATCH" when the phone is registered
+    under another nombre+apellido, or the nombre+apellido under
+    another phone (Agustin, 24 Dec 2026): never create, select or
+    confirm, derive to Agustin. "LOOKUP_FAILED" when the list
+    could not be read in
     full and no match was found, because absence was not proved.
     All pages are read (total from the first page), so a patient
     beyond an arbitrary offset cap is still found."""
@@ -1683,12 +1708,19 @@ def _docfav_find_client(sender, fullname=None):
         for client in page.get("clients") or []:
             if want_phone and _phone_key(client.get("phone")) == want_phone:
                 phone_matches.append(client)
-            elif want_name and _norm(client.get("fullname")
-                                     or "%s %s" % (
-                                         client.get("firstname") or "",
-                                         client.get("lastname") or "")
-                                     ) == want_name:
+            if want_name and _client_fullname(client) == want_name:
                 name_matches.append(client)
+    # Concordance nombre+apellido <-> telefono, before selecting
+    # or creating: a contradiction in either direction derives.
+    if want_name and any(
+            not _names_concordant(want_name, _client_fullname(c))
+            for c in phone_matches):
+        return "IDENTITY_MISMATCH"
+    if want_phone and any(
+            _phone_key(c.get("phone"))
+            and _phone_key(c.get("phone")) != want_phone
+            for c in name_matches):
+        return "IDENTITY_MISMATCH"
     if phone_matches:
         return sorted(phone_matches, key=_client_sort_key)[0]
     if len(name_matches) == 1:
@@ -1824,7 +1856,8 @@ def _docfav_patient_lookup(sender):
     if not _env("DOCFAV_API_KEY"):
         return None
     client = _docfav_find_client(sender)
-    if client in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
+    if client in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT",
+                  "IDENTITY_MISMATCH"):
         return None
     if not client:
         return {"is_patient": False}
@@ -2406,6 +2439,8 @@ def _docfav_create_client(firstname, lastname, phone):
     existing = _docfav_find_client(phone, fullname)
     if isinstance(existing, dict) and existing.get("id"):
         return existing["id"]
+    if existing == "IDENTITY_MISMATCH":
+        return "IDENTITY_MISMATCH"
     if existing in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
         return None
     body = {"firstname": firstname, "lastname": lastname,
@@ -2513,6 +2548,23 @@ def _docfav_verify_appointment(client_id, start_utc):
     return False
 
 
+def _identity_mismatch_reply(state, sender):
+    """Discordancia nombre+apellido <-> telefono: no crear cliente,
+    no crear cita, no confirmar. Derivar a Agustin con aviso."""
+    if sender:
+        _queue_unknown(
+            sender,
+            "REVISAR identidad: nombre/telefono no concuerdan en "
+            "Docfav para %s (%s); no se creo cliente ni cita ni se "
+            "confirmo nada"
+            % (state.get("booking_fullname")
+               or state.get("patient_name") or sender, sender))
+    state = dict(state)
+    state["stage"] = "escalated"
+    state["takeover_until"] = _takeover_until_iso()
+    return ("failed", _team_booking_reply(state), state)
+
+
 def _book_appointment(state, sender):
     """Create the Docfav appointment for the confirmed slot.
     Returns (status, text, state):
@@ -2542,6 +2594,28 @@ def _book_appointment(state, sender):
     end_utc = start_utc + timedelta(minutes=duration)
     start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     end_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Concordance check before creating/selecting a client and
+    # before ANY confirmation (incl. an already-existing cita):
+    # nombre+apellido given vs phone registered in Docfav, and
+    # vice versa. Discordance derives, nothing is confirmed.
+    booking_fullname = (state.get("booking_fullname")
+                        or ("%s %s" % (
+                            state.get("booking_firstname") or "",
+                            state.get("booking_lastname") or "")
+                            ).strip())
+    if booking_fullname and len(booking_fullname.split()) >= 2:
+        identity = _docfav_find_client(sender, booking_fullname)
+        if identity == "IDENTITY_MISMATCH":
+            return _identity_mismatch_reply(state, sender)
+    elif state.get("booking_client_id") or state.get("client_id"):
+        # Known client: the sender phone must be that client's
+        # registered phone, not another patient's.
+        by_phone = _docfav_find_client(sender)
+        known_id = (state.get("booking_client_id")
+                    or state.get("client_id"))
+        if (isinstance(by_phone, dict) and by_phone.get("id")
+                and by_phone["id"] != known_id):
+            return _identity_mismatch_reply(state, sender)
     # Final availability check right before creating: the slot may
     # have been taken between the offer and the confirmation.
     free = _docfav_is_start_free(day, time_str, duration)
@@ -2588,6 +2662,8 @@ def _book_appointment(state, sender):
             client_id = found["id"]
             state["client_id"] = client_id
             state["patient_checked"] = True
+        elif found == "IDENTITY_MISMATCH":
+            return _identity_mismatch_reply(state, sender)
         elif found in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
             return ("failed", _team_booking_reply(state), state)
         else:
@@ -2600,6 +2676,8 @@ def _book_appointment(state, sender):
         phone = sender if sender and sender.startswith("+") else (
             "+" + sender if sender else "")
         client_id = _docfav_create_client(firstname, lastname, phone)
+        if client_id == "IDENTITY_MISMATCH":
+            return _identity_mismatch_reply(state, sender)
         if not client_id:
             return ("failed", _team_booking_reply(state), state)
         state["booking_client_id"] = client_id

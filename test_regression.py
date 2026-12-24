@@ -1136,7 +1136,8 @@ bot._docfav_get = lambda path: _page([
     {"id": "a1", "fullname": "Ana Garcia", "phone": "+34622222222"},
     {"id": "a2", "fullname": "Ana Garcia", "phone": "+34633333333"}])
 check("nombre ambiguo no crea otro cliente",
-      bot._docfav_create_client("Ana", "Garcia", "+34644444444") is None
+      bot._docfav_create_client("Ana", "Garcia", "+34644444444")
+      == "IDENTITY_MISMATCH"
       and _posts == [])
 bot._docfav_get = lambda path: None
 check("busqueda fallida no crea cliente",
@@ -1175,5 +1176,51 @@ check("cita reintenta con mismo cliente tras client_not_found",
 bot._docfav_create_appointment, bot._docfav_find_appointment = _orig_ca, _orig_fa
 bot._docfav_get, bot._docfav_post = _orig_get, _orig_post
 bot._docfav_get_client = _orig_get_client
+
+# Concordancia nombre+apellido <-> telefono (Agustin, 24 Dec 2026):
+# discordancia en cualquier direccion = no crear, no seleccionar,
+# no confirmar; derivar a Agustin con aviso.
+_posts.clear()
+bot._docfav_post = lambda path, body: _posts.append(path) or {"data": {"id": "nuevo"}}
+bot._docfav_get = lambda path: _page([
+    {"id": "p1", "fullname": "Maria Perez", "phone": "+34611111111"}])
+check("telefono registrado con otro nombre: mismatch, no crea",
+      bot._docfav_find_client("34611111111", "Ana Garcia")
+      == "IDENTITY_MISMATCH"
+      and bot._docfav_create_client("Ana", "Garcia", "+34611111111")
+      == "IDENTITY_MISMATCH" and _posts == [])
+bot._docfav_get = lambda path: _page([
+    {"id": "p1", "fullname": "Ana Garcia", "phone": "+34622222222"}])
+check("nombre registrado con otro telefono: mismatch, no crea",
+      bot._docfav_find_client("34611111111", "Ana Garcia")
+      == "IDENTITY_MISMATCH"
+      and bot._docfav_create_client("Ana", "Garcia", "+34611111111")
+      == "IDENTITY_MISMATCH" and _posts == [])
+bot._docfav_get = lambda path: _page([
+    {"id": "p1", "fullname": "Ana Garcia Lopez",
+     "phone": "+34611111111"}])
+check("concordancia con segundo apellido extra selecciona",
+      bot._docfav_create_client("Ana", "Garcia", "+34611111111") == "p1"
+      and _posts == [])
+check("concordancia exacta selecciona",
+      bot._docfav_find_client("+34 611 11 11 11",
+                              "Ana Garcia Lopez")["id"] == "p1")
+# Booking con discordancia: ni cita ni confirmacion, deriva+avisa
+_saved_pending5 = list(bot._pending_approvals)
+bot._pending_approvals[:] = []
+bot._docfav_get = lambda path: _page([
+    {"id": "p1", "fullname": "Maria Perez", "phone": "+34611111111"}])
+_status, _text, _st = bot._book_appointment(
+    {"booking_date": "2026-12-29", "booking_time": "13:30",
+     "booking_fullname": "Ana Garcia", "booking_firstname": "Ana",
+     "booking_lastname": "Garcia", "stage": "slots"},
+    "34611111111")
+check("booking discordante no confirma y deriva con aviso",
+      _status == "failed" and _st.get("stage") == "escalated"
+      and "13:30" not in _text and _posts == []
+      and any("identidad" in (e.get("original_text") or "")
+              and e.get("notify") for e in bot._pending_approvals))
+bot._pending_approvals[:] = _saved_pending5
+bot._docfav_get, bot._docfav_post = _orig_get, _orig_post
 
 sys.exit(1 if fails else 0)

@@ -1102,5 +1102,78 @@ check("prompt decisiones 23dic",
       "DECISIONES 23/12" in bot._claude_system_prompt({}, "hola")
       and "Una conversación" in bot._claude_system_prompt({}, "hola"))
 
+# Farida Sherif (24 Dec 2026): nunca crear cliente duplicado.
+# Buscar por telefono normalizado o nombre exacto y seleccionar el
+# existente; ante 404/client_not_found no volver a crear.
+_orig_get, _orig_post = bot._docfav_get, bot._docfav_post
+_orig_get_client = bot._docfav_get_client
+_posts = []
+def _page(clients, total=None):
+    return {"data": {"clients": clients,
+                     "meta": {"total": total if total is not None
+                              else len(clients)}}}
+_farida = [
+    {"id": "f3", "client_number": 2833, "fullname": "Farida Sherif",
+     "phone": "600295472", "created_at": "2026-12-24T12:50:55Z"},
+    {"id": "f1", "client_number": 2833, "fullname": "Farida Sherif",
+     "phone": "+34600295472", "created_at": "2026-12-24T12:45:43Z"},
+    {"id": "f2", "client_number": 2833, "fullname": "Farida Sherif",
+     "phone": "+34 600 29 54 72", "created_at": "2026-12-24T12:46:00Z"}]
+bot._docfav_get = lambda path: _page(_farida)
+bot._docfav_post = lambda path, body: _posts.append(path) or {"data": {"id": "nuevo"}}
+check("duplicados telefono selecciona el original",
+      bot._docfav_find_client("0034600295472")["id"] == "f1")
+check("existente por telefono no se crea de nuevo",
+      bot._docfav_create_client("Farida", "Sherif", "+34600295472") == "f1"
+      and _posts == [])
+bot._docfav_get = lambda path: _page([
+    {"id": "n1", "fullname": "María José Pérez", "phone": None,
+     "created_at": "2025-01-01T00:00:00Z"}])
+check("existente por nombre exacto sin telefono se selecciona",
+      bot._docfav_create_client("Maria Jose", "Perez", "+34611111111") == "n1"
+      and _posts == [])
+bot._docfav_get = lambda path: _page([
+    {"id": "a1", "fullname": "Ana Garcia", "phone": "+34622222222"},
+    {"id": "a2", "fullname": "Ana Garcia", "phone": "+34633333333"}])
+check("nombre ambiguo no crea otro cliente",
+      bot._docfav_create_client("Ana", "Garcia", "+34644444444") is None
+      and _posts == [])
+bot._docfav_get = lambda path: None
+check("busqueda fallida no crea cliente",
+      bot._docfav_create_client("Ana", "Garcia", "+34644444444") is None
+      and _posts == [])
+# Creado pero get 404: re-leer lista, mismo id, un solo POST
+_state = {"created": False}
+def _get_after_create(path):
+    return _page(_farida[:1]) if _state["created"] else _page([])
+def _post_create(path, body):
+    _posts.append(path); _state["created"] = True
+    return {"data": {"id": "f3"}}
+bot._docfav_get, bot._docfav_post = _get_after_create, _post_create
+bot._docfav_get_client = lambda cid: None  # 404 persistente
+check("404 tras crear no recrea, selecciona de la lista",
+      bot._docfav_create_client("Farida", "Sherif", "+34600295472") == "f3"
+      and len(_posts) == 1)
+_posts.clear(); _state["created"] = False
+bot._docfav_get = lambda path: _page([])
+check("404 y lista vacia devuelve mismo id sin recrear",
+      bot._docfav_create_client("Farida", "Sherif", "+34600295472") == "f3"
+      and len(_posts) == 1)
+# Reintento de cita: mismo client_id, nunca cliente nuevo
+_orig_ca, _orig_fa = bot._docfav_create_appointment, bot._docfav_find_appointment
+_attempts = []
+def _ca_flaky(cid, sid, start, end):
+    _attempts.append(cid)
+    return "cita1" if len(_attempts) == 3 else None
+bot._docfav_create_appointment = _ca_flaky
+bot._docfav_find_appointment = lambda cid, start: None
+check("cita reintenta con mismo cliente tras client_not_found",
+      bot._docfav_create_appointment_retry(
+          "f1", "svc", "2026-12-29T12:30:00Z",
+          "2026-12-29T13:00:00Z") == "cita1"
+      and _attempts == ["f1", "f1", "f1"])
+bot._docfav_create_appointment, bot._docfav_find_appointment = _orig_ca, _orig_fa
+bot._docfav_get, bot._docfav_post = _orig_get, _orig_post
+bot._docfav_get_client = _orig_get_client
 
 sys.exit(1 if fails else 0)

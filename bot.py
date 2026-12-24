@@ -1587,11 +1587,16 @@ DOCFAV_BASE = "https://www.docfav.com/api-connector/v1"
 DOCFAV_CLINIC_ID = "00f926d6-bbaa-47e9-84b5-0ac2650ea238"
 
 
-def _docfav_get(path):
-    """One Docfav API read. Returns the parsed JSON or None."""
+def _docfav_get_status(path):
+    """One Docfav API read: (http_status, parsed_json_or_None).
+
+    Status 0 means the read itself failed (network/timeout/no key),
+    which is NOT the same as a 404: a 404 on a just-created client
+    (Farida Sherif, 24 Dec 2026) must never trigger creating the
+    client again."""
     key = _env("DOCFAV_API_KEY")
     if not key:
-        return None
+        return (0, None)
     clinic = _env("DOCFAV_CLINIC_ID") or DOCFAV_CLINIC_ID
     url = DOCFAV_BASE + path.replace("{clinic}", clinic)
     req = urllib.request.Request(url, headers={
@@ -1600,19 +1605,55 @@ def _docfav_get(path):
         "X-Api-Key": key})
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            return (resp.status,
+                    json.loads(resp.read().decode("utf-8",
+                                                   errors="replace")))
+    except urllib.error.HTTPError as exc:
+        try:
+            return (exc.code, json.loads(
+                exc.read().decode("utf-8", errors="replace")))
+        except Exception:
+            return (exc.code, None)
     except Exception:
-        return None
+        return (0, None)
 
 
-def _docfav_find_client(sender):
-    """The Docfav client whose phone matches the sender, or None.
+def _docfav_get(path):
+    """One Docfav API read. Returns the parsed JSON or None."""
+    status, data = _docfav_get_status(path)
+    return data if 200 <= status < 300 else None
 
-    The clients endpoint caps limit at 100, so all pages are fetched
-    in parallel; a match on any page returns immediately."""
-    want = re.sub(r"\D", "", sender or "")[-9:]
-    if len(want) < 9:
-        return None
+
+def _phone_key(value):
+    """Normalized phone for matching: last 9 digits, so +34..., 0034...
+    and the bare 9-digit number are the same patient."""
+    digits = re.sub(r"\D", "", value or "")
+    return digits[-9:] if len(digits) >= 9 else ""
+
+
+def _client_sort_key(client):
+    """Oldest record first, so pre-existing duplicates always resolve
+    to the same (original) client instead of whichever page answered
+    first."""
+    return (client.get("created_at") or "9999",
+            client.get("client_number") or 10 ** 9,
+            client.get("id") or "")
+
+
+def _docfav_find_client(sender, fullname=None):
+    """The existing Docfav client for this person, or None.
+
+    Agustin (24 Dec 2026, Farida Sherif created 3 times): NEVER
+    create a duplicate. Search by normalized phone first; if no
+    phone matches, an exact normalized full-name match selects the
+    existing patient. Several exact-name records with no phone
+    match are ambiguous ("AMBIGUOUS_CLIENT"): derive, never create
+    another. "LOOKUP_FAILED" when the list could not be read in
+    full and no match was found, because absence was not proved.
+    All pages are read (total from the first page), so a patient
+    beyond an arbitrary offset cap is still found."""
+    want_phone = _phone_key(sender)
+    want_name = _norm(fullname or "")
 
     def fetch(offset):
         data = _docfav_get(
@@ -1620,23 +1661,59 @@ def _docfav_find_client(sender):
             % offset)
         if not data:
             return None
-        return (data.get("data") or {}).get("clients") or []
+        return data.get("data") or {}
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(fetch, off)
-                   for off in range(0, 2900, 100)]
-        failed = False
-        for done in as_completed(futures):
-            page = done.result()
-            if page is None:
-                failed = True
-                continue
-            for client in page:
-                phone = re.sub(r"\D", "", client.get("phone") or "")
-                if phone[-9:] == want:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    return client
+    first = fetch(0)
+    if first is None:
+        return "LOOKUP_FAILED"
+    pages = [first]
+    total = ((first.get("meta") or {}).get("total")
+             or len(first.get("clients") or []))
+    offsets = list(range(100, max(total, 1), 100))
+    failed = False
+    if offsets:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for page in pool.map(fetch, offsets):
+                if page is None:
+                    failed = True
+                else:
+                    pages.append(page)
+    phone_matches, name_matches = [], []
+    for page in pages:
+        for client in page.get("clients") or []:
+            if want_phone and _phone_key(client.get("phone")) == want_phone:
+                phone_matches.append(client)
+            elif want_name and _norm(client.get("fullname")
+                                     or "%s %s" % (
+                                         client.get("firstname") or "",
+                                         client.get("lastname") or "")
+                                     ) == want_name:
+                name_matches.append(client)
+    if phone_matches:
+        return sorted(phone_matches, key=_client_sort_key)[0]
+    if len(name_matches) == 1:
+        return name_matches[0]
+    if len(name_matches) > 1:
+        return "AMBIGUOUS_CLIENT"
     return "LOOKUP_FAILED" if failed else None
+
+
+def _docfav_get_client(client_id):
+    """One client by id: dict, None on a real 404, or
+    "LOOKUP_FAILED" when the read itself failed."""
+    if not client_id:
+        return None
+    status, data = _docfav_get_status(
+        "/backofficeclinics/{clinic}/clients/%s" % client_id)
+    if status == 404:
+        return None
+    if not (200 <= status < 300) or not data:
+        return "LOOKUP_FAILED"
+    client = data.get("data") or {}
+    if isinstance(client, dict) and isinstance(client.get("client"),
+                                               dict):
+        client = client["client"]
+    return client or None
 
 
 def _docfav_last_appointment(client_id):
@@ -1747,7 +1824,7 @@ def _docfav_patient_lookup(sender):
     if not _env("DOCFAV_API_KEY"):
         return None
     client = _docfav_find_client(sender)
-    if client == "LOOKUP_FAILED":
+    if client in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
         return None
     if not client:
         return {"is_patient": False}
@@ -2315,14 +2392,70 @@ def _booking_service_for(state):
 
 
 def _docfav_create_client(firstname, lastname, phone):
-    """Create a Docfav client. Returns the client id, or None."""
+    """Select the existing Docfav client, creating it ONLY when the
+    phone/name search proved there is none. Returns the id or None.
+
+    Agustin (24 Dec 2026): a patient already created is selected by
+    phone or by name, never created again. If creation returns an
+    id but the client then reads 404/client_not_found (Farida
+    Sherif: listed, same client_number three times, get 404), do
+    NOT create again: re-read the list by phone/name and keep that
+    same id; the appointment step retries with it and derives to
+    Agustin if Docfav still rejects it."""
+    fullname = ("%s %s" % (firstname or "", lastname or "")).strip()
+    existing = _docfav_find_client(phone, fullname)
+    if isinstance(existing, dict) and existing.get("id"):
+        return existing["id"]
+    if existing in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
+        return None
     body = {"firstname": firstname, "lastname": lastname,
             "phone": phone, "country_code": "ES"}
     data = _docfav_post("/backofficeclinics/{clinic}/clients", body)
     if not data:
+        # The POST may have created it and timed out: search before
+        # declaring failure, so no retry ever creates a duplicate.
+        existing = _docfav_find_client(phone, fullname)
+        if isinstance(existing, dict) and existing.get("id"):
+            return existing["id"]
         return None
     created = data.get("data") or {}
-    return created.get("id")
+    client_id = created.get("id")
+    if not client_id:
+        existing = _docfav_find_client(phone, fullname)
+        if isinstance(existing, dict) and existing.get("id"):
+            return existing["id"]
+        return None
+    for attempt in range(3):
+        if isinstance(_docfav_get_client(client_id), dict):
+            return client_id
+        if attempt < 2:
+            time.sleep(2)
+    # Created but not readable by id yet: the list may already show
+    # it. Select from the list; never POST a second client.
+    existing = _docfav_find_client(phone, fullname)
+    if isinstance(existing, dict) and existing.get("id"):
+        return existing["id"]
+    return client_id
+
+
+def _docfav_create_appointment_retry(client_id, service_id,
+                                     start_iso, end_iso):
+    """Create the appointment, retrying ONLY the appointment with
+    the SAME client id (never a new client) when Docfav answers
+    client_not_found for a just-created client. Returns the
+    appointment id, an existing appointment dict, or None."""
+    for attempt in range(3):
+        appt_id = _docfav_create_appointment(client_id, service_id,
+                                             start_iso, end_iso)
+        if appt_id:
+            return appt_id
+        existing = _docfav_find_appointment(client_id, start_iso)
+        if isinstance(existing, dict):
+            return existing
+        if attempt < 2:
+            _docfav_get_client(client_id)  # re-read only, no creation
+            time.sleep(2)
+    return None
 
 
 def _docfav_create_appointment(client_id, service_id, start_utc,
@@ -2443,10 +2576,22 @@ def _book_appointment(state, sender):
     # Client: the known Docfav client, or the one just created.
     client_id = state.get("booking_client_id") or state.get("client_id")
     if not client_id:
-        # Make sure the patient really is not in Docfav before
-        # creating a client (the first check may have failed).
-        state = _ensure_docfav_checked(sender, state)
-        client_id = state.get("client_id")
+        # Fresh search by phone AND name right before booking: the
+        # patient may already exist (created manually, or the first
+        # check failed). Existing patient is selected, never
+        # duplicated (Agustin, 24 Dec 2026).
+        found = _docfav_find_client(
+            sender, state.get("booking_fullname")
+            or ("%s %s" % (state.get("booking_firstname") or "",
+                           state.get("booking_lastname") or "")).strip())
+        if isinstance(found, dict) and found.get("id"):
+            client_id = found["id"]
+            state["client_id"] = client_id
+            state["patient_checked"] = True
+        elif found in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
+            return ("failed", _team_booking_reply(state), state)
+        else:
+            state["patient_checked"] = True
     if not client_id:
         if not state.get("patient_checked"):
             return ("failed", _team_booking_reply(state), state)
@@ -2473,14 +2618,26 @@ def _book_appointment(state, sender):
         state["booking_for"] = None
         return ("booked", _confirmation_text(name, day_iso, time_str),
                 state)
-    appt_id = _docfav_create_appointment(client_id, service_id,
-                                         start_iso, end_iso)
-    if not appt_id:
-        # The POST may have created it and timed out: re-read before
-        # declaring failure, so a retry never duplicates it.
-        existing = _docfav_find_appointment(client_id, start_iso)
-        if not existing or existing == "LOOKUP_FAILED":
-            return ("failed", _team_booking_reply(state), state)
+    # Retry only the appointment with the SAME client id: a
+    # client_not_found on a just-created client never creates
+    # another client. If it persists, derive to Agustin.
+    created_appt = _docfav_create_appointment_retry(
+        client_id, service_id, start_iso, end_iso)
+    appt_id = created_appt if isinstance(created_appt, str) else None
+    if isinstance(created_appt, dict):
+        existing = created_appt
+    if not appt_id and not isinstance(existing, dict):
+        if sender:
+            _queue_unknown(
+                sender,
+                "REVISAR: Docfav no aceptó la cita de %s (%s) para "
+                "el %s %s; cliente %s sin duplicar"
+                % (state.get("booking_fullname")
+                   or state.get("patient_name") or sender,
+                   sender, day_iso, time_str, client_id))
+        state["stage"] = "escalated"
+        state["takeover_until"] = _takeover_until_iso()
+        return ("failed", _team_booking_reply(state), state)
     verified = _docfav_verify_appointment(client_id, start_iso)
     for _ in range(3):
         if verified:

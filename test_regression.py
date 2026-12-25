@@ -1223,4 +1223,167 @@ check("booking discordante no confirma y deriva con aviso",
 bot._pending_approvals[:] = _saved_pending5
 bot._docfav_get, bot._docfav_post = _orig_get, _orig_post
 
+
+# --- Intención/contexto y disponibilidad por periodo -------------
+# Agustin, 25 Dec 2026 (Maritza Flores): "Dependiendo el día" +
+# "Tienen citas antes de reyes??" must get real options directly,
+# never the mornings/afternoons question back and never
+# "dime tú qué día y a qué hora" as the whole reply.
+from datetime import date as _date
+_orig_now = bot._now
+bot._now = lambda: datetime(2026, 12, 25, 20, 47,
+                            tzinfo=timezone.utc)  # 21:47 Madrid
+def _mock_clinic_slots(day):
+    if day.weekday() in (0, 5, 6) or (day.month, day.day) in (
+            (12, 25), (12, 31), (1, 1), (1, 6)):
+        return []
+    base = datetime(day.year, day.month, day.day, 8, 0,
+                    tzinfo=timezone.utc)  # 09:00 Madrid
+    return [{"from_utc": (base + timedelta(minutes=15 * i)).isoformat(),
+             "available": True} for i in range(44)]
+bot._docfav_day_slots = _mock_clinic_slots
+# Replay Maritza exacto: stage part, ya se preguntó mañana/tarde
+st = {"stage": "part", "topic": "reserva", "booking_for": "labios",
+      "part_asked": True, "greeted": True, "history": ["x"]}
+r, st = bot._reserva_reply(
+    bot._norm("Dependiendo el día Tienen citas antes de reyes??"),
+    st, "Dependiendo el día Tienen citas antes de reyes??",
+    "34684227083")
+check("Maritza antes de Reyes opciones reales",
+      "antes de Reyes" in r and "tengo hueco" in r
+      and "29 de diciembre" in r and "5 de enero" in r
+      and "mañanas o por las tardes" not in r
+      and "dime tú" not in r.lower()
+      and st.get("stage") == "slots"
+      and st.get("availability_depends_on_day") is True
+      and not st.get("part")
+      and 2 <= len(st.get("booking_slots") or []) <= 3
+      and all(s["date"] <= "2027-01-05"
+              for s in st["booking_slots"]))
+check("Maritza mezcla manana y tarde segun dia",
+      any(s["time"] < "14:00" for s in st["booking_slots"])
+      and any(s["time"] >= "14:00" for s in st["booking_slots"]))
+# 1) depende del día, sin periodo
+st = {"stage": "part", "topic": "reserva", "part_asked": True}
+r, st = bot._reserva_reply(bot._norm("Depende del día"), st,
+                           "Depende del día", "34600000000")
+check("depende del dia ofrece opciones",
+      "tengo hueco" in r and "mañanas o por las tardes" not in r
+      and st.get("availability_depends_on_day") is True)
+# 2) después de Reyes: desde el 7 de enero
+st = {"stage": "part", "topic": "reserva", "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("¿Tenéis citas después de Reyes?"), st,
+    "¿Tenéis citas después de Reyes?", "34600000000")
+check("despues de Reyes desde el 7",
+      "después de Reyes" in r and st.get("booking_slots")
+      and all(s["date"] >= "2027-01-07"
+              for s in st["booking_slots"]))
+# Semántica de fechas concretas
+_pc = bot._period_constraint(bot._norm("antes del 6"))
+check("antes del 6 hasta el 5", str(_pc["end"]) == "2027-01-05")
+_pc = bot._period_constraint(bot._norm("hasta el 6 de enero"))
+check("hasta el 6 incluye el 6", str(_pc["end"]) == "2027-01-06")
+_pc = bot._period_constraint(bot._norm("después del 6"))
+check("despues del 6 desde el 7", str(_pc["start"]) == "2027-01-07")
+_pc = bot._period_constraint(bot._norm("a partir de Reyes"))
+check("a partir de Reyes incluye el 6",
+      str(_pc["start"]) == "2027-01-06")
+# 3) cambia preferencia mañana -> tarde eligiendo hueco
+st = {"stage": "slots", "topic": "reserva", "part": "mañana",
+      "booking_slots": [{"date": "2026-12-29", "time": "10:30"}],
+      "booking_date": "2026-12-29"}
+r, st = bot._reserva_reply(bot._norm("Mejor por la tarde"), st,
+                           "Mejor por la tarde", "34600000000")
+check("cambio manana a tarde reofrece tarde",
+      st.get("part") == "tarde" and st.get("booking_slots")
+      and all(s["time"] >= "14:00" for s in st["booking_slots"])
+      and "mañanas o por las tardes" not in r)
+# 4) solicita un día concreto
+st = {"stage": "part", "topic": "reserva", "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("¿Tenéis cita el martes 5 por la mañana?"), st,
+    "¿Tenéis cita el martes 5 por la mañana?", "34600000000")
+check("dia concreto ofrece ese dia",
+      "5 de enero" in r and st.get("booking_slots")
+      and all(s["date"] == "2027-01-05"
+              for s in st["booking_slots"]))
+# 5) disponibilidad sin día ni hora, sin reserva previa
+r, st = bot._booking_intent(bot._norm("¿Tenéis citas?"), {},
+                            "¿Tenéis citas?", [],
+                            sender="34600000000")
+check("disponibilidad sin dia ni hora opciones",
+      r is not None and "engo hueco" in r
+      and "mañanas o por las tardes" not in r)
+# 6) cambia de tema y retoma la reserva: punto guardado
+st = {"topic": "labios", "stage": "informed", "greeted": True,
+      "history": ["x"], "booking_for": "labios",
+      "availability_depends_on_day": True,
+      "booking_slots": [{"date": "2026-12-30", "time": "16:00"},
+                        {"date": "2027-01-05", "time": "10:30"}],
+      "booking_date": "2026-12-30"}
+r, st = gen("Volviendo a la cita", st)
+check("retoma reserva sin repreguntar",
+      "30 de diciembre" in r[0] and "5 de enero" in r[0]
+      and "mañanas o por las tardes" not in r[0])
+# Sin hueco antes de Reyes: primera real después, aclarado
+bot._docfav_day_slots = lambda day: (
+    [] if day <= _date(2027, 1, 5) else _mock_clinic_slots(day))
+st = {"stage": "part", "topic": "reserva", "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("Dependiendo el día, ¿tenéis citas antes de Reyes?"),
+    st, "Dependiendo el día, ¿tenéis citas antes de Reyes?",
+    "34600000000")
+check("sin hueco antes de Reyes ofrece despues aclarado",
+      "no me queda hueco" in r and "después" in r
+      and st.get("booking_slots")
+      and all(s["date"] > "2027-01-05"
+              for s in st["booking_slots"]))
+# Docfav caído: deriva una vez, nada inventado
+bot._docfav_day_slots = lambda day: None
+st = {"stage": "part", "topic": "reserva", "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("¿Tenéis citas antes de Reyes?"), st,
+    "¿Tenéis citas antes de Reyes?", "34600000000")
+check("Docfav caido deriva sin inventar",
+      "doctor" in r and bool(st.get("takeover_until"))
+      and "tengo hueco" not in r)
+bot._docfav_day_slots = _mock_clinic_slots
+# Precio en medio: precio + opciones, ninguno se pierde
+st = {"stage": "part", "topic": "reserva", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("Dependiendo del día, ¿tenéis citas antes de Reyes? "
+              "¿Cuánto cuesta?"),
+    st, "Dependiendo del día, ¿tenéis citas antes de Reyes? "
+        "¿Cuánto cuesta?", "34600000000")
+check("precio en medio con opciones",
+      "30 euros de reserva" in r and "tengo hueco" in r
+      and "mañanas o por las tardes" not in r)
+# Postpone no dispara opciones
+st = {"stage": "part", "topic": "reserva", "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("Dependiendo del día, lo pienso y te aviso"), st,
+    "Dependiendo del día, lo pienso y te aviso", "34600000000")
+check("postpone no ofrece huecos", "tengo hueco" not in r)
+# Información pura en un periodo no entra a reserva
+r, st = gen("Quiero información de labios en enero")
+check("info pura en enero sin huecos",
+      "tengo hueco" not in " ".join(r))
+# Prompt y validador: miro huecos solo con opciones reales
+_p = bot._claude_system_prompt({}, "hola")
+check("prompt intencion contexto Maritza",
+      "INTENCIÓN Y CONTEXTO" in _p and "Maritza" in _p
+      and "antes de Reyes" in _p)
+check("validador miro huecos solo bloqueado",
+      bot._validate_replies(
+          ["Miro qué huecos hay y te digo."], "hola",
+          {"greeted": True, "history": ["x"]}) == [])
+check("validador miro huecos con opciones pasa",
+      len(bot._validate_replies(
+          ["Miro qué huecos hay: el martes 5 de enero a las 10:30. "
+           "¿Cuál te viene mejor?"], "hola",
+          {"greeted": True, "history": ["x"]})) == 1)
+bot._now = _orig_now
+
 sys.exit(1 if fails else 0)

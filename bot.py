@@ -1262,6 +1262,17 @@ def _greeting_text(state):
     patient greeted by first name, never as a stranger, never a
     bare "en que te puedo ayudar" without greeting/introduction."""
     name = state.get("patient_name") if state.get("is_patient") else None
+    if state.get("lang") == "en":
+        hello = ("Hello %s, how are you? "
+                 % name.strip().split()[0].capitalize()
+                 if name else "Hello, how are you? ")
+        hour = _madrid_now().hour
+        daypart = ("Good morning" if 6 <= hour < 14 else
+                   "Good afternoon" if hour < 21 else
+                   "Good evening")
+        return (hello + daypart +
+                ". Nice to meet you, I'm Alba, the doctor's "
+                "assistant. How can I help you today?")
     hello = ("Hola %s, ¿qué tal? " % name.strip().split()[0].capitalize()
              if name else "Hola, ¿qué tal? ")
     return (hello + _daypart_es().capitalize() +
@@ -1276,7 +1287,8 @@ GREETING_PREFIX = GREETING_TEXT.replace(
 
 def _greeting_prefix(state):
     return _greeting_text(state).replace(
-        "¿En qué te puedo ayudar hoy?", "")
+        "¿En qué te puedo ayudar hoy?", "").replace(
+        "How can I help you today?", "")
 
 
 _MONTHS_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -1340,8 +1352,8 @@ def _cost_reply(state):
         service_id = None
     if state.get("topic") == "reserva" and service_id and \
             service_id != SERVICE_VALORACION:
-        return RESERVA_REPLY
-    return VALORACION_REPLY
+        return RESERVA_REPLY_EN if _lang_en(state) else RESERVA_REPLY
+    return VALORACION_REPLY_EN if _lang_en(state) else VALORACION_REPLY
 
 # Confirmation message, exact structure Agustin pasted 19 December
 # 2026 so it reads easily: blank line between sections, seña 30 EUR
@@ -1387,12 +1399,129 @@ STRIPE_PAYMENT_LINK = "https://buy.stripe.com/fZu4gz1gWcfQ84qgGYgIo00"
 SENA_AMOUNT_EUR = 30
 
 
-def _confirmation_text(name, day_iso, time_str, include_link=True):
+
+# --- English script path (Agustin, 26 Dec 2026, Farida case) ------
+# A patient writing in English ("Mornings") must get the whole
+# script booking flow in English: part recognition, real options
+# only in that part, price/payment, slot choice, name, confirmation
+# after Docfav verification and failure/derivation replies. Spanish
+# and Catalan paths are untouched; lang lives in state["lang"].
+_WEEKDAYS_EN = ("Monday", "Tuesday", "Wednesday", "Thursday",
+                "Friday", "Saturday", "Sunday")
+_MONTHS_EN = ("January", "February", "March", "April", "May",
+              "June", "July", "August", "September", "October",
+              "November", "December")
+_EN_MARKERS = (
+    "mornings", "morning", "afternoons", "afternoon",
+    "depending on the day", "depends on the day",
+    "how much", "price", "book an appointment", "book appointment",
+    "i would like to book", "i'd like to book", "id like to book",
+    "do you have", "available", "availability", "appointment",
+    "before christmas", "after christmas", "before new year",
+    "after new year", "thank you", "please", "payment",
+    "pay by card", "how can i pay", "the first one",
+    "the second one", "the third one", "my name is")
+
+
+def _is_english(norm):
+    return _contains_any(norm, _EN_MARKERS)
+
+
+def _lang_en(state):
+    return (state or {}).get("lang") == "en"
+
+
+def _format_day_en(day):
+    return "%s %d %s" % (_WEEKDAYS_EN[day.weekday()], day.day,
+                         _MONTHS_EN[day.month - 1])
+
+
+def _format_slot_en(slot):
+    return "%s at %s" % (_format_day_en(
+        date.fromisoformat(slot["date"])), slot["time"])
+
+
+def _join_en(items):
+    items = list(items)
+    if len(items) <= 1:
+        return items[0] if items else ""
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _format_slot_options_en(offered):
+    by_day = {}
+    for slot in offered:
+        by_day.setdefault(slot["date"], []).append(slot["time"])
+    parts = []
+    for day_iso, times in by_day.items():
+        day = date.fromisoformat(day_iso)
+        parts.append("%s at %s" % (_format_day_en(day),
+                                   _join_en(times)))
+    return _join_en(parts)
+
+
+def _options(state, offered):
+    if _lang_en(state):
+        return _format_slot_options_en(offered)
+    return _format_slot_options(offered)
+
+
+def _part_en(part):
+    return "morning" if part == "mañana" else "afternoon"
+
+
+VALORACION_REPLY_EN = (
+    "The assessment is free; the 30 euros are an appointment "
+    "booking deposit. They are refunded when you attend if you "
+    "don't have any treatment, or deducted from the treatment "
+    "if you do.")
+RESERVA_REPLY_EN = (
+    "To book the appointment, a 30 euro deposit is paid. It is "
+    "refunded when you attend if you don't have any treatment, "
+    "or deducted from the treatment if you do.")
+
+
+def _confirmation_text(name, day_iso, time_str, include_link=True, lang=None):
     """Booking confirmation in Agustin's exact 19 Dec 2026 format,
     first name capitalized ("agustin" -> "Agustin"). The Stripe
     link is included only at formalisation; a duplicate retry for
     the same cita omits it so the link is never sent twice."""
     first = (name or "").strip().split(" ")[0]
+    if lang == "en":
+        day = date.fromisoformat(day_iso)
+        fecha = "%s, %d %s %d at %s" % (
+            _WEEKDAYS_EN[day.weekday()], day.day,
+            _MONTHS_EN[day.month - 1], day.year, time_str)
+        text = (
+            "Thank you %s for trusting us. Your appointment is:\n\n"
+            "%s\n\n"
+            "If you have any questions, please don't hesitate to "
+            "message us. To confirm the appointment, a 30 € deposit "
+            "is requested. This amount is not an extra cost:\n\n"
+            "• If you attend and don't have any treatment, the "
+            "30 € will be refunded.\n\n"
+            "• If you have the treatment, the 30 € will be "
+            "deducted from the total.\n\n"
+            "Payment link:\n%s\n\n"
+            "Once you have made the booking payment, please send us "
+            "the payment receipt. If we don't receive the payment "
+            "48h before the appointment, the appointment will be "
+            "cancelled automatically.\n\n"
+            "The clinic is located at:\n"
+            "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona\n"
+            "https://maps.app.goo.gl/1r6n1yDg8Jf8Frrt7\n\n"
+            "Nearby car parks:\n"
+            "- Parking Saragossa 71:\n"
+            "https://maps.app.goo.gl/hAQit1BmDARADJSS8?g_st=ic\n\n"
+            "- Parking Balmes 401:\n"
+            "https://maps.app.goo.gl/dZNYAcbTuvTk7i2XA?g_st=ic\n\n"
+            "- Parking BSM Travessera de Dalt:\n"
+            "https://maps.app.goo.gl/9b7vqBuQW3UpAx1d7?g_st=ic"
+            % (first.capitalize(), fecha, STRIPE_PAYMENT_LINK))
+        if not include_link:
+            text = text.replace(
+                "Payment link:\n" + STRIPE_PAYMENT_LINK + "\n\n", "")
+        return text
     text = DOCFAV_CONFIRM_TEXT.format(
         name=first.capitalize(),
         fecha_larga=_format_fecha_larga(day_iso, time_str),
@@ -1421,7 +1550,8 @@ def _register_sena_link(state, sender, client_id, appointment_id,
         prev = dict(prev, duplicate_link_suppressed=True)
         state["payment"] = prev
         return (_confirmation_text(name, day_iso, time_str,
-                                   include_link=False), state)
+                                   include_link=False,
+                                   lang=state.get("lang")), state)
     state["payment"] = {
         "key": key,
         "status": "link_sent_pending_payment",
@@ -1439,7 +1569,8 @@ def _register_sena_link(state, sender, client_id, appointment_id,
         "paid_verified_at": None,
         "stripe_event_ids": [],
     }
-    return (_confirmation_text(name, day_iso, time_str), state)
+    return (_confirmation_text(name, day_iso, time_str,
+                               lang=state.get("lang")), state)
 
 
 def _payment_link_resend_reply(norm, state):
@@ -1453,6 +1584,7 @@ def _payment_link_resend_reply(norm, state):
     if not _contains_any(norm, ("enlace", "link")):
         return None
     if not _contains_any(norm, (
+            "again", "resend", "send me", "send it",
             "otra vez", "de nuevo", "reenvia", "reenvíame",
             "pasame", "pásame", "mandame", "mándame", "enviame",
             "envíame", "no me llego", "no me llegó", "no lo tengo",
@@ -1466,6 +1598,9 @@ def _payment_link_resend_reply(norm, state):
     if payment.get("status") != "paid_verified":
         payment["status"] = "link_sent_pending_payment"
     state["payment"] = payment
+    if _lang_en(state):
+        return ("Of course, here is the payment link for the "
+                "30 € deposit again:\n" + STRIPE_PAYMENT_LINK, state)
     return ("Claro, te reenvío el enlace de pago de la seña de "
             "30 €:\n" + STRIPE_PAYMENT_LINK, state)
 
@@ -2416,6 +2551,9 @@ def _depends_on_day(norm):
         "me da igual manana o tarde", "me da igual la manana o la tarde",
         "manana o tarde segun", "tarde o manana segun",
         "no tengo preferencia", "sin preferencia",
+        "depending on the day", "depends on the day",
+        "depending on the time", "depends on the time",
+        "no preference", "either morning or afternoon",
         "dependiendo", "depende"))
 
 
@@ -2436,7 +2574,11 @@ def _availability_question(norm):
         "cuando hay hueco", "que dias teneis", "que dias tienen",
         "que horarios teneis", "que horarios tienen",
         "citas disponibles", "huecos disponibles",
-        "disponibilidad hay", "alguna cita", "algun hueco"))
+        "disponibilidad hay", "alguna cita", "algun hueco",
+        "do you have any appointments", "do you have appointments",
+        "any appointments", "appointments available",
+        "availability", "available slots", "any slots",
+        "do you have availability", "when are you available"))
 
 
 def _annual_anchor(month, day, today):
@@ -2483,6 +2625,30 @@ def _period_constraint(norm):
             return {"start": today, "end": anchor, "label": label_word}
         return {"start": anchor, "end": None, "label": label_word}
 
+    _en_festivos = (("christmas", 12, 25, "Christmas"),
+                    ("new year", 1, 1, "New Year"),
+                    ("reyes", 1, 6, "Reyes"))
+    for name, month, day, label in _en_festivos:
+        for prefix, word in (("before", "before "),
+                             ("after", "after "),
+                             ("from", "from "),
+                             ("until", "until ")):
+            if "%s %s" % (prefix, name) in norm:
+                anchor = _annual_anchor(month, day, today)
+                if anchor is None:
+                    return None
+                if prefix == "before":
+                    return {"start": today,
+                            "end": anchor - timedelta(days=1),
+                            "label": word + label}
+                if prefix == "after":
+                    return {"start": anchor + timedelta(days=1),
+                            "end": None, "label": word + label}
+                if prefix == "until":
+                    return {"start": today, "end": anchor,
+                            "label": word + label}
+                return {"start": anchor, "end": None,
+                        "label": word + label}
     festivos = (("reyes", 1, 6, "Reyes"),
                 ("nochevieja", 12, 31, "Nochevieja"),
                 ("ano nuevo", 1, 1, "Año Nuevo"),
@@ -2674,6 +2840,19 @@ def _team_booking_reply(state):
             when = ""
     elif part:
         when = " por la %s" % ("mañana" if part == "mañana" else "tarde")
+    if _lang_en(state):
+        when_en = ""
+        if day_iso:
+            try:
+                when_en = " on " + _format_day_en(
+                    date.fromisoformat(day_iso))
+            except ValueError:
+                when_en = ""
+        elif part:
+            when_en = " in the %s" % _part_en(part)
+        return ("I'll pass this conversation to the doctor right "
+                "away so he can check and confirm the slot%s."
+                % when_en)
     return ("Ya mismo le pasamos la conversación al doctor para que "
             "lo revise y te confirme el hueco%s." % when)
 
@@ -2869,6 +3048,9 @@ def _book_appointment(state, sender):
     time_str = state.get("booking_time")
     if not day_iso or not time_str:
         return ("failed",
+                "Sorry, I don't have the day and time noted. "
+                "Could you tell me what day and time would suit "
+                "you?" if _lang_en(state) else
                 "Perdona, no tengo el día y la hora apuntados. ¿Me "
                 "dices qué día y a qué hora te viene bien?", state)
     try:
@@ -2928,14 +3110,25 @@ def _book_appointment(state, sender):
             state["stage"] = "done"
             state["topic"] = None
             return ("failed",
+                    "Sorry, that slot has just been taken and "
+                    "there are no free slots in the next few "
+                    "days. I'll pass this conversation to the "
+                    "doctor so he can check and confirm with you."
+                    if _lang_en(state) else
                     "Perdona, ese hueco se acaba de ocupar y no queda "
                     "ninguno libre en los próximos días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
         state["booking_slots"] = offered
         state["stage"] = "slots"
+        if _lang_en(state):
+            return ("taken",
+                    "Sorry, that slot has just been taken. The "
+                    "closest availability is on %s. Would any of "
+                    "those suit you?"
+                    % _options(state, offered), state)
         return ("taken",
                 "Perdona, ese hueco se acaba de ocupar. Lo más "
                 "cercano que hay es %s. ¿Te viene bien alguno?"
-                % _format_slot_options(offered), state)
+                % _options(state, offered), state)
     # Client: the known Docfav client, or the one just created.
     client_id = state.get("booking_client_id") or state.get("client_id")
     if not client_id:
@@ -3531,6 +3724,17 @@ def _part_of_day(norm):
     "por la mañana"/"por las mañanas" (and similar) count as the
     morning part. "tarde" on its own is the afternoon (in the
     booking context "más tarde" also means later in the day)."""
+    if "not afternoons" in norm or "not in the afternoon" in norm:
+        return "mañana"
+    if "not mornings" in norm or "not in the morning" in norm:
+        return "tarde"
+    if "morning or afternoon" in norm or \
+            "afternoon or morning" in norm:
+        return None
+    if "afternoon" in norm:
+        return "tarde"
+    if "morning" in norm:
+        return "mañana"
     if "no por la tarde" in norm or "tardes no" in norm:
         return "mañana"
     if "no por la manana" in norm or "mananas no" in norm:
@@ -4120,6 +4324,11 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
         if sender:
             _queue_unknown(sender, "REVISAR: sin huecos libres para "
                            "ofrecer, conversación derivada al doctor")
+        if _lang_en(state):
+            return ("Sorry, there are no free slots in the next "
+                    "few days. I'll pass this conversation to the "
+                    "doctor so he can check and confirm with you.",
+                    state)
         return ("Perdona, no queda ningún hueco libre en los próximos "
                 "días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
     state["booking_slots"] = offered
@@ -4129,9 +4338,14 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     if cutoff_today:
         # Same-day offers stopped at the cutoff: say so plainly and
         # offer from tomorrow on (Agustin, 11 December 2026).
+        if _lang_en(state):
+            return ("It's too late for today, so I'll look from "
+                    "tomorrow onwards. The closest availability is "
+                    "on %s. Would any of those suit you?"
+                    % _options(state, offered), state)
         return ("Por hoy ya es tarde, así que te busco a partir de "
                 "mañana. Lo más cercano que hay es %s. ¿Te viene bien "
-                "alguno?" % _format_slot_options(offered), state)
+                "alguno?" % _options(state, offered), state)
     if offered[0]["date"] == day.isoformat():
         # The offer may have fallen back to the other part of the
         # day (no morning slots, so an afternoon one): say so, never
@@ -4141,14 +4355,29 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
         first_part = ("mañana" if first_hour < BOOKING_PART_SPLIT_HOUR
                       else "tarde")
         if part in ("mañana", "tarde") and first_part != part:
+            if _lang_en(state):
+                return ("I don't have any free %s slots. The "
+                        "closest availability is on %s. Would any "
+                        "of those suit you?"
+                        % (_part_en(part),
+                           _options(state, offered)), state)
             return ("Por la %s no queda hueco libre. Lo más cercano "
                     "que hay es %s. ¿Te viene bien alguno?"
-                    % (part, _format_slot_options(offered)), state)
+                    % (part, _options(state, offered)), state)
+        if _lang_en(state):
+            return ("Perfect, I have availability on %s. Which "
+                    "one suits you best?"
+                    % _options(state, offered), state)
         return ("Perfecto, tienes hueco %s. ¿Cuál te viene mejor?"
-                % _format_slot_options(offered), state)
+                % _options(state, offered), state)
+    if _lang_en(state):
+        return ("I don't have any free slots on %s. The closest "
+                "availability is on %s. Would any of those suit "
+                "you?" % (_format_day_en(day),
+                           _options(state, offered)), state)
     return ("Para %s no queda hueco libre. Lo más cercano que hay es "
             "%s. ¿Te viene bien alguno?"
-            % (_format_day_es(day), _format_slot_options(offered)), state)
+            % (_format_day_es(day), _options(state, offered)), state)
 
 
 def _availability_pattern(norm):
@@ -4412,7 +4641,22 @@ def _offer_period_slots(state, sender, period, part=None,
         state["slots_clarify_count"] = 0
         state.pop("pending_slot_time", None)
         state["stage"] = "slots"
-        options = _format_slot_options(offered)
+        options = _options(state, offered)
+        if _lang_en(state):
+            if label:
+                return ("Yes, %s I have availability on %s. "
+                        "Which one suits you best?"
+                        % (label, options), state)
+            if depends:
+                return ("Perfect, depending on the day I have "
+                        "availability on %s. Which one suits you "
+                        "best?" % options, state)
+            if part in ("mañana", "tarde"):
+                return ("Perfect. In the %s I have availability "
+                        "on %s. Which one suits you best?"
+                        % (_part_en(part), options), state)
+            return ("I have availability on %s. Which one suits "
+                    "you best?" % options, state)
         if label:
             return ("Sí, %s tengo hueco %s. ¿Cuál te viene mejor?"
                     % (label, options), state)
@@ -4446,10 +4690,16 @@ def _offer_period_slots(state, sender, period, part=None,
             state.pop("pending_slot_time", None)
             state["stage"] = "slots"
             where = (" %s" % label) if label else ""
+            if _lang_en(state):
+                return ("Sorry, I don't have any %s slots%s. "
+                        "In the %s I have availability on %s. "
+                        "Would any of those suit you?"
+                        % (_part_en(part), where, _part_en(other),
+                           _options(state, alt)), state)
             return ("Perdona, por la %s%s no me queda hueco. Por la "
                     "%s tengo hueco %s. ¿Te viene bien alguno?"
                     % (part, where, other,
-                       _format_slot_options(alt)), state)
+                       _options(state, alt)), state)
     # Nothing inside the period: first real options after it.
     if end is not None:
         after = _collect_period_slots(
@@ -4470,9 +4720,16 @@ def _offer_period_slots(state, sender, period, part=None,
             state.pop("pending_slot_time", None)
             state["stage"] = "slots"
             where = (" %s" % label) if label else " en ese periodo"
+            if _lang_en(state):
+                where_en = (" %s" % label) if label else \
+                    " in that period"
+                return ("Sorry, I don't have any slots%s. The "
+                        "first availability after that is on %s. "
+                        "Would any of those suit you?"
+                        % (where_en, _options(state, after)), state)
             return ("Perdona,%s no me queda hueco. Lo primero que "
                     "tengo después es %s. ¿Te viene bien alguno?"
-                    % (where, _format_slot_options(after)), state)
+                    % (where, _options(state, after)), state)
     state["stage"] = "done"
     state["topic"] = None
     state["takeover_until"] = _takeover_until_iso()
@@ -4480,6 +4737,11 @@ def _offer_period_slots(state, sender, period, part=None,
         _queue_unknown(sender, "REVISAR: sin huecos libres en el "
                        "periodo pedido, conversación derivada al doctor")
     where = (" %s" % label) if label else ""
+    if _lang_en(state):
+        return ("Sorry, I don't have any slots%s in the next few "
+                "days. I'll pass this conversation to the doctor "
+                "so he can check and confirm with you." % where,
+                state)
     return ("Perdona, no me queda hueco%s en los próximos días. "
             "Le paso la conversación al doctor para que lo revise "
             "y te confirme." % where, state)
@@ -4515,6 +4777,11 @@ def _after_slot_chosen(state, slot, sender):
     if state.get("client_id") or state.get("booking_fullname"):
         return _finish_booking(state, sender)
     state["stage"] = "name"
+    if _lang_en(state):
+        return ("Perfect, I'll book that for %s. Could you tell "
+                "me your full name, first name and surname, so I "
+                "can put the appointment in your name?"
+                % _format_slot_en(slot), state)
     return ("Perfecto, te lo apunto para %s. ¿Me dices tu nombre "
             "y apellidos para dejar la cita a tu nombre?"
             % _format_slot_es(slot), state)
@@ -4617,6 +4884,14 @@ def _slots_reply(norm, state, text, sender):
             state["pending_slot_time"] = matches[0]["time"]
             days = _join_es([_format_day_es(
                 date.fromisoformat(sl["date"])) for sl in matches])
+            if _lang_en(state):
+                days_en = _join_en([_format_day_en(
+                    date.fromisoformat(sl["date"]))
+                    for sl in matches])
+                return ("Sorry, which day do you mean? At %s I "
+                        "have availability on %s. Which one suits "
+                        "you best?" % (matches[0]["time"], days_en),
+                        state)
             return ("Disculpa, ¿de qué día me estás hablando? A "
                     "las %s tengo hueco %s. ¿Cuál te viene mejor?"
                     % (matches[0]["time"], days), state)
@@ -4626,6 +4901,11 @@ def _slots_reply(norm, state, text, sender):
         if day_slots:
             state["booking_slots"] = day_slots
             state["booking_date"] = day_slots[0]["date"]
+            if _lang_en(state):
+                return ("That day I have availability at %s. "
+                        "Which one suits you best?"
+                        % _join_en([sl["time"]
+                                    for sl in day_slots]), state)
             return ("Ese día tengo hueco a las %s. ¿Cuál te viene "
                     "mejor?" % _join_es([sl["time"] for sl in day_slots]),
                     state)
@@ -4636,15 +4916,23 @@ def _slots_reply(norm, state, text, sender):
                                 "gratis", "gratuita", "gratuito",
                                 "seña", "cuanto vale", "hay que pagar",
                                 "cobran", "se paga", "como se paga",
-                                "formas de pago", "bizum", "tarjeta")):
+                                "formas de pago", "bizum", "tarjeta",
+                                "how much", "price", "cost",
+                                "deposit", "payment")):
             # Price while choosing (26 Dec 2026): differentiated
             # treatment/valoración/seña answer in context, then
             # resume the same offered options once.
             messages = _multi_intent_price_messages(norm, state)
             if offered:
-                messages.append(
-                    "Y de los huecos que te pasé (%s), ¿cuál te "
-                    "viene mejor?" % _format_slot_options(offered))
+                if _lang_en(state):
+                    messages.append(
+                        "And of the slots I sent you (%s), which "
+                        "one suits you best?"
+                        % _options(state, offered))
+                else:
+                    messages.append(
+                        "Y de los huecos que te pasé (%s), ¿cuál te "
+                        "viene mejor?" % _options(state, offered))
             return (messages, state)
     # 3. A different day named: re-offer for that day. A bare number
     # was already handled above, so it never reaches day parsing.
@@ -4673,6 +4961,13 @@ def _slots_reply(norm, state, text, sender):
             state["pending_slot_time"] = want
             days = _join_es([_format_day_es(
                 date.fromisoformat(s["date"])) for s in matches])
+            if _lang_en(state):
+                days_en = _join_en([_format_day_en(
+                    date.fromisoformat(s["date"]))
+                    for s in matches])
+                return ("Sorry, which day do you mean? At %s I "
+                        "have availability on %s. Which one suits "
+                        "you best?" % (want, days_en), state)
             return ("Disculpa, ¿de qué día me estás hablando? A "
                     "las %s tengo hueco %s. ¿Cuál te viene mejor?"
                     % (want, days), state)
@@ -4701,29 +4996,47 @@ def _slots_reply(norm, state, text, sender):
             if not offered:
                 state["stage"] = "done"
                 state["topic"] = None
+                if _lang_en(state):
+                    return ("Sorry, that time is taken and there "
+                            "are no free slots in the next few "
+                            "days. I'll pass this conversation to "
+                            "the doctor so he can check and "
+                            "confirm with you.", state)
                 return ("Perdona, a esa hora no hay hueco y no queda "
                         "ninguno libre en los próximos días. Le paso la "
                         "conversación al doctor para que lo revise y te confirme.",
                         state)
             state["booking_slots"] = offered
             state["stage"] = "slots"
+            if _lang_en(state):
+                return ("At %s there is no availability. The "
+                        "closest I have is on %s. Would any of "
+                        "those suit you?"
+                        % (want, _options(state, offered)), state)
             return ("A las %s no queda hueco. Lo más cercano que hay "
                     "es %s. ¿Te viene bien alguno?"
-                    % (want, _format_slot_options(offered)), state)
+                    % (want, _options(state, offered)), state)
     # "la primera" / "la segunda" / yes to a single offered slot.
     for word, idx in (("primera", 0), ("primero", 0),
                       ("segunda", 1), ("segundo", 1),
-                      ("tercera", 2), ("tercero", 2)):
+                      ("tercera", 2), ("tercero", 2),
+                      ("first", 0), ("second", 1), ("third", 2)):
         if word in norm.split() and len(offered) > idx:
             return _after_slot_chosen(state, offered[idx], sender)
     if len(offered) == 1 and _contains_any(
             norm, ("si", "vale", "perfecto", "de acuerdo", "genial",
-                   "me viene bien", "me va bien")):
+                   "me viene bien", "me va bien",
+                   "yes", "perfect", "that works", "sounds good")):
         return _after_slot_chosen(state, offered[0], sender)
     if _contains_any(norm, ("no me viene", "no puedo", "otro dia",
-                            "otra hora", "mas tarde", "mas temprano")):
+                            "otra hora", "mas tarde", "mas temprano",
+                            "doesn't work", "doesnt work",
+                            "another day", "another time",
+                            "later", "earlier")):
         state["stage"] = "day"
-        return ("Vale, ¿qué otro día te vendría bien?", state)
+        return ("Okay, what other day would suit you?"
+                if _lang_en(state) else
+                "Vale, ¿qué otro día te vendría bien?", state)
     # Unclear: clarify with the offered times, but never repeat the
     # same line twice (Agustin, 12 December 2026: the bot repeated
     # "¿Cuál te viene mejor de esos huecos?" four times). After two
@@ -4750,28 +5063,40 @@ def _slots_reply(norm, state, text, sender):
                     "availability_depends_on_day")),
                 exclude=offered)
             new_state["slots_clarify_count"] = count
-            return ("Si ninguno de esos te encaja, te busco otras "
-                    "opciones. " + reply, new_state)
+            return (("If none of those work for you, I'll look "
+                     "for other options. " if _lang_en(state) else
+                     "Si ninguno de esos te encaja, te busco otras "
+                     "opciones. ") + reply, new_state)
+        if _lang_en(state):
+            return ("Which of those slots suits you best? %s."
+                    % _options(state, offered), state)
         return ("¿Cuál te viene mejor de esos huecos? %s."
-                % _format_slot_options(offered), state)
-    return ("¿Qué día y a qué hora te viene bien?", state)
+                % _options(state, offered), state)
+    return ("What day and time would suit you?"
+            if _lang_en(state) else
+            "¿Qué día y a qué hora te viene bien?", state)
 
 
 def _name_reply(norm, state, text, sender):
     """The patient gave their full name (stage "name")."""
     state = dict(state)
     name = (text or "").strip()
-    for prefix in ("me llamo", "soy", "mi nombre es"):
+    for prefix in ("my name is", "i am", "i'm",
+                   "me llamo", "soy", "mi nombre es"):
         if _norm(name).startswith(prefix):
             name = name[len(prefix):].strip()
     if not name or _mentions_day(norm) or _parse_time_in_text(norm) \
             or norm.strip() in ("si", "vale", "ok", "de acuerdo"):
-        return ("¿Me dices tu nombre completo, nombre y apellidos?",
+        return ("Could you tell me your full name, first name "
+                "and surname?" if _lang_en(state) else
+                "¿Me dices tu nombre completo, nombre y apellidos?",
                 state)
     parts = name.split()
     if len(parts) < 2 and not state.get("booking_name_asked_once"):
         state["booking_name_asked_once"] = True
-        return ("¿Me dices tu nombre completo, con nombre y "
+        return ("Could you tell me your full name, first name "
+                "and surname?" if _lang_en(state) else
+                "¿Me dices tu nombre completo, con nombre y "
                 "apellidos?", state)
     state["booking_firstname"] = parts[0]
     state["booking_lastname"] = " ".join(parts[1:])
@@ -4853,35 +5178,46 @@ def _price_intents(norm, state):
         "precio", "precios", "cuesta", "cuestan", "cuanto vale",
         "cuanto valen", "cuanto sale", "cuanto es", "coste", "costo",
         "gratis", "gratuita", "gratuito", "hay que pagar",
-        "tiene coste", "cobran", "se paga", "presupuesto"))
+        "tiene coste", "cobran", "se paga", "presupuesto",
+        "how much", "price", "cost", "is it free", "free"))
     explicit_valoracion = _contains_any(norm, (
         "precio de la valoracion", "coste de la valoracion",
         "costo de la valoracion", "cuesta la valoracion",
         "valoracion es gratuita", "valoracion gratuita",
         "precio de la visita", "coste de la visita",
         "cuesta la visita", "precio de la consulta",
-        "coste de la consulta", "cuesta la consulta"))
+        "coste de la consulta", "cuesta la consulta",
+        "price of the assessment", "cost of the assessment",
+        "assessment free", "is the assessment free",
+        "price of the consultation", "cost of the consultation"))
     explicit_sena = _contains_any(norm, (
         "sena", "seña", "reserva de cita", "importe de la reserva",
         "cuanto es la reserva", "precio de la reserva",
         "coste de la reserva", "pagar para reservar",
-        "hay que pagar para reservar", "deposito"))
+        "hay que pagar para reservar", "deposito",
+        "deposit", "booking deposit", "how much is the deposit"))
     explicit_treatment = _contains_any(norm, (
         "precio del tratamiento", "cuesta el tratamiento",
         "vale el tratamiento", "precio del aumento",
         "cuanto vale realizarme", "cuanto cuesta realizarme",
         "cuanto vale hacerme", "cuanto cuesta hacerme",
-        "cuanto vale ponerme", "cuanto cuesta ponerme")) or bool(
+        "cuanto vale ponerme", "cuanto cuesta ponerme",
+        "price of the treatment", "cost of the treatment",
+        "how much is the treatment", "how much does it cost")) or bool(
         topics and _detect_topics(norm) and asks_money)
     ambiguous_cita = _contains_any(norm, (
         "precio de la cita", "cuesta la cita", "coste de la cita",
         "costo de la cita", "cuanto vale la cita",
-        "la cita tiene coste", "tiene coste la cita"))
+        "la cita tiene coste", "tiene coste la cita",
+        "price of the appointment", "cost of the appointment",
+        "how much is the appointment"))
     payment = _contains_any(norm, (
         "como se paga", "formas de pago", "forma de pago",
         "metodos de pago", "metodo de pago", "puedo pagar",
         "se puede pagar", "pago por", "bizum", "tarjeta",
-        "enlace de pago", "link de pago"))
+        "enlace de pago", "link de pago",
+        "how can i pay", "payment methods", "pay by card",
+        "by card", "payment link", "can i pay"))
     return {
         "topics": topics,
         "asks_money": asks_money,
@@ -4902,6 +5238,10 @@ def _treatment_price_message(topic, norm, state):
     Botox keeps zone-first: no zone in context, ask the zone and
     give no price list yet."""
     if topic == "labios":
+        if _lang_en(state):
+            return ("The lip treatment costs 290€ and includes a "
+                    "review or touch-up appointment after 15/20 "
+                    "days.")
         return ("El tratamiento de labios tiene un valor de 290€, "
                 "se realiza una cita de revisión o retoque a los "
                 "15/20 días.")
@@ -4911,9 +5251,24 @@ def _treatment_price_message(topic, norm, state):
             named = state.get("zones") or []
             zones = len(named) or None
         if zones is None:
+            if _lang_en(state):
+                return "Which area would you like to treat with Botox?"
             return "¿En qué zona te gustaría trabajar el Botox?"
         male = state.get("gender") == "male"
         female = state.get("gender") == "female"
+        if _lang_en(state):
+            if male and not female:
+                return ("Botox for %d area%s costs %d€."
+                        % (zones, "s" if zones > 1 else "",
+                           BOTOX_MEN[zones]))
+            if female and not male:
+                return ("Botox for %d area%s costs %d€."
+                        % (zones, "s" if zones > 1 else "",
+                           BOTOX_WOMEN[zones]))
+            return ("Botox for %d area%s costs %d€ for women "
+                    "and %d€ for men."
+                    % (zones, "s" if zones > 1 else "",
+                       BOTOX_WOMEN[zones], BOTOX_MEN[zones]))
         if male and not female:
             return ("El Botox de %d zona%s tiene un valor de %d€."
                     % (zones, "s" if zones > 1 else "",
@@ -4927,6 +5282,9 @@ def _treatment_price_message(topic, norm, state):
                 % (zones, "s" if zones > 1 else "",
                    BOTOX_WOMEN[zones], BOTOX_MEN[zones]))
     if topic in ("Bruxismo", "bruxismo"):
+        if _lang_en(state):
+            return ("The bruxism treatment costs 320€. A review "
+                    "is done after 15/20 days.")
         return ("El tratamiento de bruxismo tiene un valor de "
                 "320€. Se realiza una revisión a los 15/20 días.")
     for svc in SERVICES:
@@ -4952,16 +5310,41 @@ def _multi_intent_price_messages(norm, state):
             if msg and msg not in messages:
                 messages.append(msg)
     if intents["valoracion"]:
-        messages.append(VALORACION_REPLY)
+        messages.append(VALORACION_REPLY_EN if _lang_en(state)
+                        else VALORACION_REPLY)
     if intents["sena"] and not intents["valoracion"]:
-        messages.append(RESERVA_REPLY)
+        messages.append(RESERVA_REPLY_EN if _lang_en(state)
+                        else RESERVA_REPLY)
     if intents["payment"]:
         # Payment flow (Agustin, 26 Dec 2026): explain total (above),
         # 30 EUR seña deducted/refunded and tarjeta/Bizum - but NEVER
         # send the Stripe link at this stage. The link goes only when
         # the patient has chosen a cita and the reserva is formalised
         # (booking confirmation after Docfav verification).
-        if intents["valoracion"] or intents["sena"]:
+        if _lang_en(state):
+            if intents["valoracion"] or intents["sena"]:
+                messages.append(
+                    "The deposit can be paid by card or Bizum; "
+                    "I'll send you the payment link once you "
+                    "choose your appointment and we formalise "
+                    "the booking.")
+            elif "bizum" in norm and not _contains_any(norm, (
+                    "payment methods", "how can i pay", "card")):
+                messages.append(
+                    "Yes, the 30 € deposit can be paid by Bizum. "
+                    "It is deducted from the treatment if you "
+                    "have it, or refunded if you attend and "
+                    "don't have any treatment.")
+            else:
+                messages.append(
+                    "To book, a 30 € deposit is paid, which is "
+                    "deducted from the treatment if you have it "
+                    "(refunded if you attend and don't have any "
+                    "treatment). It can be paid by card or "
+                    "Bizum; I'll send you the payment link once "
+                    "you choose your appointment and we "
+                    "formalise the booking.")
+        elif intents["valoracion"] or intents["sena"]:
             messages.append(
                 "La seña se puede pagar con tarjeta o por Bizum; "
                 "el enlace de pago te lo envío cuando elijas la "
@@ -5014,6 +5397,8 @@ def _reserva_reply(norm, state, text, sender=None):
     the appointment in Docfav. Stages: part -> day -> slots ->
     name -> done."""
     state = dict(state)
+    if _is_english(norm):
+        state["lang"] = "en"
     stage = state.get("stage")
     _pc = _postpone_or_comparing_reply(norm, state)
     if _pc:
@@ -5028,7 +5413,8 @@ def _reserva_reply(norm, state, text, sender=None):
     if stage != "name":
         _price_words = _contains_any(norm, (
             "precio", "cuesta", "cuanto vale", "coste", "costo",
-            "gratis", "gratuita", "seña", "sena"))
+            "gratis", "gratuita", "seña", "sena",
+            "how much", "price", "cost", "deposit", "payment"))
         _depends = _depends_on_day(norm) and not (
             _price_words and not _contains_any(norm, (
                 "dia", "horario", "reyes", "semana", "mes")))
@@ -5045,10 +5431,17 @@ def _reserva_reply(norm, state, text, sender=None):
             if state.get("booking_slots"):
                 state["stage"] = "slots"
                 state["topic"] = "reserva"
+                if _lang_en(state):
+                    return ("Of course, let's continue with the "
+                            "appointment. Of the slots I sent you "
+                            "(%s), which one suits you best?"
+                            % _options(state,
+                                       state["booking_slots"]),
+                            state)
                 return ("Claro, seguimos con la cita. De los huecos "
                         "que te pasé (%s), ¿cuál te viene mejor?"
-                        % _format_slot_options(
-                            state["booking_slots"]), state)
+                        % _options(state,
+                                   state["booking_slots"]), state)
             _stored = _stored_period(state)
             if _stored or state.get("availability_depends_on_day") \
                     or state.get("part"):
@@ -5084,10 +5477,16 @@ def _reserva_reply(norm, state, text, sender=None):
             if stage == "slots" and _avail_q and not (
                     _depends or _period) and \
                     state.get("booking_slots"):
+                if _lang_en(state):
+                    return ("Yes, of the slots I sent you (%s), "
+                            "which one suits you best?"
+                            % _options(state,
+                                       state["booking_slots"]),
+                            state)
                 return ("Sí, de los huecos que te pasé (%s), "
                         "¿cuál te viene mejor?"
-                        % _format_slot_options(
-                            state["booking_slots"]), state)
+                        % _options(state,
+                                   state["booking_slots"]), state)
             _concrete_day = None if _period else _resolve_day(
                 text, norm)
             if _concrete_day is not None and _avail_q:
@@ -5136,7 +5535,9 @@ def _reserva_reply(norm, state, text, sender=None):
                             "hay que pagar", "coste", "costo",
                             "cobran", "se paga", "tiene coste",
                             "como se paga", "formas de pago",
-                            "bizum", "tarjeta")):
+                            "bizum", "tarjeta",
+                            "how much", "price", "cost", "deposit",
+                            "payment", "pay by card", "how can i pay")):
         # Multi-intention money question mid-booking (Agustin,
         # 26 Dec 2026, Sheila BT): resolve the treatment from the
         # whole conversation and answer differentiated - labios
@@ -5145,10 +5546,16 @@ def _reserva_reply(norm, state, text, sender=None):
         # preference is already known: real options follow.
         messages = _multi_intent_price_messages(norm, state)
         if stage == "slots" and state.get("booking_slots"):
-            messages.append(
-                "Y de los huecos que te pasé (%s), ¿cuál te viene "
-                "mejor?" % _format_slot_options(
-                    state["booking_slots"]))
+            if _lang_en(state):
+                messages.append(
+                    "And of the slots I sent you (%s), which one "
+                    "suits you best?" % _options(
+                        state, state["booking_slots"]))
+            else:
+                messages.append(
+                    "Y de los huecos que te pasé (%s), ¿cuál te viene "
+                    "mejor?" % _options(
+                        state, state["booking_slots"]))
             return (messages, state)
         part = _part_of_day(norm) or state.get("part")
         if stage in ("part", "day") and part:
@@ -5157,10 +5564,15 @@ def _reserva_reply(norm, state, text, sender=None):
             return (messages + [reply], state)
         if stage == "name":
             messages.append(
+                "Could you tell me your full name, first name "
+                "and surname, so I can put the appointment in "
+                "your name?" if _lang_en(state) else
                 "¿Me dices tu nombre y apellidos para dejar la "
                 "cita a tu nombre?")
         elif stage in ("part", "day"):
             messages.append(
+                "Do you prefer mornings or afternoons?"
+                if _lang_en(state) else
                 "¿Prefieres por las mañanas o por las tardes?")
         return (messages, state)
     # Availability pattern (Sofia, 16 December 2026): the patient
@@ -5255,7 +5667,9 @@ def _reserva_reply(norm, state, text, sender=None):
                  "label": None},
                 part=None, depends=True)
         state["part_asked"] = True
-        return ("¿Prefieres por las mañanas o por las tardes?", state)
+        return ("Do you prefer mornings or afternoons?"
+                if _lang_en(state) else
+                "¿Prefieres por las mañanas o por las tardes?", state)
     if stage == "day":
         # Day and part together ("El 17 por la tarde"): check
         # Docfav directly, do not ask the day again.
@@ -5285,7 +5699,9 @@ def _reserva_reply(norm, state, text, sender=None):
                                 "vale gracias", "de acuerdo"):
                 state["stage"] = "part"
                 state["part_asked"] = True
-                return ("¿Prefieres por las mañanas o por las "
+                return ("Do you prefer mornings or afternoons?"
+                        if _lang_en(state) else
+                        "¿Prefieres por las mañanas o por las "
                         "tardes?", state)
             return (None, state)
         part = _part_of_day(norm) or state.get("part")
@@ -5669,6 +6085,8 @@ def _booking_intent(norm, state, text, topics, sender=None):
     (reply|None, state). Shared by the script engine and the Claude
     engine so both behave the same."""
     state = dict(state)
+    if _is_english(norm):
+        state["lang"] = "en"
     # Claudia Sole (16 December 2026): "Me gustaria pedir
     # informacion sobre la rinomodelacion y los tratamientos de
     # vitaminas faciales. Queria saber que precios tienen y si
@@ -5685,7 +6103,9 @@ def _booking_intent(norm, state, text, topics, sender=None):
                                      "disponibilidad", "hueco",
                                      "teneis citas", "tienen citas",
                                      "hay citas",
-                                     "necesito una cita")):
+                                     "necesito una cita",
+                                     "book", "appointment",
+                                     "availability")):
         return (None, state)
     # Brenda (14 December 2026): a patient who already HAS an
     # upcoming cita and only asks a question ("ya que el jueves
@@ -5732,7 +6152,9 @@ def _booking_intent(norm, state, text, topics, sender=None):
                                or _parse_time_in_text(norm)))
             or (_period and _contains_any(norm, (
             "cita", "citas", "hueco", "disponibilidad", "reservar",
-            "agendar", "quiero", "puedo venir", "venir")))) and \
+            "agendar", "quiero", "puedo venir", "venir",
+            "appointment", "appointments", "book", "available",
+            "availability")))) and \
             not _contains_any(norm, ("informacion", "promocion")):
         if topics:
             state["booking_for"] = topics[0]
@@ -5747,7 +6169,9 @@ def _booking_intent(norm, state, text, topics, sender=None):
             depends=_depends)
         if _contains_any(norm, ("precio", "cuesta", "cuanto vale",
                                 "coste", "costo", "seña", "sena",
-                                "como se paga", "bizum")):
+                                "como se paga", "bizum",
+                                "how much", "price", "cost",
+                                "deposit", "payment")):
             # Price + availability in one message: both answered,
             # differentiated, options real (26 Dec 2026).
             return (_multi_intent_price_messages(norm, state)
@@ -5804,7 +6228,13 @@ def _booking_intent(norm, state, text, topics, sender=None):
                             "quiero reservar", "acordar", "acordemos",
                             "acordar una cita", "acordemos una cita",
                             "concertar", "concertemos",
-                            "concertar una cita")) \
+                            "concertar una cita",
+                            "book an appointment", "book appointment",
+                            "i would like to book",
+                            "i'd like to book", "id like to book",
+                            "book a slot", "make an appointment",
+                            "schedule an appointment",
+                            "appointment please")) \
             or (_mentions_day(norm)
                 and not _looks_like_question(text, norm)):
         if "retoque" in norm:
@@ -5833,13 +6263,19 @@ def _booking_intent(norm, state, text, topics, sender=None):
                 state, sender, _part)
             if _contains_any(norm, ("precio", "cuesta",
                                     "cuanto vale", "coste",
-                                    "costo", "seña", "sena")):
+                                    "costo", "seña", "sena",
+                                    "how much", "price", "cost",
+                                    "deposit", "payment")):
                 return (_multi_intent_price_messages(norm, state)
                         + [reply], state)
             return (reply, state)
         state["topic"] = "reserva"
         state["stage"] = "part"
         state["part_asked"] = True
+        if _lang_en(state):
+            return ("Do you prefer mornings or afternoons? "
+                    "That way I can look for a free slot for you.",
+                    state)
         return ("¿Prefieres por las mañanas o por las tardes? Así te "
                 "busco un hueco libre.", state)
     return (None, state)
@@ -6886,7 +7322,11 @@ def _claude_system_prompt(state, text):
         "Eres Alba, la asistente del doctor de la clínica "
         "Dr. Uriburu. Respondes por WhatsApp a pacientes, en español "
         "de España, con trato de 'tú', cálido y profesional, como una "
-        "persona del equipo, nunca como un robot. NUNCA digas que eres "
+        "persona del equipo, nunca como un robot. Si la paciente "
+        "escribe en inglés, responde en inglés en todo el flujo "
+        "(franja mañana/tarde, opciones reales, precio, pago, "
+        "confirmación); si escribe en catalán, responde en catalán. "
+        "NUNCA digas que eres "
         "el doctor, ni te presentes: no saludes ni digas quién eres, "
         "el saludo lo añade el sistema aparte cuando toca. Nunca "
         "empieces tu respuesta con «Hola» ni saludando por el "

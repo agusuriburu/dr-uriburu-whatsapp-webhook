@@ -1720,6 +1720,82 @@ check("stripe webhook firma mala 400", _code == 400)
 _os2.environ.pop("STRIPE_WEBHOOK_SECRET", None)
 bot._states.pop("34655555560", None)
 
+
+# --- 26 Dec 2026: English script path (Farida residual) ---
+# Realistic clinic grid Tue-Fri 10:30-20:00 Madrid.
+bot._now = lambda: datetime(2026, 12, 24, 12, 40,
+                            tzinfo=timezone.utc)  # 13:40 Madrid
+def _mock_realistic_slots(day):
+    if day.weekday() in (0, 5, 6) or (day.month, day.day) in (
+            (12, 25), (12, 31), (1, 1), (1, 6)):
+        return []
+    base = datetime(day.year, day.month, day.day, 9, 30,
+                    tzinfo=timezone.utc)  # 10:30 Madrid
+    return [{"from_utc": (base + timedelta(minutes=15 * i)).isoformat(),
+             "available": True} for i in range(38)]
+bot._docfav_day_slots = _mock_realistic_slots
+st = {"topic": "reserva", "stage": "part", "booking_for": "botox",
+      "part_asked": True, "greeted": True, "lang": "en"}
+r, st = bot._reserva_reply(bot._norm("Mornings"), st,
+                           "Mornings", "34600295472")
+check("EN Mornings solo mananas desde 10:30",
+      "In the morning I have availability" in r
+      and "09:00" not in r and st.get("part") == "mañana"
+      and all("10:30" <= x["time"] < "14:00"
+              for x in st["booking_slots"]))
+r, st = bot._reserva_reply(bot._norm("The first one"), st,
+                           "The first one", "34600295472")
+check("EN elige primera pide nombre en ingles",
+      "full name" in r and st.get("stage") == "name")
+check("EN confirmacion en ingles con enlace",
+      "Your appointment is" in bot._confirmation_text(
+          "Farida", "2026-12-29", "13:30", lang="en")
+      and "Payment link:" in bot._confirmation_text(
+          "Farida", "2026-12-29", "13:30", lang="en"))
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True, "greeted": True}
+r, st = bot._reserva_reply(bot._norm("Afternoons"), st,
+                           "Afternoons", "34600000000")
+check("EN Afternoons solo tardes",
+      "In the afternoon" in r
+      and all(x["time"] >= "14:00" for x in st["booking_slots"]))
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True, "greeted": True}
+r, st = bot._reserva_reply(
+    bot._norm("Depending on the day, do you have appointments "
+              "before New Year?"), st,
+    "Depending on the day, do you have appointments before "
+    "New Year?", "34600000000")
+check("EN depending before New Year opciones reales",
+      "before New Year" in r and st.get("booking_slots")
+      and all(x["date"] <= "2026-12-31"
+              for x in st["booking_slots"]))
+st = {"topic": "reserva", "stage": "day", "booking_for": "labios",
+      "part": "mañana", "greeted": True, "lang": "en"}
+r, st = bot._reserva_reply(
+    bot._norm("How much is it and how can I pay?"), st,
+    "How much is it and how can I pay?", "34600000000")
+check("EN precio pago sin enlace hasta formalizar",
+      "290" in _join(r) and "30 € deposit" in _join(r)
+      and "buy.stripe" not in _join(r)
+      and "In the morning" in _join(r))
+r, st = bot._booking_intent(
+    bot._norm("Okay, I'd like to book an appointment please"),
+    {"greeted": True},
+    "Okay, I'd like to book an appointment please",
+    ["botox"], "34600295472")
+check("EN book appointment entra reserva en ingles",
+      r is not None and "mornings or afternoons" in r
+      and st.get("lang") == "en")
+bot._docfav_day_slots = lambda day: None
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True, "greeted": True, "lang": "en"}
+r, st = bot._reserva_reply(bot._norm("Mornings"), st,
+                           "Mornings", "34600000000")
+check("EN Docfav caido deriva en ingles",
+      "pass this conversation to the doctor" in r)
+bot._docfav_day_slots = _mock_realistic_slots
 bot._now = _orig_now
+
 
 sys.exit(1 if fails else 0)

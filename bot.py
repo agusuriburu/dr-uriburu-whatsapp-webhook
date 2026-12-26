@@ -742,7 +742,8 @@ SERVICES = [
             "La valoración es gratuita. Para confirmarla te pedimos una "
             "reserva de 30 €: se te devuelve cuando vienes si no te "
             "realizas nada, y se descuenta del tratamiento si decides "
-            "hacerlo. Se paga por enlace de pago o Bizum."
+            "hacerlo. Se puede pagar con tarjeta o por Bizum; el "
+            "enlace de pago se envía al formalizar la reserva."
         ),
     },
     {
@@ -1360,7 +1361,7 @@ DOCFAV_CONFIRM_TEXT = (
     "• Si te realizas el tratamiento, los 30 € se descuentan "
     "del importe total.\n\n"
     "Link de pago:\n"
-    "https://buy.stripe.com/fZu4gz1gWcfQ84qgGYgIo00\n\n"
+    "{payment_link}\n\n"
     "Una vez realizada la reserva, te pedimos que nos envíes el "
     "comprobante de pago. Si no recibimos el pago 48h antes de "
     "la cita, la cita se cancela automáticamente.\n\n"
@@ -1377,13 +1378,96 @@ DOCFAV_CONFIRM_TEXT = (
 )
 
 
-def _confirmation_text(name, day_iso, time_str):
+# Generic Stripe payment link approved 19 Dec 2026. It is NOT
+# associated per patient/cita by Stripe itself; the association
+# lives in the conversation payment state below until a Stripe
+# Checkout/webhook with metadata is configured (see
+# _stripe_webhook_event). Sending the link never means paid.
+STRIPE_PAYMENT_LINK = "https://buy.stripe.com/fZu4gz1gWcfQ84qgGYgIo00"
+SENA_AMOUNT_EUR = 30
+
+
+def _confirmation_text(name, day_iso, time_str, include_link=True):
     """Booking confirmation in Agustin's exact 19 Dec 2026 format,
-    first name capitalized ("agustin" -> "Agustin")."""
+    first name capitalized ("agustin" -> "Agustin"). The Stripe
+    link is included only at formalisation; a duplicate retry for
+    the same cita omits it so the link is never sent twice."""
     first = (name or "").strip().split(" ")[0]
-    return DOCFAV_CONFIRM_TEXT.format(
+    text = DOCFAV_CONFIRM_TEXT.format(
         name=first.capitalize(),
-        fecha_larga=_format_fecha_larga(day_iso, time_str))
+        fecha_larga=_format_fecha_larga(day_iso, time_str),
+        payment_link=STRIPE_PAYMENT_LINK)
+    if not include_link:
+        text = text.replace(
+            "Link de pago:\n" + STRIPE_PAYMENT_LINK + "\n\n", "")
+    return text
+
+
+def _register_sena_link(state, sender, client_id, appointment_id,
+                        day_iso, time_str, name):
+    """Record the seña payment state for a verified cita and return
+    (confirmation_text, state). Payment flow (Agustin, 26 Dec 2026):
+    the Stripe link is sent once, at formalisation, associated in
+    state to cita/client/sender; status stays
+    link_sent_pending_payment - sending the link NEVER marks the
+    seña paid. Only a verified Stripe confirmation
+    (_stripe_webhook_event) may set paid_verified. A retry for the
+    same cita suppresses the duplicate link."""
+    state = dict(state)
+    key = str(appointment_id or "%s|%s %s" % (
+        client_id or sender or "", day_iso, time_str))
+    prev = state.get("payment") or {}
+    if prev.get("key") == key and prev.get("link_sent_at"):
+        prev = dict(prev, duplicate_link_suppressed=True)
+        state["payment"] = prev
+        return (_confirmation_text(name, day_iso, time_str,
+                                   include_link=False), state)
+    state["payment"] = {
+        "key": key,
+        "status": "link_sent_pending_payment",
+        "amount_eur": SENA_AMOUNT_EUR,
+        "currency": "EUR",
+        "method_options": ["tarjeta", "bizum"],
+        "appointment_id": appointment_id,
+        "client_id": client_id,
+        "sender": sender,
+        "date": day_iso,
+        "time": time_str,
+        "link_url": STRIPE_PAYMENT_LINK,
+        "link_sent_at": _now_iso(),
+        "link_sent_count": 1,
+        "paid_verified_at": None,
+        "stripe_event_ids": [],
+    }
+    return (_confirmation_text(name, day_iso, time_str), state)
+
+
+def _payment_link_resend_reply(norm, state):
+    """Explicit resend request only ("pásame el enlace otra vez"):
+    resend the same link for the already-formalised cita, keep the
+    payment pending, count the resend. Without a formalised cita
+    or without an explicit request, no link is ever sent."""
+    payment = state.get("payment") or {}
+    if not payment.get("link_sent_at"):
+        return None
+    if not _contains_any(norm, ("enlace", "link")):
+        return None
+    if not _contains_any(norm, (
+            "otra vez", "de nuevo", "reenvia", "reenvíame",
+            "pasame", "pásame", "mandame", "mándame", "enviame",
+            "envíame", "no me llego", "no me llegó", "no lo tengo",
+            "perdi el enlace", "perdí el enlace")):
+        return None
+    state = dict(state)
+    payment = dict(payment)
+    payment["link_sent_count"] = int(
+        payment.get("link_sent_count") or 1) + 1
+    payment["link_resent_at"] = _now_iso()
+    if payment.get("status") != "paid_verified":
+        payment["status"] = "link_sent_pending_payment"
+    state["payment"] = payment
+    return ("Claro, te reenvío el enlace de pago de la seña de "
+            "30 €:\n" + STRIPE_PAYMENT_LINK, state)
 
 # Investigate-first question for a vague interest in a treatment
 # (Agustin, voice simulation 9 December 2026): never assume the
@@ -2831,7 +2915,8 @@ def _book_appointment(state, sender):
             name = (state.get("patient_name")
                     or state.get("booking_firstname")
                     or (state.get("booking_fullname") or "").split(" ")[0])
-            confirm = _confirmation_text(name, day_iso, time_str)
+            confirm, state = _register_sena_link(
+                state, sender, own_id, None, day_iso, time_str, name)
             state["stage"] = "done"
             state["topic"] = None
             state["booking_for"] = None
@@ -2895,11 +2980,14 @@ def _book_appointment(state, sender):
         name = (state.get("patient_name")
                 or state.get("booking_firstname")
                 or (state.get("booking_fullname") or "").split(" ")[0])
+        confirm, state = _register_sena_link(
+            state, sender, client_id,
+            existing.get("id") if isinstance(existing, dict) else None,
+            day_iso, time_str, name)
         state["stage"] = "done"
         state["topic"] = None
         state["booking_for"] = None
-        return ("booked", _confirmation_text(name, day_iso, time_str),
-                state)
+        return ("booked", confirm, state)
     # Retry only the appointment with the SAME client id: a
     # client_not_found on a just-created client never creates
     # another client. If it persists, derive to Agustin.
@@ -2948,7 +3036,11 @@ def _book_appointment(state, sender):
     name = (state.get("patient_name")
             or state.get("booking_firstname")
             or (state.get("booking_fullname") or "").split(" ")[0])
-    confirm = _confirmation_text(name, day_iso, time_str)
+    confirm, state = _register_sena_link(
+        state, sender, client_id,
+        appt_id or (existing.get("id")
+                    if isinstance(existing, dict) else None),
+        day_iso, time_str, name)
     state["stage"] = "done"
     state["topic"] = None
     state["booking_for"] = None
@@ -3568,10 +3660,8 @@ def _botox_reply_for(norm, state):
             return (_botox_explanation(norm), state)
         part = _part_of_day(norm)
         if part:
-            state["topic"] = "reserva"
-            state["stage"] = "day"
-            state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien?", state)
+            state["booking_for"] = "botox"
+            return _offer_preferred_part_slots(state, None, part)
         if _contains_any(norm, _APPROVAL_WORDS):
             state["topic"] = "reserva"
             state["stage"] = "part"
@@ -3699,10 +3789,8 @@ def _labios_reply_for(norm, state):
                     state)
         part = _part_of_day(norm)
         if part:
-            state["topic"] = "reserva"
-            state["stage"] = "day"
-            state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien?", state)
+            state["booking_for"] = "labios"
+            return _offer_preferred_part_slots(state, None, part)
         # Still describing the result she wants (Agustin, 11 December
         # 2026, Paula case): steer to closing the appointment
         # instead of asking more.
@@ -3803,10 +3891,8 @@ def _service_reply_for(norm, service, state):
     if stage in ("informed", "priced"):
         part = _part_of_day(norm)
         if part:
-            state["topic"] = "reserva"
-            state["stage"] = "day"
-            state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien?", state)
+            state["booking_for"] = topic
+            return _offer_preferred_part_slots(state, None, part)
         if _contains_any(norm, ("en que consiste", "como funciona",
                                 "que es")):
             return (service["info"] + " ¿Quieres que te cuente más, o te "
@@ -4333,8 +4419,37 @@ def _offer_period_slots(state, sender, period, part=None,
         if depends:
             return ("Perfecto, según el día tengo hueco %s. "
                     "¿Cuál te viene mejor?" % options, state)
+        if part in ("mañana", "tarde"):
+            return ("Perfecto. Por la %s tengo hueco %s. "
+                    "¿Cuál te viene mejor?" % (part, options), state)
         return ("Tengo hueco %s. ¿Cuál te viene mejor?"
                 % options, state)
+    # Nothing in the preferred part: explain and offer a real
+    # alternative in the other part inside the same period/horizon,
+    # clearly labelled - never invent, never just re-ask the day.
+    if part in ("mañana", "tarde"):
+        other = "tarde" if part == "mañana" else "mañana"
+        alt = _collect_period_slots(start, end, duration, other,
+                                    exclude=exclude)
+        if alt is None:
+            state["stage"] = "done"
+            state["topic"] = None
+            state["takeover_until"] = _takeover_until_iso()
+            if sender:
+                _queue_unknown(sender, "REVISAR: Docfav no responde al "
+                               "ofrecer huecos por periodo")
+            return (_team_booking_reply(state), state)
+        if alt:
+            state["booking_slots"] = alt
+            state["booking_date"] = alt[0]["date"]
+            state["slots_clarify_count"] = 0
+            state.pop("pending_slot_time", None)
+            state["stage"] = "slots"
+            where = (" %s" % label) if label else ""
+            return ("Perdona, por la %s%s no me queda hueco. Por la "
+                    "%s tengo hueco %s. ¿Te viene bien alguno?"
+                    % (part, where, other,
+                       _format_slot_options(alt)), state)
     # Nothing inside the period: first real options after it.
     if end is not None:
         after = _collect_period_slots(
@@ -4520,14 +4635,17 @@ def _slots_reply(norm, state, text, sender):
         if _contains_any(norm, ("coste", "costo", "cuesta", "precio",
                                 "gratis", "gratuita", "gratuito",
                                 "seña", "cuanto vale", "hay que pagar",
-                                "cobran", "se paga")):
-            answer = _cost_reply(state)
-        if answer:
+                                "cobran", "se paga", "como se paga",
+                                "formas de pago", "bizum", "tarjeta")):
+            # Price while choosing (26 Dec 2026): differentiated
+            # treatment/valoración/seña answer in context, then
+            # resume the same offered options once.
+            messages = _multi_intent_price_messages(norm, state)
             if offered:
-                answer += (" Y de los huecos que te pasé (%s), "
-                           "¿cuál te viene mejor?"
-                           % _format_slot_options(offered))
-            return (answer, state)
+                messages.append(
+                    "Y de los huecos que te pasé (%s), ¿cuál te "
+                    "viene mejor?" % _format_slot_options(offered))
+            return (messages, state)
     # 3. A different day named: re-offer for that day. A bare number
     # was already handled above, so it never reaches day parsing.
     day = None if bare else _resolve_day(text, norm)
@@ -4688,6 +4806,207 @@ def _agreement_close_reply(norm, state):
     return None
 
 
+
+# --- Multiintención / precio en contexto (Agustin, 26 Dec 2026,
+# caso Sheila BT) -------------------------------------------------
+# Aditivo sobre intención/contexto 25 dic: una preferencia mañana/
+# tarde ya dada dispara consulta Docfav y opciones reales sin
+# repreguntar el día; una pregunta de precio se resuelve contra el
+# tratamiento del historial y nunca se sustituye por valoración/
+# reserva; todas las intenciones pendientes del batch se responden
+# diferenciadas, sin centrarse solo en la última frase.
+def _context_treatment_topics(norm, state):
+    """Treatment topics named now, else remembered from state and
+    the whole open conversation, in order, deduplicated."""
+    topics = []
+    for topic in _detect_topics(norm):
+        if topic not in topics:
+            topics.append(topic)
+    if topics:
+        return topics
+    for topic in (state.get("topics") or []):
+        if topic not in topics:
+            topics.append(topic)
+    for key in ("booking_for", "topic"):
+        topic = state.get(key)
+        if topic and topic not in ("reserva", "revision", "retoque") \
+                and topic not in topics:
+            topics.append(topic)
+    if not topics:
+        for topic in _history_context(state)["topics"]:
+            if topic not in topics:
+                topics.append(topic)
+    if not topics and state.get("booking_zone") == "labios":
+        topics.append("labios")
+    return topics
+
+
+def _price_intents(norm, state):
+    """Which money questions are actually being asked, in context.
+    Generic "precio" with a treatment in context is the treatment
+    price (Sheila: "Quería saber primero el precio" hablando de
+    labios); only explicit valoración/seña wording is valoración/
+    reserva; ambiguous "precio de la cita" with a treatment in
+    context gets both, differentiated, never seña alone."""
+    topics = _context_treatment_topics(norm, state)
+    asks_money = _contains_any(norm, (
+        "precio", "precios", "cuesta", "cuestan", "cuanto vale",
+        "cuanto valen", "cuanto sale", "cuanto es", "coste", "costo",
+        "gratis", "gratuita", "gratuito", "hay que pagar",
+        "tiene coste", "cobran", "se paga", "presupuesto"))
+    explicit_valoracion = _contains_any(norm, (
+        "precio de la valoracion", "coste de la valoracion",
+        "costo de la valoracion", "cuesta la valoracion",
+        "valoracion es gratuita", "valoracion gratuita",
+        "precio de la visita", "coste de la visita",
+        "cuesta la visita", "precio de la consulta",
+        "coste de la consulta", "cuesta la consulta"))
+    explicit_sena = _contains_any(norm, (
+        "sena", "seña", "reserva de cita", "importe de la reserva",
+        "cuanto es la reserva", "precio de la reserva",
+        "coste de la reserva", "pagar para reservar",
+        "hay que pagar para reservar", "deposito"))
+    explicit_treatment = _contains_any(norm, (
+        "precio del tratamiento", "cuesta el tratamiento",
+        "vale el tratamiento", "precio del aumento",
+        "cuanto vale realizarme", "cuanto cuesta realizarme",
+        "cuanto vale hacerme", "cuanto cuesta hacerme",
+        "cuanto vale ponerme", "cuanto cuesta ponerme")) or bool(
+        topics and _detect_topics(norm) and asks_money)
+    ambiguous_cita = _contains_any(norm, (
+        "precio de la cita", "cuesta la cita", "coste de la cita",
+        "costo de la cita", "cuanto vale la cita",
+        "la cita tiene coste", "tiene coste la cita"))
+    payment = _contains_any(norm, (
+        "como se paga", "formas de pago", "forma de pago",
+        "metodos de pago", "metodo de pago", "puedo pagar",
+        "se puede pagar", "pago por", "bizum", "tarjeta",
+        "enlace de pago", "link de pago"))
+    return {
+        "topics": topics,
+        "asks_money": asks_money,
+        "treatment": bool(asks_money and topics and (
+            explicit_treatment or not (
+                explicit_valoracion or explicit_sena))),
+        "valoracion": bool(explicit_valoracion or (
+            ambiguous_cita and topics) or (
+            asks_money and not topics and not explicit_sena)),
+        "sena": bool(explicit_sena),
+        "payment": bool(payment),
+        "ambiguous_cita": bool(ambiguous_cita),
+    }
+
+
+def _treatment_price_message(topic, norm, state):
+    """Approved price for one treatment, differentiated by name.
+    Botox keeps zone-first: no zone in context, ask the zone and
+    give no price list yet."""
+    if topic == "labios":
+        return ("El tratamiento de labios tiene un valor de 290€, "
+                "se realiza una cita de revisión o retoque a los "
+                "15/20 días.")
+    if topic == "botox":
+        zones = _zone_count(norm)
+        if zones is None:
+            named = state.get("zones") or []
+            zones = len(named) or None
+        if zones is None:
+            return "¿En qué zona te gustaría trabajar el Botox?"
+        male = state.get("gender") == "male"
+        female = state.get("gender") == "female"
+        if male and not female:
+            return ("El Botox de %d zona%s tiene un valor de %d€."
+                    % (zones, "s" if zones > 1 else "",
+                       BOTOX_MEN[zones]))
+        if female and not male:
+            return ("El Botox de %d zona%s tiene un valor de %d€."
+                    % (zones, "s" if zones > 1 else "",
+                       BOTOX_WOMEN[zones]))
+        return ("El Botox de %d zona%s tiene un valor de %d€ en "
+                "mujeres y %d€ en hombres."
+                % (zones, "s" if zones > 1 else "",
+                   BOTOX_WOMEN[zones], BOTOX_MEN[zones]))
+    if topic in ("Bruxismo", "bruxismo"):
+        return ("El tratamiento de bruxismo tiene un valor de "
+                "320€. Se realiza una revisión a los 15/20 días.")
+    for svc in SERVICES:
+        if svc["name"] == topic:
+            price = svc["price"]
+            if topic.lower() not in _norm(price):
+                price = "%s: %s" % (topic, price)
+            return price
+    return None
+
+
+def _multi_intent_price_messages(norm, state):
+    """Differentiated money answers for every pending money
+    intention: treatment price(s) first, then valoración, seña
+    and payment only when each was actually asked (or ambiguous
+    cita wording needs both). Seña is never substituted for the
+    treatment price and never added unasked."""
+    intents = _price_intents(norm, state)
+    messages = []
+    if intents["treatment"]:
+        for topic in intents["topics"]:
+            msg = _treatment_price_message(topic, norm, state)
+            if msg and msg not in messages:
+                messages.append(msg)
+    if intents["valoracion"]:
+        messages.append(VALORACION_REPLY)
+    if intents["sena"] and not intents["valoracion"]:
+        messages.append(RESERVA_REPLY)
+    if intents["payment"]:
+        # Payment flow (Agustin, 26 Dec 2026): explain total (above),
+        # 30 EUR seña deducted/refunded and tarjeta/Bizum - but NEVER
+        # send the Stripe link at this stage. The link goes only when
+        # the patient has chosen a cita and the reserva is formalised
+        # (booking confirmation after Docfav verification).
+        if intents["valoracion"] or intents["sena"]:
+            messages.append(
+                "La seña se puede pagar con tarjeta o por Bizum; "
+                "el enlace de pago te lo envío cuando elijas la "
+                "cita y formalicemos la reserva.")
+        elif "bizum" in norm and not _contains_any(norm, (
+                "formas de pago", "forma de pago", "como se paga",
+                "tarjeta")):
+            messages.append(
+                "Sí, la seña de 30 € se puede pagar por Bizum. Se "
+                "descuenta del tratamiento si te lo realizas, o se "
+                "devuelve si acudes y no te realizas nada.")
+        else:
+            messages.append(
+                "Para reservar se abona una seña de 30 €, que se "
+                "descuenta del tratamiento si te lo realizas (se "
+                "devuelve si acudes y no te realizas nada). Se "
+                "puede pagar con tarjeta o por Bizum; el enlace "
+                "de pago te lo envío cuando elijas la cita y "
+                "formalicemos la reserva.")
+    if not messages and intents["asks_money"]:
+        messages.append(_cost_reply(state))
+    return messages
+
+
+def _offer_preferred_part_slots(state, sender, part):
+    """Stated mañana/tarde preference in a booking context
+    (Agustin, 26 Dec 2026): register it and offer up to three real
+    Docfav options in that part automatically - never ask which
+    day when the agenda can already be checked. A stored period
+    (antes de Reyes etc.) and stated weekdays are respected."""
+    state = dict(state)
+    state["part"] = part
+    state["availability_depends_on_day"] = False
+    state["topic"] = "reserva"
+    weekdays = state.get("booking_weekdays") or []
+    if weekdays and not _stored_period(state):
+        return _offer_pattern_slots(
+            state, sender, {wd: [part] for wd in weekdays})
+    return _offer_period_slots(
+        state, sender,
+        _stored_period(state) or {"start": _madrid_now().date(),
+                                  "end": None, "label": None},
+        part=part, depends=False)
+
+
 def _reserva_reply(norm, state, text, sender=None):
     """Booking flow (Agustin, voice call 10 December 2026). The bot
     checks real Docfav availability before offering any slot, asks
@@ -4788,16 +5107,24 @@ def _reserva_reply(norm, state, text, sender=None):
                             "end": None, "label": None},
                 part=_part, depends=_depends)
             if _price_words:
-                # Price asked in the same breath: answer it first,
-                # then the concrete options - neither is dropped.
-                reply = _cost_reply(state) + " " + reply
+                # Multi-intention (Agustin, 26 Dec 2026): price
+                # asked in the same breath is answered in context
+                # and differentiated first, then the concrete
+                # options - neither intention is dropped and the
+                # treatment price is never replaced by the seña.
+                return (_multi_intent_price_messages(norm, state)
+                        + [reply], state)
             return (reply, state)
     if _contains_any(norm, ("ya nos conocemos", "nos conocemos")):
         # Acknowledgement, not an answer to the pending question:
         # acknowledge warmly and ask the pending question once, in
         # context, instead of repeating the same line flatly.
         if stage == "day":
-            return ("¡Claro! ¿Qué día te vendría bien?", state)
+            if state.get("part"):
+                return _offer_preferred_part_slots(
+                    state, sender, state["part"])
+            return ("¡Claro! ¿Prefieres por las mañanas o por las "
+                    "tardes?", state)
         if stage == "slots":
             return ("¡Claro! ¿Cuál de los huecos te viene mejor?",
                     state)
@@ -4807,26 +5134,35 @@ def _reserva_reply(norm, state, text, sender=None):
     if _contains_any(norm, ("gratis", "gratuita", "gratuito", "cuesta",
                             "precio", "seña", "cuanto vale",
                             "hay que pagar", "coste", "costo",
-                            "cobran", "se paga", "tiene coste")):
-        # Cost of the valoración, asked mid-booking ("¿Tiene coste
-        # la visita?", Agustin's test 12 December 2026 - "coste" was
-        # missing and the question was ignored): answer it with the
-        # approved seña wording, then resume the pending booking
-        # question once, in context. Never ignore the question and
-        # never repeat the pending question as if nothing was asked.
-        reply = _cost_reply(state)
+                            "cobran", "se paga", "tiene coste",
+                            "como se paga", "formas de pago",
+                            "bizum", "tarjeta")):
+        # Multi-intention money question mid-booking (Agustin,
+        # 26 Dec 2026, Sheila BT): resolve the treatment from the
+        # whole conversation and answer differentiated - labios
+        # 290 EUR is never replaced by the 30 EUR reserva, and the
+        # day question is never repeated when a mañana/tarde
+        # preference is already known: real options follow.
+        messages = _multi_intent_price_messages(norm, state)
         if stage == "slots" and state.get("booking_slots"):
-            reply += (" Y de los huecos que te pasé (%s), ¿cuál te "
-                      "viene mejor?"
-                      % _format_slot_options(state["booking_slots"]))
-        elif stage == "day":
-            reply += " ¿Qué día te vendría bien?"
-        elif stage == "part":
-            reply += " ¿Prefieres por las mañanas o por las tardes?"
-        elif stage == "name":
-            reply += (" ¿Me dices tu nombre y apellidos para dejar "
-                      "la cita a tu nombre?")
-        return (reply, state)
+            messages.append(
+                "Y de los huecos que te pasé (%s), ¿cuál te viene "
+                "mejor?" % _format_slot_options(
+                    state["booking_slots"]))
+            return (messages, state)
+        part = _part_of_day(norm) or state.get("part")
+        if stage in ("part", "day") and part:
+            reply, state = _offer_preferred_part_slots(
+                state, sender, part)
+            return (messages + [reply], state)
+        if stage == "name":
+            messages.append(
+                "¿Me dices tu nombre y apellidos para dejar la "
+                "cita a tu nombre?")
+        elif stage in ("part", "day"):
+            messages.append(
+                "¿Prefieres por las mañanas o por las tardes?")
+        return (messages, state)
     # Availability pattern (Sofia, 16 December 2026): the patient
     # already said which days/parts they can come - send the free
     # hours for those days, never another day question.
@@ -4884,9 +5220,10 @@ def _reserva_reply(norm, state, text, sender=None):
             return _offer_day_slots(state, day0, sender,
                                     _prefers_last(norm))
         if part:
-            state["stage"] = "day"
-            state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien?", state)
+            # Preference stated (Agustin, 26 Dec 2026, Sheila):
+            # check Docfav now and offer up to three real options
+            # in that part - never ask which day next.
+            return _offer_preferred_part_slots(state, sender, part)
         # The patient answers with a day directly ("el 16 a última
         # hora"): check Docfav for that day instead of repeating
         # the mornings/afternoons question.
@@ -4937,16 +5274,19 @@ def _reserva_reply(norm, state, text, sender=None):
                     state["part"] = part
                 return _offer_day_slots(state, week_start, sender,
                                         _prefers_last(norm))
-            part = _part_of_day(norm)
+            part = _part_of_day(norm) or state.get("part")
             if part:
-                state["part"] = part
-                return ("Perfecto. ¿Qué día te vendría bien?", state)
-            # Acknowledgement ("vale", "ok"): the day question is
-            # still pending, ask it. Anything else falls through to
-            # the normal flow instead of confirming a non-day.
+                return _offer_preferred_part_slots(
+                    state, sender, part)
+            # Acknowledgement ("vale", "ok") with no part known:
+            # ask the part once; with enough information the agenda
+            # is checked directly instead of asking the day.
             if norm.strip() in ("vale", "ok", "perfecto", "si", "claro",
                                 "vale gracias", "de acuerdo"):
-                return ("¿Qué día te vendría bien?", state)
+                state["stage"] = "part"
+                state["part_asked"] = True
+                return ("¿Prefieres por las mañanas o por las "
+                        "tardes?", state)
             return (None, state)
         part = _part_of_day(norm) or state.get("part")
         if part:
@@ -5019,24 +5359,28 @@ def _motive_reply(norm, state, text, sender=None):
             return _offer_day_slots(state, day0, sender,
                                     _prefers_last(norm))
         if part:
-            state["stage"] = "motive_day"
-            state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien para la "
-                    "revisión?", state)
+            state["topic"] = "reserva"
+            state["booking_for"] = "revision"
+            return _offer_preferred_part_slots(state, sender, part)
         return ("¿Prefieres por las mañanas o por las tardes para la "
                 "revisión?", state)
     if stage == "motive_day":
         part = _part_of_day(norm)
         day = _resolve_day(text, norm)
         if part and day is None:
-            state["part"] = part
-            return ("Perfecto. ¿Qué día te vendría bien para la "
-                    "revisión?", state)
+            state["topic"] = "reserva"
+            state["booking_for"] = "revision"
+            return _offer_preferred_part_slots(state, sender, part)
         if part:
             state["part"] = part
         if day is None:
-            return ("¿Qué día te vendría bien para la revisión?",
-                    state)
+            if state.get("part"):
+                state["topic"] = "reserva"
+                state["booking_for"] = "revision"
+                return _offer_preferred_part_slots(
+                    state, sender, state["part"])
+            return ("¿Prefieres por las mañanas o por las tardes "
+                    "para la revisión?", state)
         state["topic"] = "reserva"
         state["booking_for"] = "revision"
         return _offer_day_slots(state, day, sender,
@@ -5392,14 +5736,23 @@ def _booking_intent(norm, state, text, topics, sender=None):
             not _contains_any(norm, ("informacion", "promocion")):
         if topics:
             state["booking_for"] = topics[0]
+            state["topics"] = topics
         elif state.get("topic") not in (None, "reserva"):
             state["booking_for"] = state["topic"]
-        return _offer_period_slots(
+        reply, state = _offer_period_slots(
             state, sender,
             _period or {"start": _madrid_now().date(), "end": None,
                         "label": None},
             part=None if _depends else _part_of_day(norm),
             depends=_depends)
+        if _contains_any(norm, ("precio", "cuesta", "cuanto vale",
+                                "coste", "costo", "seña", "sena",
+                                "como se paga", "bizum")):
+            # Price + availability in one message: both answered,
+            # differentiated, options real (26 Dec 2026).
+            return (_multi_intent_price_messages(norm, state)
+                    + [reply], state)
+        return (reply, state)
     # Day+part or day+time together: offer/check directly, never
     # bounce back to mornings/afternoons (audit 19 Dec).
     day_direct = _resolve_day(text, norm)
@@ -5471,6 +5824,19 @@ def _booking_intent(norm, state, text, topics, sender=None):
             # Days/parts already stated: send the free hours for
             # those days directly (Sofia, 16 December 2026).
             return _offer_pattern_slots(state, sender, pattern, norm)
+        _part = _part_of_day(norm)
+        if _part and not _depends_on_day(norm):
+            # Preference already stated with the booking request:
+            # offer real options in that part, never ask it again
+            # and never ask which day next (26 Dec 2026).
+            reply, state = _offer_preferred_part_slots(
+                state, sender, _part)
+            if _contains_any(norm, ("precio", "cuesta",
+                                    "cuanto vale", "coste",
+                                    "costo", "seña", "sena")):
+                return (_multi_intent_price_messages(norm, state)
+                        + [reply], state)
+            return (reply, state)
         state["topic"] = "reserva"
         state["stage"] = "part"
         state["part_asked"] = True
@@ -6059,6 +6425,9 @@ def generate_replies(text, state=None, sender=None):
     _pc = _postpone_or_comparing_reply(norm, state)
     if _pc:
         return _wrap([_pc[0]], _pc[1])
+    _resend = _payment_link_resend_reply(norm, state)
+    if _resend:
+        return _wrap([_resend[0]], _resend[1])
     reply, state = _booking_in_progress(norm, state, text, sender,
                                         topics)
     if reply is not None:
@@ -6098,13 +6467,26 @@ def generate_replies(text, state=None, sender=None):
         if reply is not None:
             return _wrap([reply], new_state)
 
-    # 5b. The patient asks what the valoración (or the appointment)
-    # costs: the seña wording, never a price list, never the fallback.
+    # 5b. Money question about valoración/cita/seña, in context
+    # (Agustin, 26 Dec 2026, Sheila): explicit valoración/seña gets
+    # its approved wording; a treatment in context is never
+    # replaced by it - ambiguous "precio de la cita" answers both
+    # differentiated, and price+booking falls through to options.
     if _contains_any(norm, ("valoracion", "cita", "sena", "reserva")) and _contains_any(
             norm, ("gratis", "gratuita", "gratuito", "cuesta", "precio",
                    "sena", "cuanto vale", "hay que pagar", "coste",
                    "costo", "tiene coste", "que es")):
-        return _wrap([VALORACION_REPLY], state)
+        _intents = _price_intents(norm, state)
+        _booking_words = _contains_any(norm, (
+            "quiero cita", "pedir cita", "reservar", "agendar",
+            "hueco", "disponibilidad", "disponible"))
+        if _intents["topics"] and (not _booking_words or
+                                   _intents["sena"] or
+                                   _intents["valoracion"]):
+            return _wrap(
+                _multi_intent_price_messages(norm, state), state)
+        if not _intents["topics"]:
+            return _wrap([VALORACION_REPLY], state)
 
     # 6. Availability, or a month/day named: the patient already
     # showed interest in booking, so now it is right to ask for a
@@ -6165,6 +6547,22 @@ def generate_replies(text, state=None, sender=None):
                       "doctor te lo confirma en la valoración, viendo "
                       "cómo te queda mejor." % names], state)
 
+    # 6d. Multi-intention money question with treatment context
+    # (Agustin, 26 Dec 2026): differentiated treatment price from
+    # history, valoración/seña/pago only if asked; ambiguous cita
+    # wording answers both. Pure information triggers no options.
+    _intents = _price_intents(norm, state)
+    if _intents["topics"] and \
+            state.get("topic") != "reserva" and (
+                _intents["payment"] or (
+                    _intents["asks_money"] and (
+                        _intents["ambiguous_cita"] or (
+                            _intents["treatment"] and
+                            not _detect_topics(norm) and
+                            state.get("topic") not in
+                            _intents["topics"])))):
+        return _wrap(
+            _multi_intent_price_messages(norm, state), state)
     # 7. Topics named in this message (the one already being booked
     # is not a new topic - it was handled by the booking step above).
     topics = [t for t in topics if t != state.get("booking_for")]
@@ -6375,7 +6773,9 @@ PRECIOS (únicos válidos; la valoración es gratuita, 30 € de seña):
 - Valoración: gratuita, 30 min. Lo que se abonan son 30 euros de
   reserva de cita. Se devuelven cuando acudes si no te realizas nada,
   o se descuentan del tratamiento en el caso de realizarlo. Pago por
-  enlace o Bizum. Si se decide, el tratamiento casi siempre puede
+  tarjeta o Bizum; el enlace de pago SOLO se envía cuando la
+  paciente eligió cita y se formaliza la reserva, nunca al
+  preguntar precio/formas de pago. Si se decide, el tratamiento casi siempre puede
   hacerse el mismo día.
 - Toxina botulínica, arrugas: mujeres 1 zona
   220 €, 2 zonas 270 €, 3 zonas 320 €; hombres 1 zona 250 €, 2 zonas
@@ -6645,6 +7045,8 @@ def _claude_system_prompt(state, text):
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco en el periodo, dilo claramente y ofrece la primera opción real posterior dejándolo claro. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
+        "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si en esa franja no hay hueco explícalo y ofrece una alternativa real aclarando que es de otra franja o posterior. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
+        "- FLUJO DE PAGOS (Agustin, 26 de diciembre de 2026; se SUMA a todo lo anterior): si pregunta precio y formas de pago, explica el precio total del tratamiento en contexto, la seña de 30 € que se descuenta del tratamiento (se devuelve si acude y no se realiza nada) y que se puede pagar con tarjeta o por Bizum. NUNCA envíes el enlace de Stripe en ese momento ni lo pegues en una respuesta de precio/pago: el enlace se envía solo cuando la paciente ya eligió cita y se formaliza la reserva (confirmación tras crear y verificar la cita en Docfav), una sola vez por cita; solo se reenvía si lo pide explícitamente otra vez. Enviar el enlace no significa que la seña esté pagada: queda pendiente hasta verificación fiable de Stripe, nunca des por pagada una seña por haber enviado el enlace ni por un comprobante sin verificar. Bizum sigue como hasta ahora. Precios y condiciones comerciales no cambian.\n"
         "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación.\n"
         "- Pedir información no es pedir cita (Agustin, 16 de diciembre de 2026, caso Claudia Solé): si pide información y precios de rinomodelación y vitaminas faciales, responde la información primero, un mensaje por tratamiento, con el precio incluido porque lo pidió (rinomodelación 320 €, mesoterapia/vitaminas faciales 150 € por sesión). Nunca saltes a mañanas o tardes. Promociones: no inventes ninguna; si no hay en la base, dilo así.\n"
         "BASE DE ESTILO DE AGUSTIN (19 de diciembre de 2026, de sus "
@@ -7328,6 +7730,51 @@ def _validate_replies(texts, text, state):
     if len(asks_part) > 1:
         texts = [t for t in texts if not t.strip().startswith(
             "¿Prefieres por las mañanas o por las tardes? Así")]
+    # Sheila BT, 26 Dec 2026: nunca seña sola cuando se preguntó
+    # el precio del tratamiento en contexto, y nunca repreguntar
+    # el día si la franja mañana/tarde ya está dada.
+    _intents_v = _price_intents(norm, state)
+    _joined_v = _norm(" ".join(texts))
+    if _intents_v["treatment"] and _intents_v["topics"] and (
+            "30 euros de reserva" in _joined_v
+            or "sena de 30" in _joined_v) and not any(
+                _treatment_price_message(t, norm, state)
+                and any(ch.isdigit() for ch in
+                        _treatment_price_message(t, norm, state))
+                and _norm(_treatment_price_message(
+                    t, norm, state)).split("valor de ")[-1][:3]
+                in _joined_v
+                for t in _intents_v["topics"]):
+        _price_msgs = [
+            _treatment_price_message(t, norm, state)
+            for t in _intents_v["topics"]]
+        texts = [m for m in _price_msgs if m] + [
+            t for t in texts
+            if "30 euros de reserva" not in _norm(t)]
+    if state.get("part") or _part_of_day(norm):
+        texts = [t for t in texts
+                 if "que dia te vendria bien" not in _norm(t)
+                 and "que dia te viene bien" not in _norm(t)]
+    # Payment flow (Agustin, 26 Dec 2026): the Stripe link goes ONLY
+    # at formalisation (booking confirmation for a chosen, verified
+    # cita) or on an explicit resend request for that cita. A
+    # price/payment answer before choosing a cita never carries it.
+    _explicit_resend = bool(
+        (state.get("payment") or {}).get("link_sent_at")
+        and _contains_any(norm, ("enlace", "link"))
+        and _contains_any(norm, (
+            "otra vez", "de nuevo", "reenvia", "pasame", "mandame",
+            "enviame", "no me llego", "no lo tengo")))
+    _stripped = []
+    for t in texts:
+        if STRIPE_PAYMENT_LINK in t and not _explicit_resend and not (
+                "Tu cita es:" in t and "Link de pago:" in t):
+            t = t.replace("Link de pago:\n" + STRIPE_PAYMENT_LINK, "")
+            t = t.replace(STRIPE_PAYMENT_LINK, "").strip()
+            t = re.sub(r"\n{3,}", "\n\n", t)
+        if t.strip():
+            _stripped.append(t)
+    texts = _stripped
     cleaned = []
     for t in texts:
         # Approved booking confirmation (Agustin, 19 Dec 2026):
@@ -8541,12 +8988,115 @@ def _webhook_signature_ok(raw, headers):
     return hmac.compare_digest(given, expected)
 
 
+def _stripe_signature_ok(raw, headers):
+    """Stripe webhook signature (t=...,v1=... HMAC-SHA256 over
+    "timestamp.raw_body", 300s tolerance). Fail closed: without
+    STRIPE_WEBHOOK_SECRET in the environment nothing verifies and
+    no payment is ever marked paid. The secret is entered by
+    Agustin in Stripe/Render, never in code or chat."""
+    secret = _env("STRIPE_WEBHOOK_SECRET")
+    if not secret:
+        return False
+    given = ""
+    for name, value in (headers or {}).items():
+        if name.lower() == "stripe-signature":
+            given = value or ""
+            break
+    parts = dict(kv.split("=", 1) for kv in given.split(",")
+                 if "=" in kv)
+    ts, sig = parts.get("t", ""), parts.get("v1", "")
+    if not ts.isdigit() or not sig:
+        return False
+    if abs(int(_now().timestamp()) - int(ts)) > 300:
+        return False
+    expected = hmac.new(
+        secret.encode(), (ts + ".").encode() + (raw or b""),
+        hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _stripe_webhook_event(data):
+    """Apply a verified Stripe event to the seña payment state.
+    Only checkout.session.completed (payment_status=paid) or
+    payment_intent.succeeded, exactly 30.00 EUR, matched by
+    metadata/client_reference_id to a formalised cita
+    (appointment_id / payment key / sender), may set
+    paid_verified. Idempotent by event id: a duplicate event or a
+    second payment for the same cita never double-marks. Returns
+    (matched, already_processed). NOTE: the current generic
+    buy.stripe.com link carries no metadata, so real payments
+    cannot be associated until Stripe Checkout/Payment Links with
+    metadata (or client_reference_id) are configured - this
+    handler is the verification point, not proof of payment."""
+    event_id = data.get("id") or ""
+    obj = ((data.get("data") or {}).get("object") or {})
+    if data.get("type") == "checkout.session.completed":
+        if obj.get("payment_status") != "paid":
+            return (False, False)
+        amount = obj.get("amount_total")
+    elif data.get("type") == "payment_intent.succeeded":
+        if obj.get("status") != "succeeded":
+            return (False, False)
+        amount = obj.get("amount_received", obj.get("amount"))
+    else:
+        return (False, False)
+    if amount != SENA_AMOUNT_EUR * 100 or \
+            (obj.get("currency") or "").lower() != "eur":
+        return (False, False)
+    meta = obj.get("metadata") or {}
+    refs = {str(x) for x in (
+        meta.get("appointment_id"), meta.get("payment_key"),
+        meta.get("sender"), obj.get("client_reference_id")) if x}
+    if not refs:
+        return (False, False)
+    with _lock:
+        items = list(_states.items())
+    for sender, st in items:
+        payment = (st or {}).get("payment") or {}
+        keys = {str(x) for x in (
+            payment.get("appointment_id"), payment.get("key"),
+            payment.get("sender"), sender) if x}
+        if not (refs & keys):
+            continue
+        if event_id and event_id in (
+                payment.get("stripe_event_ids") or []):
+            return (True, True)
+        payment = dict(payment)
+        payment["stripe_event_ids"] = (
+            list(payment.get("stripe_event_ids") or [])
+            + ([event_id] if event_id else []))
+        if payment.get("status") != "paid_verified":
+            payment["status"] = "paid_verified"
+            payment["paid_verified_at"] = _now_iso()
+            payment["stripe_object_id"] = obj.get("id")
+        st = dict(st)
+        st["payment"] = payment
+        _set_state(sender, st)
+        return (True, False)
+    return (False, False)
+
+
 def dispatch_post(path, query, raw, headers=None):
     """Core POST handler. Returns (status, content_type, body_bytes)."""
     try:
         data = json.loads(raw.decode() or "{}")
     except Exception:
         data = {"_raw": raw.decode(errors="replace")}
+    if path == "/stripe-webhook":
+        # Seña payment verification (Agustin, 26 Dec 2026). Fail
+        # closed without STRIPE_WEBHOOK_SECRET; a bad signature
+        # marks nothing. Not deployed/configured yet: Agustin must
+        # create the endpoint in Stripe and load the secret in
+        # Render before any real payment can verify here.
+        if not _env("STRIPE_WEBHOOK_SECRET"):
+            return 503, "text/plain", \
+                b"STRIPE_WEBHOOK_SECRET not configured"
+        if not _stripe_signature_ok(raw, headers):
+            return 400, "text/plain", b"bad signature"
+        matched, duplicate = _stripe_webhook_event(data)
+        return 200, "application/json", json.dumps(
+            {"received": True, "matched": matched,
+             "duplicate": duplicate}).encode()
     if path == "/webhook":
         if not _webhook_signature_ok(raw, headers):
             if _env("REQUIRE_META_APP_SECRET") == "1" and not (

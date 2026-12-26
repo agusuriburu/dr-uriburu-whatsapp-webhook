@@ -895,9 +895,17 @@ check("reaccion no encola aviso ni respuesta",
       bot._pending_approvals == []
       and not _entry_reaction.get("replies"))
 import os as _os_img; _os_img.environ["DRY_RUN"]="1"
+# Local BOT_PAUSED=1 (Agustin, 26 Dec 2026) must not break this
+# active-bot image test: isolate and restore the environment.
+_saved_paused = _os_img.environ.get("BOT_PAUSED")
+_os_img.environ["BOT_PAUSED"] = "0"
 _entry_image = {"delivery": _non_text_delivery(
     "image", "wamid.image-test-2")}
 bot._process_delivery(_entry_image)
+if _saved_paused is None:
+    _os_img.environ.pop("BOT_PAUSED", None)
+else:
+    _os_img.environ["BOT_PAUSED"] = _saved_paused
 check("imagen deriva al doctor y Alba avisa una vez",
       len(bot._pending_approvals) == 1
       and bot._pending_approvals[-1]["notify"] is True
@@ -1358,8 +1366,9 @@ r, st = bot._reserva_reply(
     st, "Dependiendo del día, ¿tenéis citas antes de Reyes? "
         "¿Cuánto cuesta?", "34600000000")
 check("precio en medio con opciones",
-      "30 euros de reserva" in r and "tengo hueco" in r
-      and "mañanas o por las tardes" not in r)
+      "290" in " ".join(r) and "30 euros de reserva" not in " ".join(r)
+      and "tengo hueco" in " ".join(r)
+      and "mañanas o por las tardes" not in " ".join(r))
 # Postpone no dispara opciones
 st = {"stage": "part", "topic": "reserva", "part_asked": True}
 r, st = bot._reserva_reply(
@@ -1384,6 +1393,333 @@ check("validador miro huecos con opciones pasa",
           ["Miro qué huecos hay: el martes 5 de enero a las 10:30. "
            "¿Cuál te viene mejor?"], "hola",
           {"greeted": True, "history": ["x"]})) == 1)
+
+# --- 26 Dec 2026: multiintención / Sheila BT (Agustin) ---
+# Mock clock still 25 Dec 21:47 Madrid, clinic slots Tue-Fri.
+def _join(r):
+    return " ".join(r if isinstance(r, list) else [r])
+# Replay Sheila: labios -> mañana -> opciones reales, sin día
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True, "greeted": True}
+r, st = bot._reserva_reply(bot._norm("Por la mañana"), st,
+                           "Por la mañana", "34644121666")
+check("Sheila manana ofrece 3 opciones reales",
+      "tengo hueco" in r and "¿Qué día" not in r
+      and st.get("stage") == "slots"
+      and len(st.get("booking_slots") or []) == 3
+      and all(x["time"] < "14:00" for x in st["booking_slots"]))
+# Variante Sheila: precio primero -> 290 diferenciado + opciones
+st = {"topic": "reserva", "stage": "day", "booking_for": "labios",
+      "part": "mañana", "greeted": True}
+r, st = bot._reserva_reply(
+    bot._norm("Quería saber primero el precio"), st,
+    "Quería saber primero el precio", "34644121666")
+check("Sheila precio primero 290 sin sena sustituta",
+      "290" in _join(r) and "30 euros de reserva" not in _join(r)
+      and "tengo hueco" in _join(r) and "¿Qué día" not in _join(r)
+      and all(x["time"] < "14:00" for x in st["booking_slots"]))
+# Prefiere tardes
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(bot._norm("Por la tarde"), st,
+                           "Por la tarde", "34600000000")
+check("prefiere tardes opciones tarde",
+      "tengo hueco" in r and st.get("booking_slots")
+      and all(x["time"] >= "14:00" for x in st["booking_slots"]))
+# Sin preferencia sigue mixto 25 dic
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(bot._norm("Dependiendo del día"), st,
+                           "Dependiendo del día", "34600000000")
+check("sin preferencia opciones mixtas",
+      "tengo hueco" in r and "¿Qué día" not in r)
+# Antes de Reyes + mañana: dentro del periodo y franja
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("Por la mañana, ¿tenéis citas antes de Reyes?"), st,
+    "Por la mañana, ¿tenéis citas antes de Reyes?", "34600000000")
+check("antes de Reyes manana dentro periodo",
+      st.get("booking_slots")
+      and all(x["date"] <= "2027-01-05" and x["time"] < "14:00"
+              for x in st["booking_slots"]))
+# Precio labios en contexto, sin reserva
+r, st = gen("¿Cuánto vale realizarme el aumento?",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("cuanto vale el aumento 290",
+      "290" in _join(r) and "30 euros de reserva" not in _join(r))
+# Precio + disponibilidad simultáneos
+r, st = gen("Quiero cita para labios por la mañana, "
+            "¿cuánto cuesta?")
+check("precio mas disponibilidad manana",
+      "290" in _join(r) and "tengo hueco" in _join(r)
+      and "30 euros de reserva" not in _join(r))
+# Tratamiento después de hablar valoración
+r, st = gen("¿Y el tratamiento de labios cuánto cuesta?",
+            {"topic": "reserva", "stage": "part", "greeted": True,
+             "history": [{"role": "bot", "text":
+                          "La valoración es gratuita."}]})
+check("tratamiento tras valoracion precio propio",
+      "290" in _join(r) and "30 euros de reserva" not in _join(r))
+# Cambia preferencia conservando periodo
+st = {"topic": "reserva", "stage": "slots", "booking_for": "labios",
+      "part": "mañana",
+      "booking_period": {"start": "2026-12-29",
+                         "end": "2027-01-05",
+                         "label": "antes de Reyes"},
+      "booking_slots": [{"date": "2026-12-29", "time": "10:00"}]}
+r, st = bot._reserva_reply(bot._norm("Mejor por la tarde"), st,
+                           "Mejor por la tarde", "34600000000")
+check("cambia preferencia reofrece tarde en periodo",
+      st.get("booking_slots")
+      and all(x["time"] >= "14:00" and x["date"] <= "2027-01-05"
+              for x in st["booking_slots"]))
+# Acepta una de tres alternativas -> nombre, sin reconsultar día
+st = {"topic": "reserva", "stage": "slots", "booking_for": "labios",
+      "part": "mañana",
+      "booking_slots": [{"date": "2026-12-29", "time": "10:00"},
+                        {"date": "2026-12-30", "time": "11:00"},
+                        {"date": "2027-01-05", "time": "10:30"}]}
+r, st = bot._slots_reply(bot._norm("El martes 29 a las 10:00"), st,
+                         "El martes 29 a las 10:00", "34600000000")
+check("acepta una de tres cierra hueco",
+      "29 de diciembre a las 10:00" in _join(r)
+      and st.get("stage") in ("name", "confirm", "done"))
+# Fecha concreta + franja
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("El martes 5 de enero por la mañana"), st,
+    "El martes 5 de enero por la mañana", "34600000000")
+check("fecha concreta opciones ese dia",
+      st.get("booking_slots")
+      and all(x["date"] == "2027-01-05"
+              for x in st["booking_slots"]))
+# Varios tratamientos: precio diferenciado en orden
+r, st = gen("¿Cuánto cuestan los labios y la rinomodelación?")
+check("varios tratamientos precios diferenciados",
+      len(r) >= 2 and "290" in r[0] and "320" in _join(r[1:]))
+# Precio en medio de slots retoma opciones
+st = {"topic": "reserva", "stage": "slots", "booking_for": "labios",
+      "booking_slots": [{"date": "2026-12-29", "time": "10:00"},
+                        {"date": "2026-12-30", "time": "11:00"}]}
+r, st = bot._slots_reply(bot._norm("¿Cuánto cuesta?"), st,
+                         "¿Cuánto cuesta?", "34600000000")
+check("precio en medio de slots 290 y retoma",
+      "290" in _join(r) and "huecos que te pasé" in _join(r)
+      and "30 euros de reserva" not in _join(r))
+# Precio de la cita ambiguo con tratamiento: ambos diferenciados
+r, st = gen("¿Cuál es el precio de la cita?",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("precio cita ambiguo con labios ambos",
+      "290" in _join(r) and "valoración es gratuita" in _join(r))
+# Precio de la cita sin tratamiento: valoración/seña aprobada
+r, st = gen("¿Cuál es el precio de la cita?")
+check("precio cita sin tratamiento valoracion",
+      "valoración es gratuita" in _join(r)
+      and "30 euros de reserva" in _join(r))
+# Seña explícita
+r, st = gen("¿Cuánto es la seña para reservar?",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("sena explicita respuesta sena",
+      "30 euros de reserva" in _join(r))
+# Precio + pago
+st = {"topic": "reserva", "stage": "day", "booking_for": "labios",
+      "part": "mañana"}
+r, st = bot._reserva_reply(
+    bot._norm("¿Cuánto cuesta y cómo se paga?"), st,
+    "¿Cuánto cuesta y cómo se paga?", "34600000000")
+check("precio mas pago diferenciado",
+      "290" in _join(r) and "Bizum" in _join(r)
+      and "tengo hueco" in _join(r))
+# Botox precio sin zona: zona primero, sin seña
+r, st = gen("Quiero botox, ¿cuánto cuesta?")
+check("botox precio sin zona zona primero",
+      "¿En qué zona" in _join(r)
+      and "30 euros de reserva" not in _join(r))
+# Sin huecos en franja: alternativa real otra franja aclarada
+bot._docfav_day_slots = lambda day: [
+    x for x in _mock_clinic_slots(day)
+    if x["from_utc"][11:16] >= "13:00"]  # 14:00 Madrid
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(bot._norm("Por la mañana"), st,
+                           "Por la mañana", "34600000000")
+check("sin huecos manana ofrece tarde aclarado",
+      "por la mañana" in r and "no me queda hueco" in r
+      and st.get("booking_slots")
+      and all(x["time"] >= "14:00" for x in st["booking_slots"]))
+bot._docfav_day_slots = _mock_clinic_slots
+# Docfav caído con franja: deriva sin inventar
+bot._docfav_day_slots = lambda day: None
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(bot._norm("Por la mañana"), st,
+                           "Por la mañana", "34600000000")
+check("Docfav caido franja deriva sin inventar",
+      "doctor" in r and "tengo hueco" not in r
+      and bool(st.get("takeover_until")))
+bot._docfav_day_slots = _mock_clinic_slots
+# Postpone/comparar no dispara opciones ni seña
+r, st = gen("Estoy mirando precios de labios, me lo pienso",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("comparar precios no dispara huecos",
+      "tengo hueco" not in _join(r)
+      and "30 euros de reserva" not in _join(r))
+# Info pura no dispara
+r, st = gen("Quiero información de labios, ¿cuánto cuesta?")
+check("info pura precio sin huecos",
+      "290" in _join(r) and "tengo hueco" not in _join(r))
+# Prompt + validador multiintención
+_p = bot._claude_system_prompt({}, "hola")
+check("prompt multiintencion Sheila",
+      "MULTIINTENCIÓN" in _p and "Sheila" in _p
+      and "Por la mañana" in _p)
+check("validador sena sustituta corregida",
+      "290" in _join(bot._validate_replies(
+          ["La valoración es gratuita, lo que se abonan son 30 "
+           "euros de reserva de cita."],
+          "Quería saber primero el precio",
+          {"greeted": True, "history": ["x"],
+           "booking_for": "labios", "part": "mañana"})))
+check("validador dia repreguntado con franja bloqueado",
+      bot._validate_replies(
+          ["Perfecto. ¿Qué día te vendría bien?"], "Por la mañana",
+          {"greeted": True, "history": ["x"],
+           "part": "mañana"}) == [])
+# --- Flujo de pagos (Agustin, 26 dic 2026) ---
+# Precio + pago labios: total, seña 30 descontada, tarjeta/Bizum, sin enlace
+r, st = gen("¿Cuánto cuestan los labios y cómo se paga?",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("pago labios total sena tarjeta bizum sin enlace",
+      "290" in _join(r) and "seña de 30" in _join(r)
+      and "descuenta del tratamiento" in _join(r)
+      and "tarjeta" in _join(r) and "Bizum" in _join(r)
+      and "buy.stripe.com" not in _join(r))
+# Precio + pago + mañanas: opciones reales, sin enlace
+st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
+      "part_asked": True}
+r, st = bot._reserva_reply(
+    bot._norm("¿Cuánto cuesta, cómo se paga? Prefiero por la mañana"),
+    st, "¿Cuánto cuesta, cómo se paga? Prefiero por la mañana",
+    "34600000000")
+check("pago mas mananas opciones sin enlace",
+      "290" in _join(r) and "tengo hueco" in _join(r)
+      and "buy.stripe.com" not in _join(r)
+      and st.get("stage") == "slots")
+# Precio de la cita + pago ambiguo: diferenciado, sin enlace
+r, st = gen("¿Cuál es el precio de la cita y cómo se paga?",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("pago cita ambiguo diferenciado sin enlace",
+      "290" in _join(r) and "valoración es gratuita" in _join(r)
+      and "tarjeta" in _join(r) and "Bizum" in _join(r)
+      and "buy.stripe.com" not in _join(r))
+# Bizum explícito
+r, st = gen("¿Puedo pagar la seña por Bizum?",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("bizum explicito sin enlace",
+      "Bizum" in _join(r) and "30" in _join(r)
+      and "buy.stripe.com" not in _join(r))
+# Validador: enlace Stripe en precio/pago se bloquea; en confirmación pasa
+_out = bot._validate_replies(
+    ["Se paga aquí: " + bot.STRIPE_PAYMENT_LINK],
+    "¿Cuánto cuesta y cómo se paga?",
+    {"greeted": True, "history": ["x"], "booking_for": "labios"})
+check("validador bloquea enlace pre-eleccion",
+      "buy.stripe.com" not in _join(_out))
+_conf = bot._confirmation_text("Ana", "2026-12-29", "17:00")
+_out = bot._validate_replies([_conf], "17:00",
+                             {"greeted": True, "history": ["x"]})
+check("validador permite enlace en confirmacion",
+      bot.STRIPE_PAYMENT_LINK in _join(_out))
+check("prompt flujo pagos",
+      "FLUJO DE PAGOS" in bot._claude_system_prompt({}, "hola"))
+# Elección/formalización: enlace una vez, estado pendiente, nunca pagado
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_is_start_free = lambda day, t, dur: True
+bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-pago"
+bot._docfav_verify_appointment = lambda cid, start: True
+_st_pay = {"patient_checked": True, "client_id": "cli-pago",
+           "patient_name": "Ana", "booking_date": "2026-12-29",
+           "booking_time": "17:00", "topic": "reserva",
+           "booking_for": "labios"}
+_status, _text, _stp = bot._book_appointment(
+    dict(_st_pay), "34655555560")
+check("formalizacion enlace una vez pendiente no pagado",
+      _status == "booked"
+      and _text.count(bot.STRIPE_PAYMENT_LINK) == 1
+      and _stp["payment"]["status"] == "link_sent_pending_payment"
+      and _stp["payment"]["appointment_id"] == "appt-pago"
+      and _stp["payment"]["amount_eur"] == 30
+      and _stp["payment"]["paid_verified_at"] is None)
+# Reintento misma cita: no duplica cita ni reenvía enlace
+bot._docfav_find_appointment = lambda cid, start: {"id": "appt-pago"}
+_status, _text2, _stp = bot._book_appointment(_stp, "34655555560")
+check("reintento no duplica enlace ni marca pagado",
+      _status == "booked"
+      and bot.STRIPE_PAYMENT_LINK not in _text2
+      and _stp["payment"]["link_sent_count"] == 1
+      and _stp["payment"]["status"] == "link_sent_pending_payment")
+# Reenvío solo explícito
+r, _stp2 = bot.generate_replies(
+    "¿Me pasas el enlace otra vez?", dict(_stp),
+    sender="34655555560")
+check("reenvio explicito enlace sigue pendiente",
+      bot.STRIPE_PAYMENT_LINK in _join(r)
+      and _stp2["payment"]["link_sent_count"] == 2
+      and _stp2["payment"]["status"] == "link_sent_pending_payment")
+# Postpone/comparar con pago: sin empuje ni enlace
+r, st = gen("Estoy comparando precios de labios, ¿cómo se paga? Me lo pienso",
+            {"topic": "labios", "stage": "informed", "greeted": True,
+             "history": ["x"]})
+check("comparar pago sin enlace ni huecos",
+      "buy.stripe.com" not in _join(r)
+      and "tengo hueco" not in _join(r))
+# Webhook Stripe: sin secreto fail-closed; firma válida verifica; duplicado no
+import hashlib as _hl, hmac as _hm, json as _json, os as _os2
+_os2.environ.pop("STRIPE_WEBHOOK_SECRET", None)
+_code, _ct, _body = bot.dispatch_post(
+    "/stripe-webhook", {}, b"{}", {})
+check("stripe webhook sin secreto 503", _code == 503)
+bot._states["34655555560"] = dict(_stp)
+_ev = {"id": "evt_test_1", "type": "checkout.session.completed",
+       "data": {"object": {"id": "cs_test_1",
+                           "payment_status": "paid",
+                           "amount_total": 3000, "currency": "eur",
+                           "metadata": {"appointment_id": "appt-pago"}}}}
+_raw = _json.dumps(_ev).encode()
+_ts = str(int(bot._now().timestamp()))
+_os2.environ["STRIPE_WEBHOOK_SECRET"] = "test-signing-secret"
+_sig = _hm.new(b"test-signing-secret", (_ts + ".").encode() + _raw,
+               _hl.sha256).hexdigest()
+_code, _ct, _body = bot.dispatch_post(
+    "/stripe-webhook", {}, _raw,
+    {"Stripe-Signature": "t=%s,v1=%s" % (_ts, _sig)})
+check("stripe webhook firma valida marca pagado verificado",
+      _code == 200
+      and bot._states["34655555560"]["payment"]["status"]
+      == "paid_verified")
+_code, _ct, _body = bot.dispatch_post(
+    "/stripe-webhook", {}, _raw,
+    {"Stripe-Signature": "t=%s,v1=%s" % (_ts, _sig)})
+check("stripe webhook duplicado idempotente",
+      _code == 200 and b'"duplicate": true' in _body
+      and bot._states["34655555560"]["payment"]["stripe_event_ids"]
+      == ["evt_test_1"])
+_code, _ct, _body = bot.dispatch_post(
+    "/stripe-webhook", {}, _raw,
+    {"Stripe-Signature": "t=%s,v1=bad" % _ts})
+check("stripe webhook firma mala 400", _code == 400)
+_os2.environ.pop("STRIPE_WEBHOOK_SECRET", None)
+bot._states.pop("34655555560", None)
+
 bot._now = _orig_now
 
 sys.exit(1 if fails else 0)

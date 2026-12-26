@@ -1854,4 +1854,42 @@ check("prompt posterga horarios + precio",
       "Postergar por horarios + precio" in
       bot._claude_system_prompt({}, "hola"))
 
+# Familia postergacion completa (Agustin, 26 dic 2026 19:56):
+# consultar ahora y reservar despues, ES/EN, sin huecos/sena/enlace.
+for _v in [
+        "Cuando sepa mi agenda te escribo, ¿cuánto cuesta?",
+        "Te escribo luego, ¿cuánto cuesta?",
+        "Lo dejo para más adelante, ¿cuánto cuesta?",
+        "Primero quiero informarme, ¿cuánto cuesta?",
+        "Solo quería saber el precio",
+        "No puedo elegir ahora, ¿cuánto cuesta?",
+        "Todavía no quiero reservar, solo el precio",
+        "No estoy preparada para elegir una cita, ¿cuánto cuesta?",
+        "De momento solo quiero información, ¿cuánto cuesta?",
+        "Let me think, how much is it?",
+        "I'll get back to you, how much is it?",
+        "I just wanted information, how much is it?",
+        "I don't want to book yet, how much is it?"]:
+    r, st = bot.generate_replies(_v, dict(_st_lab),
+                                 sender="34668528028")
+    check("posterga familia: " + _v[:38],
+          "290" in _join(r) and "tengo hueco" not in _join(r)
+          and "availability" not in _join(r)
+          and "mañanas o por las tardes" not in _join(r)
+          and "buy.stripe" not in _join(r)
+          and "30 euros de reserva" not in _join(r))
+r, st = bot.generate_replies(
+    "Estoy considerando reservar, ¿cuánto cuesta?",
+    dict(_st_lab), sender="34668528028")
+check("considerando reservar: precio primero, avance suave",
+      "290" in _join(r) and "mañanas o por las tardes" in _join(r)
+      and "tengo hueco" not in _join(r))
+r, st = bot.generate_replies(
+    "Quiero reservar ahora", dict(_st_lab), sender="34668528028")
+check("reservar ahora si avanza",
+      "mañanas o por las tardes" in _join(r))
+check("prompt familia intencion postergacion",
+      "Familia completa de intención" in
+      bot._claude_system_prompt({}, "hola"))
+
 sys.exit(1 if fails else 0)

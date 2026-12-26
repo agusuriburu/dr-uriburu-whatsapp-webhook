@@ -5952,6 +5952,7 @@ def _postpone_or_comparing_reply(norm, state):
                       # del tratamiento o un rango del coste" tras
                       # postergar no reabre la reserva.
                       "costo", "coste", "precio del", "precio de",
+                      "saber el precio", "solo el precio",
                       "como se paga", "formas de pago",
                       "forma de pago", "metodos de pago",
                       "how much", "price of", "cost of",
@@ -6027,7 +6028,56 @@ def _postpone_or_comparing_reply(norm, state):
         "i will let you know",
         "don t have my schedule", "don t know my schedule",
         "i ll contact you", "i ll get in touch",
-        "i ll let you know"))
+        "i ll let you know",
+        # Familia postergacion completa (Agustin, 26 dic 2026
+        # 19:56): consultar ahora y reservar despues, en todas
+        # sus formas naturales. Contactar mas adelante = cierre
+        # amable, sin huecos/franja/sena/enlace/insistencia.
+        "cuando sepa mi agenda", "cuando tenga mi agenda",
+        "no se mi agenda", "no conozco mi agenda",
+        "sin saber mi agenda", "cuando sepa mi horario",
+        "te escribo luego", "te escribo despues",
+        "te escribo mas adelante", "luego te contacto",
+        "lo dejo para mas adelante", "dejemoslo para mas adelante",
+        "primero quiero informarme", "quiero informarme primero",
+        "solo queria saber el precio", "solo quiero saber el precio",
+        "solo queria informacion", "solo quiero informacion",
+        "de momento solo informacion", "por ahora solo informacion",
+        "todavia no quiero reservar", "aun no quiero reservar",
+        "no quiero reservar todavia", "no quiero reservar aun",
+        "no puedo elegir ahora", "no puedo elegir todavia",
+        "no estoy preparada para elegir", "no estoy preparado para elegir",
+        "no estoy lista para reservar", "no estoy listo para reservar",
+        "prefiero contactar mas adelante",
+        "prefiero escribirte mas adelante",
+        "let me think", "i need to think", "i'll think about it",
+        "i will think about it", "i'll get back to you",
+        "i will get back to you", "get back to you later",
+        "just wanted information", "just want information",
+        "only wanted information", "only want information",
+        "just wanted to know the price",
+        "only wanted to know the price",
+        "i don't want to book yet", "i dont want to book yet",
+        "not ready to book", "not ready to choose",
+        "i'll contact you later", "i will contact you later",
+        "i ll get back to you", "i ll think about it",
+        "don t want to book yet"))
+    # Considerando reservar + precio: precio primero, despues
+    # avanzar suave con franja (no es postergar ni reservar ya).
+    _considering = _contains_any(norm, (
+        "considerando reservar", "pensando en reservar",
+        "considering booking", "thinking of booking",
+        "thinking about booking"))
+    if _considering and _price_q and not postpone:
+        _st = dict(state, stage="part", greeted=True)
+        if _is_english(norm):
+            _st["lang"] = "en"
+        _msgs = _multi_intent_price_messages(norm, _st)
+        _msgs = _msgs + [
+            "Would mornings or afternoons suit you better?"
+            if _lang_en(_st) else
+            "¿Prefieres por las mañanas o por las tardes?"]
+        return (_msgs, _st)
     if not comparing and not postpone:
         return None
     if _price_q and not postpone:
@@ -6081,13 +6131,34 @@ def _postpone_or_comparing_reply(norm, state):
         "i'll let you know", "i will let you know",
         "don t have my schedule", "don t know my schedule",
         "i ll contact you", "i ll get in touch",
-        "i ll let you know")
+        "i ll let you know",
+        "cuando sepa mi agenda", "cuando tenga mi agenda",
+        "no se mi agenda", "te escribo luego",
+        "lo dejo para mas adelante", "primero quiero informarme",
+        "solo queria saber el precio", "solo quiero informacion",
+        "solo queria informacion", "todavia no quiero reservar",
+        "aun no quiero reservar", "no puedo elegir ahora",
+        "no estoy preparada para elegir",
+        "no estoy preparado para elegir",
+        "prefiero contactar mas adelante",
+        "let me think", "get back to you",
+        "just wanted information", "just want information",
+        "only wanted information", "not ready to book",
+        "not ready to choose", "don t want to book yet",
+        "i ll get back to you")
     _pp = max((norm.rfind(x) for x in _postpone_phrases),
               default=-1)
     _pq = max((norm.rfind(x) for x in _price_phrases),
               default=-1)
-    _eb = max((norm.rfind(x) for x in _explicit_phrases),
-              default=-1)
+    # "todavia no quiero reservar" contiene "quiero reservar"
+    # pero es lo contrario: una explicit negada no reabre.
+    _eb = -1
+    for _x in _explicit_phrases:
+        _i = norm.rfind(_x)
+        while _i >= 0 and norm[max(0, _i - 12):_i].strip().endswith(
+                ("no", "todavia no", "aun no", "not")):
+            _i = norm.rfind(_x, 0, _i)
+        _eb = max(_eb, _i)
     if _eb > _pp:
         return None
     # Labios +34668528028, 26 dic 2026: postergar (sin horarios,
@@ -7476,6 +7547,7 @@ def _claude_system_prompt(state, text):
         "realizar la valoración (Agustin, 15 de diciembre de 2026), "
         "una sola vez por conversación.\n"
         "- Postergar por horarios + precio (Agustin, 26 de diciembre de 2026, caso labios +34668528028; se SUMA a lo anterior): si la paciente dice que aún no tiene sus horarios, que se pondrá en contacto ella o que ya avisará, y en el mismo mensaje pregunta el costo/precio/pago, responde el precio del tratamiento en contexto y cierra breve dejando la puerta abierta ('Cuando tengas tus horarios me escribes y lo coordinamos'). Preguntar el precio NO reabre la reserva: nada de huecos, mañanas/tardes, '¿cuál te viene mejor?' ni enlace. Solo si después reabre explícitamente ('mejor el miércoles', pide cita) se ofrecen opciones reales.\n"
+        "- Familia completa de intención (Agustin, 26 de diciembre de 2026; se SUMA): distingue reservar ahora, estar considerando reservar, solo querer información, consultar el precio, preferir contactar más adelante y no estar preparada para elegir cita. Formas naturales de postergar: no sé mis horarios/agenda, cuando sepa mi agenda, te escribo luego, lo dejo para más adelante, primero quiero informarme, solo quería saber el precio, lo pienso, ya te aviso, me pondré en contacto, no puedo elegir ahora, todavía no quiero reservar, let me think, I'll get back to you, just wanted information. Si prefiere contactar más adelante o no está preparada, responde la información/precio pedido y cierra amable sin ofrecer horarios, sin pedir seña, sin enlaces y sin insistir. Considerando reservar: precio primero y avance suave. Reservar ahora o reapertura explícita posterior: opciones reales Docfav.\n"
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "- Ejemplo Liseth bruxismo (Agustin, 22 de diciembre de 2026, capturas de su respuesta manual): saludo corto por nombre y presentándote como Alba, la asistente del doctor (nunca 'somos el equipo del Dr Uriburu'); explicación breve en un mensaje: el tratamiento busca relajar la musculatura, reducir la fuerza de contracción y aliviar los dolores matutinos o cotidianos en la mandíbula, se utiliza toxina botulínica. Si pregunta el procedimiento: se pincha en ambos laterales del rostro y en el músculo temporal, se utiliza un vial de toxina botulínica. Precio en mensaje corto separado: 'Tiene un valor de 320€', y aparte: 'Se realiza una revisión a los 15/20 días' (mensajes separados con ---MSG---). Si pregunta cada cuánto / si es cada mes: no, se puede repetir a partir de los 4 meses, luego de eso cuando desee.\n"

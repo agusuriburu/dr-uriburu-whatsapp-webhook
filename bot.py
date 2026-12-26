@@ -5947,7 +5947,15 @@ def _postpone_or_comparing_reply(norm, state):
                       "cuesta la valoracion",
                       "precio de la valoracion",
                       "coste de la valoracion",
-                      "cuanto seria", "que cuesta")
+                      "cuanto seria", "que cuesta",
+                      # Labios +34668528028, 26 dic 2026: "el costo
+                      # del tratamiento o un rango del coste" tras
+                      # postergar no reabre la reserva.
+                      "costo", "coste", "precio del", "precio de",
+                      "como se paga", "formas de pago",
+                      "forma de pago", "metodos de pago",
+                      "how much", "price of", "cost of",
+                      "how can i pay", "payment methods")
     _price_q = _contains_any(norm, _price_phrases)
     comparing = _contains_any(norm, (
         "mirando precios", "comparando precios", "viendo precios",
@@ -5997,7 +6005,29 @@ def _postpone_or_comparing_reply(norm, state):
         "dejame pensarlo", "me lo tengo que pensar",
         "tengo que pensarlo", "lo veo y te digo",
         "lo miro y te digo", "lo reviso y te digo",
-        "lo pienso y te digo", "lo consulto y te digo"))
+        "lo pienso y te digo", "lo consulto y te digo",
+        # Labios +34668528028, 26 dic 2026: sin horarios todavia,
+        # ella contactara. Posterga aunque diga "para agendar".
+        "me pondria en contacto", "me pondre en contacto",
+        "yo me pongo en contacto", "me pongo yo en contacto",
+        "yo te contacto", "yo te aviso", "yo te escribo",
+        "no cuento con mis horarios", "no tengo mis horarios",
+        "aun no tengo mis horarios", "todavia no tengo mis horarios",
+        "no se mis horarios", "aun no se mis horarios",
+        "no conozco mis horarios", "cuando tenga mis horarios",
+        "cuando sepa mis horarios", "cuando tenga mi horario",
+        "cuando sepa mi horario", "no tengo mi horario",
+        "aun no tengo mi horario", "sin saber mis horarios",
+        "i don't have my schedule", "i dont have my schedule",
+        "don't have my schedule yet", "dont have my schedule yet",
+        "don't know my schedule", "dont know my schedule",
+        "i'll contact you", "i will contact you",
+        "i'll get in touch", "i will get in touch",
+        "let me check my schedule", "i'll let you know",
+        "i will let you know",
+        "don t have my schedule", "don t know my schedule",
+        "i ll contact you", "i ll get in touch",
+        "i ll let you know"))
     if not comparing and not postpone:
         return None
     if _price_q and not postpone:
@@ -6014,7 +6044,22 @@ def _postpone_or_comparing_reply(norm, state):
                          "disponibilidad hay", "hay hueco",
                          "huecos libres", "quiero turno",
                          "quiero una valoracion",
-                         "pedir valoracion")
+                         "pedir valoracion",
+                         # Reapertura explicita tras postergar:
+                         # "mejor el miercoles" si ofrece huecos.
+                         "mejor el lunes", "mejor el martes",
+                         "mejor el miercoles", "mejor el jueves",
+                         "mejor el viernes", "prefiero el lunes",
+                         "prefiero el martes", "prefiero el miercoles",
+                         "prefiero el jueves", "prefiero el viernes",
+                         "me viene bien el lunes",
+                         "me viene bien el martes",
+                         "me viene bien el miercoles",
+                         "me viene bien el jueves",
+                         "me viene bien el viernes",
+                         "actually wednesday", "actually tuesday",
+                         "actually thursday", "actually friday",
+                         "actually monday")
     _postpone_phrases = (
         "recontacto", "te aviso", "lo pienso", "me lo pienso",
         "lo consulto", "te escribo", "me pongo en contacto",
@@ -6025,15 +6070,46 @@ def _postpone_or_comparing_reply(norm, state):
         "en unos dias", "lo valoro", "pensarlo", "te contacto",
         "manana hablamos", "hablamos manana", "lo comento",
         "lo hablo con", "comparando", "mirando precios",
-        "mirando presupuestos")
+        "mirando presupuestos", "me pondria en contacto",
+        "me pondre en contacto", "no cuento con mis horarios",
+        "no tengo mis horarios", "no se mis horarios",
+        "cuando tenga mis horarios", "cuando sepa mis horarios",
+        "yo te contacto", "yo te aviso", "yo te escribo",
+        "have my schedule", "know my schedule",
+        "i'll contact you", "i will contact you",
+        "get in touch", "let me check my schedule",
+        "i'll let you know", "i will let you know",
+        "don t have my schedule", "don t know my schedule",
+        "i ll contact you", "i ll get in touch",
+        "i ll let you know")
     _pp = max((norm.rfind(x) for x in _postpone_phrases),
               default=-1)
     _pq = max((norm.rfind(x) for x in _price_phrases),
               default=-1)
     _eb = max((norm.rfind(x) for x in _explicit_phrases),
               default=-1)
-    if (_price_q and _pq > _pp) or _eb > _pp:
+    if _eb > _pp:
         return None
+    # Labios +34668528028, 26 dic 2026: postergar (sin horarios,
+    # ella contacta) + preguntar precio/costo/pago en el mismo
+    # batch NO reabre la reserva: precio en contexto + cierre
+    # breve puerta abierta, sin huecos/franja/enlace. Solo una
+    # reapertura explicita posterior (arriba) ofrece opciones.
+    if _price_q:
+        _st = dict(state, stage="done", greeted=True,
+                   part_asked=False)
+        if _is_english(norm):
+            _st["lang"] = "en"
+        _msgs = _multi_intent_price_messages(norm, _st)
+        if _lang_en(_st):
+            _msgs = _msgs + [
+                "Perfect, no problem. Whenever you're ready, "
+                "just message me and we'll sort it out."]
+        else:
+            _msgs = _msgs + [
+                "Perfecto, sin problema. Cuando tengas tus "
+                "horarios me escribes y lo coordinamos."]
+        return (_msgs, _st)
     # Explicit booking in same breath wins ("te aviso" alone in a
     # booking confirmation context is handled by booking stages
     # with slots/name already chosen).
@@ -6181,10 +6257,14 @@ def _booking_intent(norm, state, text, topics, sender=None):
     # bounce back to mornings/afternoons (audit 19 Dec).
     day_direct = _resolve_day(text, norm)
     if day_direct is not None and len(_stated_weekdays(norm)) < 2 and (_part_of_day(norm) or
-                                   _parse_time_in_text(norm)) and \
+                                   _parse_time_in_text(norm) or
+                                   _contains_any(norm, (
+                                       "mejor el", "prefiero el",
+                                       "me viene bien el"))) and \
             _contains_any(norm, ("cita", "turno", "disponibilidad",
                                  "hueco", "puedo", "quiero", "reservar",
-                                 "pedir", "venir")):
+                                 "pedir", "venir", "mejor el",
+                                 "prefiero el", "me viene bien el")):
         if topics:
             state["booking_for"] = topics[0]
         if _part_of_day(norm):
@@ -7395,6 +7475,7 @@ def _claude_system_prompt(state, text):
         "siempre recomendamos acudir a una cita presencial para "
         "realizar la valoración (Agustin, 15 de diciembre de 2026), "
         "una sola vez por conversación.\n"
+        "- Postergar por horarios + precio (Agustin, 26 de diciembre de 2026, caso labios +34668528028; se SUMA a lo anterior): si la paciente dice que aún no tiene sus horarios, que se pondrá en contacto ella o que ya avisará, y en el mismo mensaje pregunta el costo/precio/pago, responde el precio del tratamiento en contexto y cierra breve dejando la puerta abierta ('Cuando tengas tus horarios me escribes y lo coordinamos'). Preguntar el precio NO reabre la reserva: nada de huecos, mañanas/tardes, '¿cuál te viene mejor?' ni enlace. Solo si después reabre explícitamente ('mejor el miércoles', pide cita) se ofrecen opciones reales.\n"
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "- Ejemplo Liseth bruxismo (Agustin, 22 de diciembre de 2026, capturas de su respuesta manual): saludo corto por nombre y presentándote como Alba, la asistente del doctor (nunca 'somos el equipo del Dr Uriburu'); explicación breve en un mensaje: el tratamiento busca relajar la musculatura, reducir la fuerza de contracción y aliviar los dolores matutinos o cotidianos en la mandíbula, se utiliza toxina botulínica. Si pregunta el procedimiento: se pincha en ambos laterales del rostro y en el músculo temporal, se utiliza un vial de toxina botulínica. Precio en mensaje corto separado: 'Tiene un valor de 320€', y aparte: 'Se realiza una revisión a los 15/20 días' (mensajes separados con ---MSG---). Si pregunta cada cuánto / si es cada mes: no, se puede repetir a partir de los 4 meses, luego de eso cuando desee.\n"
@@ -8237,8 +8318,25 @@ def _validate_replies(texts, text, state):
             if _pc_validator and (
                     ("manana" in pn and "tarde" in pn)
                     or "busco un hueco" in pn or "hueco libre" in pn
-                    or "30 euros de reserva" in pn
-                    or "sena de 30" in pn or "seña de 30" in pn):
+                    or "tengo hueco" in pn
+                    or "cual te viene mejor" in pn
+                    or "which one suits you" in pn
+                    or "i have availability" in pn
+                    or "buy.stripe.com" in pn
+                    or ("30 euros de reserva" in pn
+                        and not _contains_any(norm, (
+                            "cuesta la valoracion",
+                            "precio de la valoracion",
+                            "coste de la valoracion",
+                            "costo de la valoracion",
+                            "como se paga", "formas de pago",
+                            "how can i pay", "payment methods")))
+                    or (("sena de 30" in pn or "seña de 30" in pn)
+                        and not _contains_any(norm, (
+                            "como se paga", "formas de pago",
+                            "forma de pago", "bizum", "tarjeta",
+                            "how can i pay", "payment methods",
+                            "pay by card")))):
                 continue
             # Bruxismo (Agustin, 21 dic 2026): tras explicacion/
             # precio NO va el segundo mensaje "la zona a tratar la
@@ -8375,7 +8473,8 @@ def _validate_replies(texts, text, state):
         if t2:
             cleaned.extend(_split_long_message(t2))
     if not cleaned and _pc_validator:
-        cleaned = [_pc_validator[0]]
+        _pc0 = _pc_validator[0]
+        cleaned = list(_pc0) if isinstance(_pc0, list) else [_pc0]
     return cleaned
 
 

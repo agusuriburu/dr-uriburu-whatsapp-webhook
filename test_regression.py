@@ -1798,4 +1798,60 @@ bot._docfav_day_slots = _mock_realistic_slots
 bot._now = _orig_now
 
 
+
+# Labios +34668528028, 26 dic 2026: posterga por horarios + precio
+# en el mismo batch NO reabre reserva con huecos.
+_st_lab = {"topic": "labios", "stage": "informed", "greeted": True,
+           "history": ["x"]}
+r, st = bot.generate_replies(
+    "Vale perfecto, aún no cuento con mis horarios de la semana "
+    "que viene por lo tanto me pondría en contacto para agendar "
+    "visita para la valoración\nAproximadamente me podrías "
+    "indicar el costo del tratamiento o al menos un rango del "
+    "coste?", dict(_st_lab), sender="34668528028")
+check("posterga horarios + costo: precio sin huecos",
+      "290" in _join(r) and "tengo hueco" not in _join(r)
+      and "cuál te viene mejor" not in _join(r)
+      and "mañanas" not in _join(r)
+      and "buy.stripe" not in _join(r)
+      and "Cuando tengas tus horarios" in _join(r))
+r, st = bot.generate_replies(
+    "Aún no tengo mis horarios, me pondría en contacto para "
+    "agendar", dict(_st_lab), sender="34668528028")
+check("posterga horarios sin precio: acuse sin huecos",
+      "tengo hueco" not in _join(r) and "290" not in _join(r)
+      and st.get("stage") == "done")
+r, st = bot.generate_replies(
+    "No sé mis horarios todavía, ya te aviso. ¿Cuánto cuesta y "
+    "cómo se paga?", dict(_st_lab), sender="34668528028")
+check("posterga horarios + pago: precio/pago sin enlace ni huecos",
+      "290" in _join(r) and "tarjeta o por Bizum" in _join(r)
+      and "buy.stripe" not in _join(r)
+      and "tengo hueco" not in _join(r))
+r, st = bot.generate_replies(
+    "I don't have my schedule yet, I'll contact you. "
+    "How much is it?", dict(_st_lab), sender="34668528028")
+check("EN postpone schedule + price: no slots",
+      "290" in _join(r) and "availability" not in _join(r)
+      and "suits you best" not in _join(r)
+      and "Whenever you're ready" in _join(r))
+bot._docfav_day_slots = _mock_realistic_slots
+r, st = bot.generate_replies(
+    "Aún no tengo mis horarios, ya te aviso. Mejor el miércoles",
+    dict(_st_lab), sender="34668528028")
+check("reapertura explicita mejor el miercoles si huecos",
+      "hueco el miércoles" in _join(r))
+out = bot._validate_replies(
+    ["El tratamiento de labios tiene un valor de 290€.",
+     "Sí, la próxima semana tengo hueco el miércoles 30 de "
+     "diciembre a las 18:15, 18:45 y 19:15. ¿Cuál te viene mejor?"],
+    "aún no cuento con mis horarios, me pondría en contacto. "
+    "¿El costo?", dict(_st_lab))
+check("validador posterga horarios quita huecos",
+      "290" in " ".join(out) and "tengo hueco" not in " ".join(out)
+      and "18:15" not in " ".join(out))
+check("prompt posterga horarios + precio",
+      "Postergar por horarios + precio" in
+      bot._claude_system_prompt({}, "hola"))
+
 sys.exit(1 if fails else 0)

@@ -1354,7 +1354,7 @@ r, st = bot._reserva_reply(
     bot._norm("¿Tenéis citas antes de Reyes?"), st,
     "¿Tenéis citas antes de Reyes?", "34600000000")
 check("Docfav caido deriva sin inventar",
-      "doctor" in r and bool(st.get("takeover_until"))
+      "no puedo verificar la agenda" in r and "doctor" not in r and bool(st.get("takeover_until"))
       and "tengo hueco" not in r)
 bot._docfav_day_slots = _mock_clinic_slots
 # Precio en medio: precio + opciones, ninguno se pierde
@@ -1560,7 +1560,7 @@ st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
 r, st = bot._reserva_reply(bot._norm("Por la mañana"), st,
                            "Por la mañana", "34600000000")
 check("Docfav caido franja deriva sin inventar",
-      "doctor" in r and "tengo hueco" not in r
+      "no puedo verificar la agenda" in r and "doctor" not in r and "tengo hueco" not in r
       and bool(st.get("takeover_until")))
 bot._docfav_day_slots = _mock_clinic_slots
 # Postpone/comparar no dispara opciones ni seña
@@ -1793,7 +1793,7 @@ st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
 r, st = bot._reserva_reply(bot._norm("Mornings"), st,
                            "Mornings", "34600000000")
 check("EN Docfav caido deriva en ingles",
-      "pass this conversation to the doctor" in r)
+      "can't verify the agenda" in r)
 bot._docfav_day_slots = _mock_realistic_slots
 bot._now = _orig_now
 
@@ -2176,5 +2176,71 @@ check("prompt disponibilidad real contexto completo",
       and "chequea en Docfav ANTES" in _p
       and "diaponibislidae" in _p)
 
+
+# --- Especificacion ChatGPT A-J disponibilidad/contexto 27 dic ---
+# A/B/C afirmativas breves tras promesa: continua sin derivar
+for _aff in ("Vale", "Perfecto", "Sí, dime", "De acuerdo"):
+    _st = {"greeted": True, "topic": "reserva", "stage": "part",
+           "part": "mañana", "booking_date": "2026-12-30",
+           "history": [{"role": "bot", "text":
+                        "Ahora te paso los huecos libres."}]}
+    r, _st = gen(_aff, _st)
+    check("A-J afirmativa breve continua: " + _aff,
+          "17:30" in _join(r) and "doctor" not in _join(r))
+# D varios mensajes seguidos en un batch
+r, st = gen("¿Tienes algo el miércoles?\nPor la mañana, si puede ser.\nGracias.",
+            {"greeted": True, "history": ["x"]})
+check("A-J D varios mensajes reune dia franja",
+      "por la mañana no hay hueco" in _join(r) and "17:30" in _join(r)
+      and "doctor" not in _join(r))
+# E cambio de franja: actualiza y consulta tarde
+st = {"greeted": True, "topic": "reserva", "stage": "part",
+      "part": "mañana", "booking_date": "2026-12-30", "history": ["x"]}
+r, st = gen("Mejor por la tarde", st)
+check("A-J E cambio franja tarde mismo dia",
+      "17:30" in _join(r) and st.get("part") == "tarde"
+      and all(s["date"] == "2026-12-30" for s in st.get("booking_slots") or []))
+# F cambio de dia mantiene manana (jueves 31 sin agenda en mock -> alternativas, no deriva)
+st = {"greeted": True, "topic": "reserva", "stage": "part",
+      "part": "mañana", "booking_date": "2026-12-30", "history": ["x"]}
+r, st = gen("Mejor el jueves", st)
+check("A-J F cambio dia mantiene manana sin derivar",
+      "doctor" not in _join(r) and st.get("part") == "mañana"
+      and ("jueves" in _join(r) or "mañana" in _join(r)))
+# H Docfav no responde en dia+franja: no inventa, no deriva al doctor
+_orig_slots = bot._docfav_day_slots
+bot._docfav_day_slots = lambda day: None
+r, st = gen("¿Qué disponibilidad hay para el miércoles por la mañana?",
+            {"greeted": True, "history": ["x"]})
+check("A-J H Docfav caido no inventa ni deriva doctor",
+      "17:30" not in _join(r) and "doctor" not in _join(r)
+      and ("no puedo" in _join(r).lower() or "no he podido" in _join(r).lower()
+           or "comprobar" in _join(r).lower() or "verificar" in _join(r).lower()))
+bot._docfav_day_slots = _orig_slots
+# I solo consulta horarios habituales: sin reserva ni presion
+r, st = gen("Solo quiero saber qué horarios soléis tener.",
+            {"greeted": True, "history": ["x"]})
+check("A-J I solo consulta sin presionar reserva",
+      "doctor" not in _join(r)
+      and "mañanas o por las tardes" not in _join(r)
+      and "reserv" not in _join(r).lower())
+# J interrupcion y retomada inequivoca
+st = {"greeted": True, "topic": "reserva", "stage": "part",
+      "booking_date": "2026-12-30", "history": ["x"]}
+r, st = gen("Vale, por la mañana", st)
+check("A-J J retomada vale por la manana contexto miercoles",
+      "17:30" in _join(r) and "doctor" not in _join(r))
+
+
+# Auditoria conversaciones 21-27 dic: cierre Paula no abre reserva
+r, st = gen("Genial, nos vemos el 5, muchas gracias\nPerfecto, ok! Gracias por avisar",
+            {"greeted": True, "history": ["x"]})
+check("auditoria cierre nos vemos solo gracias",
+      "mañanas o por las tardes" not in _join(r) and "doctor" not in _join(r))
+
+# Auditoria Ciara: stage asked sin topic no crashea
+r, st = gen("Ahora estoy en etapa de volumen, es normal que me salga alto",
+            {"greeted": True, "stage": "asked", "history": ["x"]})
+check("auditoria asked sin topic no crashea", r is not None)
 
 sys.exit(1 if fails else 0)

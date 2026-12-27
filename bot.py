@@ -2595,6 +2595,8 @@ def _availability_question(norm):
         "cuando hay hueco", "que dias teneis", "que dias tienen",
         "que horarios teneis", "que horarios tienen",
         "citas disponibles", "huecos disponibles",
+        "tienes algo el", "teneis algo el", "tienen algo el",
+        "hay algo el", "tienes algo para el",
         "disponibilidad hay", "alguna cita", "algun hueco",
         "do you have any appointments", "do you have appointments",
         "any appointments", "appointments available",
@@ -2871,11 +2873,13 @@ def _team_booking_reply(state):
                 when_en = ""
         elif part:
             when_en = " in the %s" % _part_en(part)
-        return ("I'll pass this conversation to the doctor right "
-                "away so he can check and confirm the slot%s."
-                % when_en)
-    return ("Ya mismo le pasamos la conversación al doctor para que "
-            "lo revise y te confirme el hueco%s." % when)
+        return ("I can't verify the agenda right now to confirm "
+                "the slot%s. We'll write to you as soon as we can "
+                "check it." % when_en)
+    return ("Ahora mismo no puedo verificar la agenda para "
+            "confirmarte el hueco%s. Te escribimos en cuanto "
+            "podamos comprobarlo, sin inventarte ningún horario."
+            % when)
 
 
 def _booking_service_for(state):
@@ -5219,6 +5223,17 @@ def _agreement_close_reply(norm, state):
         return None
     if _contains_any(norm, ("no lo hago", "no la hago", "siempre lo hago")):
         return None
+    # Cierre con cita ya acordada (Paula Salmini 26 dic, auditoria
+    # 27 dic): "Genial, nos vemos el 5, muchas gracias" no abre
+    # reserva nueva ni pregunta franja: solo agradecer.
+    if _contains_any(norm, ("nos vemos", "gracias por avisar",
+                            "gracias por el aviso")) and \
+            _contains_any(norm, ("gracias", "genial", "perfecto",
+                                 "vale", "ok")) and \
+            not _contains_any(norm, ("precio", "cuesta", "cuanto",
+                                     "disponibilidad", "hueco",
+                                     "mover", "cancelar", "cambiar")):
+        return "¡De nada! Nos vemos. Si te surge cualquier duda, aquí estoy 😊"
     if _contains_any(norm, ("lo hago", "la hago", "lo dejo",
                             "la dejo", "resena", "en cuanto llegue",
                             "en cuanto lllegue", "ahora lo", "luego lo",
@@ -6332,7 +6347,8 @@ def _promise_followup_reply(norm, state, text, sender):
     unknown and never re-ask the part. Day/part are recovered
     from state or from the open history."""
     if norm.strip() not in ("vale", "ok", "si", "perfecto",
-                            "de acuerdo", "vale gracias", "claro"):
+                            "de acuerdo", "vale gracias", "claro",
+                            "si dime", "dime", "si por favor"):
         return None
     hist_texts = []
     for entry in state.get("history") or []:
@@ -6605,7 +6621,7 @@ def _booking_intent(norm, state, text, topics, sender=None):
             if state2.get("booking_slots"):
                 return reply, state2
         return _team_booking_reply(state), dict(state, stage="done")
-    if _mentions_availability(norm) or _contains_any(norm, ("hueco",
+    if _avail_q or _mentions_availability(norm) or _contains_any(norm, ("hueco",
                             "huecos", "agenda", "pedir cita",
                             "pedir una cita",
                             "quiero cita", "quiero una cita", "quiero otra cita", "me gustaria una cita", "quiero turno", "necesito turno", "reservar",
@@ -6643,6 +6659,12 @@ def _booking_intent(norm, state, text, topics, sender=None):
             # those days directly (Sofia, 16 December 2026).
             return _offer_pattern_slots(state, sender, pattern, norm)
         _part = _part_of_day(norm)
+        _day_named2 = _resolve_day(text, norm)
+        if _part and _day_named2 is not None and not _depends_on_day(norm):
+            state["topic"] = "reserva"
+            state["part"] = _part
+            state["booking_date"] = _day_named2.isoformat()
+            return _offer_day_slots(state, _day_named2, sender)
         if _part and not _depends_on_day(norm):
             # Preference already stated with the booking request:
             # offer real options in that part, never ask it again
@@ -7294,7 +7316,7 @@ def generate_replies(text, state=None, sender=None):
     # word that is also another treatment's keyword (e.g. "ojeras"
     # answering which zone for polinucleótidos). Only an explicit
     # switch, or several topics at once, leaves the topic.
-    if state.get("stage") == "asked" and len(topics) <= 1 and (
+    if state.get("stage") == "asked" and state.get("topic") and len(topics) <= 1 and (
             not topics or topics[0] == state.get("topic")) and not (
             _contains_any(norm, ("mejor", "cambiar", "en vez de",
                                  "prefiero", "no quiero"))):
@@ -7884,7 +7906,7 @@ def _claude_system_prompt(state, text):
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
-        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real: miércoles solo de tarde, libres 17:30 y 18:15, y ella eligió mañana), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad: deriva una sola vez al doctor y avisa. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
+        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real: miércoles solo de tarde, libres 17:30 y 18:15, y ella eligió mañana), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco en el periodo, dilo claramente y ofrece la primera opción real posterior dejándolo claro. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
         "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si en esa franja no hay hueco explícalo y ofrece una alternativa real aclarando que es de otra franja o posterior. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"

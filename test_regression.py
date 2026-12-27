@@ -3119,4 +3119,156 @@ check("marca producto normal no deriva por producto antiguo",
       "producto antiguo" not in _join(_r).lower()
       or _st.get("stage") != "escalated")
 
+
+# Formulario Labios +34605228194 (Agustin, 27 dic 2026): el form ya
+# decia Labios, en 1 mes, tratamiento previo alguna vez; Alba
+# pregunto resultado Y repregunto primera vez. Parseo a estado,
+# reconocer contexto, UNA sola pregunta sustantiva, nunca
+# repreguntar dato dado en formulario o historial.
+_FORM_LABIOS = (
+    "\u00a1Hola! He completado el formulario y me gustar\u00eda "
+    "recibir m\u00e1s informaci\u00f3n sobre vuestro negocio.\n\n"
+    "Phone number: +34605228194\n"
+    "Full name: Joaquiba\n"
+    "Estamos en Barcelona \u00bfVives cerca o puedes acercarte sin "
+    "problemas a nuestro centro?: S\u00ed, estoy cerca\n"
+    "\u00bfTe has realizado alg\u00fan tratamiento de medicina "
+    "est\u00e9tica anteriormente?: Si, alguna vez\n"
+    "\u00bfCu\u00e1ndo te gustar\u00eda hacerte el tratamiento?: "
+    "En 1 mes\n"
+    "\u00bfQue zona te gustar\u00eda tratar mas "
+    "espec\u00edficamente?: Labios")
+_r, _st = bot.generate_replies(_FORM_LABIOS, {},
+                               sender="34605228194")
+_r = bot._validate_replies(_r, _FORM_LABIOS, _st,
+                           sender="34605228194")
+check("formulario labios parsea zona/plazo/previo/cerca",
+      _st["known_facts"].get("zone") == "labios"
+      and _st["known_facts"].get("previous_treatment") is True
+      and "1 mes" in str(_st["known_facts"].get("timeframe"))
+      and _st["known_facts"].get("near_barcelona") is True)
+check("formulario labios reconoce contexto sin repreguntar",
+      "te interesa labios" in _join(_r)
+      and "alguna vez" in _join(_r)
+      and "en 1 mes" in _join(_r)
+      and "primera vez" not in _join(_r)
+      and "290" not in _join(_r))
+check("formulario labios una sola pregunta sustantiva",
+      sum(x.count("?") for x in _r if "soy Alba" not in x) == 1
+      and "hidrataci" in _join(_r))
+# Validador: el error exacto de la captura queda bloqueado.
+_out = bot._validate_replies(
+    ["\u00bfQu\u00e9 resultado te gustar\u00eda conseguir en los "
+     "labios: hidrataci\u00f3n, altura o volumen?",
+     "\u00bfTe has realizado el tratamiento anteriormente o "
+     "ser\u00eda tu primera vez?"],
+    _FORM_LABIOS, dict(_st), sender="34605228194")
+check("validador bloquea repregunta primera vez del formulario",
+      len(_out) == 1 and "primera vez" not in _join(_out))
+_out = bot._validate_replies(
+    ["\u00bfCu\u00e1ndo te gustar\u00eda hacerte el tratamiento?",
+     "\u00bfQu\u00e9 zona te gustar\u00eda tratar?"],
+    _FORM_LABIOS, dict(_st), sender="34605228194")
+check("validador bloquea repreguntar plazo y zona conocidos",
+      "Cu\u00e1ndo" not in _join(_out)
+      and "zona te gustar" not in _join(_out)
+      and len(_out) == 1)
+_out = bot._validate_replies(
+    ["\u00bfQu\u00e9 resultado buscas?",
+     "\u00bfPrefieres por las ma\u00f1anas o por las tardes?"],
+    "quiero labios", {"greeted": True, "history": ["x"]})
+check("validador maximo una pregunta por batch",
+      sum(x.count("?") for x in _out) == 1)
+# Contradiccion paciente vs formulario: gana la paciente.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\nEn realidad nunca me he hecho nada, "
+    "ser\u00eda mi primera vez", {}, sender="34605228194")
+check("contradiccion formulario gana paciente",
+      _st["known_facts"].get("previous_treatment") is False
+      and "ser\u00eda tu primera vez" in _join(_r))
+# Formulario parcial EN: solo plazo y zona, pregunta resultado.
+_FORM_EN = (
+    "Hi! I have completed the form and I would like more "
+    "information.\nFull name: Jo\n"
+    "When would you like to do the treatment?: In 1 month\n"
+    "Which area would you like to treat?: Lips")
+_r, _st = bot.generate_replies(_FORM_EN, {}, sender="34600000001")
+check("formulario parcial EN una pregunta",
+      "interested in lips" in _join(_r)
+      and "in 1 month" in _join(_r)
+      and sum(x.count("?") for x in _r if "soy Alba" not in x) == 1
+      and "hydration" in _join(_r))
+# Resultado ya dado en el formulario: no se repregunta.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\nResultado que buscas: volumen natural", {},
+    sender="34605228194")
+check("formulario resultado conocido no repregunta",
+      _st["known_facts"].get("result") == "volume"
+      and "hidrataci" not in _join(_r))
+# Varios tratamientos: reconocer y una pregunta de orden.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS.replace("Labios", "Labios y rinomodelaci\u00f3n"),
+    {}, sender="34605228194")
+check("formulario varios tratamientos una pregunta",
+      "labios y rinomodelaci" in _join(_r).lower()
+      and "Por cu\u00e1l" in _join(_r)
+      and sum(x.count("?") for x in _r if "soy Alba" not in x) == 1)
+# Precio simultaneo explicito: precio, sin pregunta extra.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\n\u00bfCu\u00e1nto cuesta?", {},
+    sender="34605228194")
+check("formulario precio simultaneo responde precio",
+      "290" in _join(_r)
+      and sum(x.count("?") for x in _r if "soy Alba" not in x) == 0)
+# Postpone simultaneo: cierre sin empuje ni preguntas.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\nMe lo pienso y te confirmo", {},
+    sender="34605228194")
+check("formulario postpone sin empuje",
+      "hueco" not in _join(_r) and "290" not in _join(_r)
+      and sum(x.count("?") for x in _r) == 0)
+# Producto antiguo en el mismo batch: deriva clinico, no guion.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\nTengo bolas en el labio por un producto "
+    "de hace 20 a\u00f1os", {}, sender="34605228194")
+check("formulario producto antiguo deriva doctor",
+      _st.get("stage") == "escalated" and "doctor" in _join(_r)
+      and "290" not in _join(_r))
+# Paciente existente Docfav con cita: no otra cita, no primera vez.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS,
+    {"greeted": True, "history": ["x"], "is_patient": True,
+     "last_service": "Labios", "next_date": "2027-01-05"},
+    sender="34605228194")
+check("formulario paciente existente sin repregunta ni otra cita",
+      "ya eres paciente" in _join(_r)
+      and "primera vez" not in _join(_r)
+      and "hueco" not in _join(_r))
+# Historial previo sin formulario: dato recordado, no repreguntado.
+_out = bot._validate_replies(
+    ["\u00bfTe has realizado el tratamiento anteriormente o "
+     "ser\u00eda tu primera vez?"],
+    "quiero labios",
+    {"greeted": True, "history": [
+        {"role": "patient",
+         "text": "Me hice labios hace un a\u00f1o"}]})
+check("historial tratamiento previo no repreguntado",
+      "primera vez" not in _join(_out) and len(_out) == 1)
+# Botox sin zona: la pregunta de zona sigue permitida.
+_out = bot._validate_replies(
+    ["\u00bfEn qu\u00e9 zona te gustar\u00eda trabajar el Botox?"],
+    "quiero botox", {"greeted": True, "history": ["x"],
+                     "known_facts": {"zone": "botox",
+                                     "topics": ["botox"]}})
+check("botox zona desconocida pregunta permitida",
+      "zona" in _join(_out))
+# Disponibilidad simultanea: no secuestra el flujo de agenda.
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\n\u00bfQu\u00e9 huecos hay?", {},
+    sender="34605228194")
+check("formulario disponibilidad va a agenda sin repreguntar",
+      "primera vez" not in _join(_r)
+      and _st["known_facts"].get("zone") == "labios")
+
+
 sys.exit(1 if fails else 0)

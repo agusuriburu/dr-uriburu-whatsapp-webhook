@@ -2224,6 +2224,7 @@ def _fresh_state():
             "booking_service_name": None, "booking_duration": 30,
             "booking_fullname": None, "booking_firstname": None,
             "booking_lastname": None, "booking_client_id": None, "change_appointment": None,
+            "known_facts": {}, "form_context": None,
             "history": []}
 
 
@@ -2368,6 +2369,345 @@ def _history_context(state):
                 greeted = True
     return {"topics": topics, "zones_asked": zones_asked,
             "valoracion_offered": valoracion_offered, "greeted": greeted}
+
+
+# --- Form lead context + known facts (Agustin, 27 Dec 2026) ----------
+# Real case +34605228194: the Meta form already said Labios, in
+# 1 month, previous aesthetic treatment "Si, alguna vez", yet Alba
+# asked the result AND re-asked whether it was her first time.
+# Root cause: the form only reached the prompt as raw text; no
+# field was parsed into state and no validator stopped a second
+# question or a re-asked datum. Fix is deterministic: parse the
+# form fields into known_facts, remember explicit assertions from
+# the history/current message (latest patient wording wins over
+# the form), answer a form lead recognising what is already known
+# with at most ONE next question, and let the pre-send validator
+# strip any second question and any question about a known datum.
+
+def _form_bool(value_norm):
+    if value_norm.startswith(("no", "nunca", "never", "not yet")):
+        return False
+    if value_norm.startswith(("si", "yes")) or _contains_any(
+            value_norm, ("alguna vez", "once", "before", "ya me")):
+        return True
+    return None
+
+
+def _result_from_norm(norm):
+    if _contains_any(norm, ("volume", "height", "fuller lips")) and \
+            "without volume" not in norm:
+        return "volume"
+    if "hydration" in norm or "hydrate" in norm:
+        return "hydration"
+    return _labios_result(norm)
+
+
+def _parse_form_context(text):
+    """Parse a Meta/contact form lead into structured fields.
+
+    Returns {} when the text is not a form lead. Handles ES/EN
+    labels and partial forms; unknown labels are ignored, never
+    guessed."""
+    if not text or ":" not in text:
+        return {}
+    norm_all = _norm(text)
+    marker = _contains_any(norm_all, (
+        "he completado el formulario", "complete el formulario",
+        "completado el formulario", "completed the form",
+        "filled out the form", "filled in the form",
+        "formulario y me gustaria", "form and i would like"))
+    form = {}
+    classified = 0
+    for line in str(text).splitlines():
+        if ":" not in line:
+            continue
+        label, value = line.split(":", 1)
+        label_n = _norm(label)
+        value = value.strip()
+        value_n = _norm(value)
+        if not label_n or not value:
+            continue
+        if _contains_any(label_n, ("full name", "nombre completo",
+                                   "nombre y apellido")) or \
+                label_n == "nombre":
+            form["form_name"] = value
+            classified += 1
+        elif _contains_any(label_n, ("phone", "telefono", "movil")):
+            classified += 1  # sender number is already the identity
+        elif _contains_any(label_n, ("vives cerca", "puedes acercarte",
+                                     "live near", "near barcelona",
+                                     "cerca de barcelona")):
+            near = _form_bool(value_n)
+            if near is not None:
+                form["near_barcelona"] = near
+            classified += 1
+        elif _contains_any(label_n, (
+                "tratamiento de medicina estetica anteriormente",
+                "tratamiento anteriormente", "te has realizado algun",
+                "previous aesthetic treatment", "previous treatment",
+                "had any treatment before", "treatments before")):
+            previous = _form_bool(value_n)
+            if previous is not None:
+                form["previous_treatment"] = previous
+            classified += 1
+        elif _contains_any(label_n, (
+                "cuando te gustaria", "cuando quieres",
+                "cuando te lo harias", "when would you like",
+                "when do you want")):
+            form["timeframe"] = value
+            form["timeframe_norm"] = value_n
+            classified += 1
+        elif _contains_any(label_n, (
+                "zona te gustaria tratar", "zona quieres tratar",
+                "que zona", "area would you like", "which area",
+                "treatment are you interested", "tratamiento te interesa",
+                "que tratamiento")):
+            topics = _detect_topics(value_n)
+            if "lips" in value_n.split() and "labios" not in topics:
+                topics.insert(0, "labios")
+            if topics:
+                form["topics"] = topics
+                form["zone"] = topics[0]
+            form["zone_text"] = value
+            classified += 1
+        elif _contains_any(label_n, (
+                "resultado", "objetivo", "que buscas", "result",
+                "goal", "what are you looking for")):
+            result = _result_from_norm(value_n)
+            if result:
+                form["result"] = result
+            form["result_text"] = value
+            classified += 1
+    if not marker and classified < 2:
+        return {}
+    if classified == 0:
+        return {}
+    form["source"] = "form"
+    # "Full name"/"Phone number" labels also appear on the
+    # Spanish Meta form; they do not make the lead English.
+    form["english"] = _contains_any(norm_all, (
+        "completed the form", "filled out the form",
+        "filled in the form", "when would you like",
+        "which area would you like", "previous treatment"))
+    return form
+
+
+def _non_form_text(text):
+    """Patient wording outside the form field lines, so an explicit
+    correction in the same batch ("en realidad nunca...") wins
+    over the form value instead of competing with it."""
+    kept = []
+    for line in str(text or "").splitlines():
+        if ":" in line and _parse_form_context(line + "\nFull name: x"):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _apply_assertions(facts, norm, state):
+    """Explicit patient assertions update known facts; the latest
+    wording wins (contradiction with the form included)."""
+    if _contains_any(norm, (
+            "primera vez", "nunca me lo hice", "nunca me lo he hecho",
+            "no me he hecho nada", "no me hice nada",
+            "en realidad nunca", "never had", "first time",
+            "no previous treatment")):
+        facts["previous_treatment"] = False
+    elif _contains_any(norm, (
+            "ya me lo hice", "me lo hice", "me hice", "me puse",
+            "me pusieron", "pinchada en", "pinchado en",
+            "tratamiento anterior", "alguna vez me",
+            "i had", "i have had", "previous treatment was")):
+        facts["previous_treatment"] = True
+    if ("labio" in norm or "lips" in norm
+            or facts.get("zone") == "labios"
+            or (state or {}).get("topic") == "labios"):
+        result = _result_from_norm(norm)
+        if result:
+            facts["result"] = result
+    m = re.search(
+        r"\b(en (?:un|1|dos|2|tres|3) (?:mes|meses|semana|semanas)"
+        r"|esta semana|la proxima semana|proxima semana"
+        r"|lo antes posible|cuanto antes"
+        r"|in (?:one|1|two|2|three|3) (?:month|months|week|weeks)"
+        r"|this week|next week|as soon as possible)\b", norm)
+    if m:
+        facts["timeframe"] = m.group(1)
+        facts["timeframe_norm"] = m.group(1)
+    if _contains_any(norm, (
+            "quiero", "me interesa", "me gustaria", "para los labios",
+            "para labios", "i want", "interested in")):
+        topics = _detect_topics(norm)
+        if "lips" in norm.split() and "labios" not in topics:
+            topics.insert(0, "labios")
+        if topics:
+            facts["topics"] = topics
+            facts["zone"] = topics[0]
+    return facts
+
+
+def _remember_known_facts(state, text):
+    """Rebuild/refresh known_facts from history + current text.
+
+    Order: stored facts, then patient history oldest to newest,
+    then the current message. A form in the history therefore
+    survives restarts, and a later explicit correction overrides
+    it. An existing Docfav patient is never asked whether she
+    ever had a treatment."""
+    facts = dict(state.get("known_facts") or {})
+    for entry in state.get("history") or []:
+        if not isinstance(entry, dict) or entry.get("role") != "patient":
+            continue
+        entry_text = entry.get("text") or ""
+        form = _parse_form_context(entry_text)
+        if form:
+            facts.update({k: v for k, v in form.items()
+                          if k not in ("english",)})
+            state["form_context"] = form
+        _apply_assertions(facts, _norm(_non_form_text(entry_text)),
+                          state)
+    form = _parse_form_context(text)
+    if form:
+        facts.update({k: v for k, v in form.items()
+                      if k not in ("english",)})
+        state["form_context"] = form
+    if text:
+        _apply_assertions(facts, _norm(_non_form_text(text)), state)
+    if (state.get("is_patient") or state.get("last_service")) and \
+            facts.get("previous_treatment") is None:
+        facts["previous_treatment"] = True
+        facts["previous_source"] = "docfav"
+    state["known_facts"] = facts
+    if facts.get("result") and not state.get("result"):
+        state["result"] = facts["result"]
+    if facts.get("topics"):
+        state["topics"] = facts["topics"]
+        if not state.get("topic"):
+            state["topic"] = facts["zone"]
+    return facts
+
+
+def _topic_display(topic, english=False):
+    names = {"labios": "lips" if english else "labios",
+             "botox": "Botox"}
+    return names.get(topic, str(topic).lower())
+
+
+def _form_context_reply(norm, state, text):
+    """Deterministic first reply to a form lead: recognise what
+    the form already answered, at most ONE next question, brief
+    and human. Availability/booking and postpone/comparing keep
+    their own flows (facts are already saved); an explicit price
+    question for Labios is answered with the price, no question.
+    Clinical old-product cases never reach here (escalation
+    order). Returns (replies, state) or None."""
+    form = _parse_form_context(text)
+    if not form:
+        return None
+    facts = state.get("known_facts") or {}
+    if _postpone_or_comparing_reply(norm, state):
+        return None
+    if _availability_question(norm) or _mentions_availability(norm) or \
+            _contains_any(norm, (
+                "quiero cita", "quiero una cita", "pedir cita",
+                "reservar", "agendar", "hueco", "disponibilidad",
+                "book an appointment", "availability")):
+        return None
+    english = bool(form.get("english"))
+    topics = facts.get("topics") or form.get("topics") or []
+    previous = facts.get("previous_treatment")
+    timeframe = facts.get("timeframe")
+    result = facts.get("result") or state.get("result")
+    state = dict(state)
+    if topics:
+        state["topics"] = topics
+        state["topic"] = topics[0]
+    # Explicit price question, single Labios topic: price first,
+    # no extra question (multi-topic prices keep their handler).
+    _price_explicit = _contains_any(norm, (
+        "precio", "cuanto cuesta", "cuanto vale", "cuanto sale",
+        "presupuesto", "price", "how much"))
+    if _price_explicit and topics == ["labios"]:
+        ack = ("Thank you for completing the form. I can see you "
+               "are interested in lips." if english else
+               "Gracias por completar el formulario. Veo que te "
+               "interesa labios.")
+        price = ("Lip treatment is 290 euros and includes a review "
+                 "appointment at 15 to 20 days." if english else
+                 "El tratamiento de labios tiene un valor de 290 "
+                 "euros e incluye una cita de revisión a los 15 o "
+                 "20 días.")
+        state["stage"] = "priced"
+        return [ack, price], state
+    if _price_explicit and len(topics) > 1:
+        return None
+    clauses = []
+    if topics:
+        names = [_topic_display(t, english) for t in topics]
+        joined = (" and ".join(names) if english
+                  else " y ".join(names))
+        clauses.append(("you are interested in " + joined)
+                       if english else ("te interesa " + joined))
+    if state.get("is_patient") or state.get("last_service"):
+        clauses.append("you are already a patient" if english
+                       else "ya eres paciente")
+    elif previous is True:
+        clauses.append(
+            "you have had an aesthetic treatment before" if english
+            else "ya te hiciste algún tratamiento alguna vez")
+    elif previous is False:
+        clauses.append("it would be your first time" if english
+                       else "sería tu primera vez")
+    if timeframe:
+        display = str(timeframe).strip()
+        display = display[:1].lower() + display[1:]
+        clauses.append(("you were thinking of doing it " + display)
+                       if english else
+                       ("pensabas hacerlo " + display))
+    if english:
+        ack = "Thank you for completing the form."
+        if clauses:
+            ack += " I can see " + ", ".join(clauses[:-1]) + \
+                (" and " if len(clauses) > 1 else "") + clauses[-1] + "."
+    else:
+        ack = "Gracias por completar el formulario."
+        if clauses:
+            ack += " Veo que " + ", ".join(clauses[:-1]) + \
+                (" y " if len(clauses) > 1 else "") + clauses[-1] + "."
+    question = None
+    if len(topics) > 1:
+        question = ("Which one would you like to start with?"
+                    if english else
+                    "¿Por cuál te gustaría empezar?")
+    elif topics == ["labios"] and not result:
+        question = ("What result would you like in your lips: "
+                    "hydration, height or volume?" if english else
+                    "¿Qué resultado te gustaría conseguir en los "
+                    "labios: hidratación, altura o volumen?")
+    elif topics == ["botox"] and not state.get("zones"):
+        question = ("Which area would you like to treat with Botox?"
+                    if english else
+                    "¿En qué zona te gustaría trabajar el Botox?")
+    elif not topics:
+        question = ("Which area would you like to treat?"
+                    if english else
+                    "¿Qué zona te gustaría tratar?")
+    elif previous is None:
+        question = ("Have you had any aesthetic treatment before?"
+                    if english else
+                    "¿Te has realizado algún tratamiento de medicina "
+                    "estética anteriormente?")
+    replies = [ack]
+    if question:
+        replies.append(question)
+        state["stage"] = "asked"
+    else:
+        replies.append("Perfect, that gives me a clear idea."
+                       if english else
+                       "Perfecto, con eso ya me hago una idea.")
+        state["stage"] = "informed"
+    return replies, state
+
 
 
 # --- Docfav patient check (Agustin, 10 December 2026) -------------------
@@ -4786,6 +5126,12 @@ def _labios_reply_for(norm, state):
         # about the valoración) and then the first-time question.
         state["result"] = "hydration"
         state["stage"] = "informed"
+        _remember_known_facts(state, "")
+        if (state.get("known_facts") or {}).get(
+                "previous_treatment") is not None:
+            return ("Todo eso te lo explica el doctor antes de "
+                    "realizar el tratamiento, haciendo una "
+                    "valoración.", state)
         return ("Todo eso te lo explica el doctor antes de realizar el "
                 "tratamiento, haciendo una valoración. ¿Te has realizado el "
                 "tratamiento anteriormente o sería tu primera vez?", state)
@@ -8003,6 +8349,7 @@ def generate_replies(text, state=None, sender=None):
         state["topic"] = hist["topics"][-1]
     if hist["zones_asked"] and not state.get("stage"):
         state["stage"] = "asked"
+    _remember_known_facts(state, text)
 
     # 1. Escalations: always first, never delayed by anything else.
     mild = _mild_swelling_reply(norm, state, sender, text)
@@ -8115,6 +8462,9 @@ def generate_replies(text, state=None, sender=None):
     _resend = _payment_link_resend_reply(norm, state)
     if _resend:
         return _wrap([_resend[0]], _resend[1])
+    _form = _form_context_reply(norm, state, text)
+    if _form:
+        return _wrap(_form[0], _form[1])
     reply, state = _booking_in_progress(norm, state, text, sender,
                                         topics)
     if reply is not None:
@@ -8748,14 +9098,17 @@ def _claude_system_prompt(state, text):
         "libres y aún no han pasado; ningún corte horario fijo "
         "los descarta.\n"
         "- Pacientes que llegan por un formulario de contacto o un "
-        "anuncio (mencionan el formulario, el anuncio, o piden una "
-        "valoración de un tratamiento concreto sin conocerlo): dales "
-        "primero una breve explicación de en qué consiste el "
-        "tratamiento, SIN enviar el precio, y espera su respuesta. "
-        "Después, según cómo siga la conversación, pregunta si "
-        "quieren una cita de valoración y si se lo han realizado "
-        "anteriormente o sería su primera vez, y sigue el flujo desde "
-        "ahí. No saltes directamente a pedir mañana o tarde.\n"
+        "anuncio: el formulario YA respondió zona/tratamiento, plazo "
+        "y si se hizo algún tratamiento anteriormente; reconoce esos "
+        "datos y NUNCA los repreguntes. Máximo UNA pregunta por "
+        "respuesta, breve y humana, una idea por mensaje (Agustin, "
+        "27 de diciembre de 2026, formulario Labios en 1 mes con "
+        "tratamiento previo: correcto reconocer labios, tratamiento "
+        "previo y plazo, y preguntar solo el resultado buscado; "
+        "incorrecto preguntar resultado y primera vez a la vez). "
+        "Si no viene por formulario, breve explicación primero SIN "
+        "precio salvo que lo pida, y sigue el flujo desde ahí. No "
+        "saltes directamente a pedir mañana o tarde.\n"
         "- Ejemplo formulario (Flavia, 12 de diciembre de 2026): llega por formulario, no sabe cómo funciona el tratamiento, quiere valoración, le molestan arrugas de expresión y principio de flacidez. El doctor respondió en mensajes cortos separados: saludo con su nombre (\"Hola Flavia! Qué tal?\"), \"Espero que te encuentres muy bien\", \"Te cuento un poco al respecto\", y la explicación: las arrugas de expresión se trabajan con toxina botulínica, relaja la musculatura para suavizar y prevenir arrugas de expresión, también puede utilizarse en bruxismo o hiperhidrosis, con el valor por zonas (1 zona 220 € patas de gallo, 2 zonas 270 € entrecejo o frente, 3 zonas 320 € entrecejo, frente y patas de gallo). Y aparte, en otro mensaje: \"El tema de flacidez, habría que valorar tu caso y ver cuál es el tratamiento indicado\". Es referencia de tono/estructura, no texto literal: el saludo lo añade el sistema y en formulario la primera explicación va SIN precio salvo que lo pida; explicación breve de cada tema por separado y lo que hay que valorar se dice así, sin inventar tratamiento.\n"
         "- Si la paciente ya tiene una cita (se ve en sus datos de "
         "Docfav o ella misma lo dice) y pregunta por esa cita - si "
@@ -9173,6 +9526,7 @@ def generate_replies_claude(text, state=None, sender=None):
         state["topic"] = hist["topics"][-1]
     if hist["zones_asked"] and not state.get("stage"):
         state["stage"] = "asked"
+    _remember_known_facts(state, text)
 
     reminder_action = _reminder_reply_action(norm)
     if reminder_action == "CONFIRMO":
@@ -9280,6 +9634,9 @@ def generate_replies_claude(text, state=None, sender=None):
     _pc = _postpone_or_comparing_reply(norm, state)
     if _pc:
         return _wrap([_pc[0]], _pc[1]) + ("script-escalation",)
+    _form = _form_context_reply(norm, state, text)
+    if _form:
+        return _wrap(_form[0], _form[1]) + ("script-learned",)
     topics = _detect_topics(norm)
     reply, state = _booking_in_progress(norm, state, text, sender,
                                         topics)
@@ -9438,6 +9795,8 @@ def _validate_replies(texts, text, state, sender=None):
     asking for a cita, re-introduction in an ongoing conversation,
     and the banned closing question. Returns cleaned texts."""
     norm = _norm(text)
+    _remember_known_facts(state, text)
+    _facts_v = state.get("known_facts") or {}
     info_intent = _contains_any(norm, ("informacion", "precios",
                                        "precio", "promocion",
                                        "cuanto cuesta", "cuanto vale",
@@ -9530,6 +9889,62 @@ def _validate_replies(texts, text, state, sender=None):
     cleaned = []
     _blocked_confirmation = False
     _auth_consumed = [False]
+    _questions_kept = [0]
+    _known_reask_blocked = [False]
+
+    def _is_known_reask(pn):
+        """Question about a datum the form/history/Docfav already
+        gave (Agustin, 27 Dec 2026): previous treatment, Labios
+        result, zone, timeframe, daypart, full name, near
+        Barcelona. Botox zone stays allowed while zones are
+        unknown - that is a genuinely missing datum."""
+        if _facts_v.get("previous_treatment") is not None and \
+                _contains_any(pn, (
+                    "primera vez", "tratamiento anteriormente",
+                    "te has realizado", "te has hecho algo antes",
+                    "se lo ha realizado anteriormente",
+                    "have you had", "first time",
+                    "previous treatment")):
+            return True
+        if (_facts_v.get("result") or state.get("result")) and \
+                _contains_any(pn, (
+                    "hidratacion altura o volumen",
+                    "hidratacion o volumen",
+                    "resultado te gustaria conseguir en los labios",
+                    "resultado buscas en los labios",
+                    "hydration height or volume")):
+            return True
+        if _facts_v.get("zone") and _contains_any(pn, (
+                "que zona te gustaria tratar",
+                "que zona quieres tratar",
+                "que tratamiento te interesa",
+                "which area would you like to treat")) and not (
+                _facts_v.get("zone") == "botox"
+                and not state.get("zones")):
+            return True
+        if _facts_v.get("timeframe") and _contains_any(pn, (
+                "cuando te gustaria hacerte",
+                "cuando tenias pensado",
+                "cuando quieres hacerte",
+                "when would you like to do")):
+            return True
+        if (state.get("part") or _part_of_day(norm)) and \
+                _contains_any(pn, (
+                    "mananas o por las tardes",
+                    "manana o por la tarde",
+                    "mornings or afternoons")):
+            return True
+        _full = state.get("booking_fullname") or ""
+        if len(str(_full).split()) >= 2 and _contains_any(pn, (
+                "nombre y apellido", "tu nombre completo",
+                "full name")):
+            return True
+        if _facts_v.get("near_barcelona") is not None and \
+                _contains_any(pn, (
+                    "vives cerca", "puedes acercarte",
+                    "live near")):
+            return True
+        return False
 
     def _claim_ok(pn):
         # Single-use: the first authorized confirmation consumes
@@ -9586,6 +10001,19 @@ def _validate_replies(texts, text, state, sender=None):
         keep = []
         for part in parts:
             pn = _norm(part)
+            # One question at a time, never a known datum
+            # (Agustin, 27 Dec 2026, form Labios case): a
+            # re-asked form/history fact is stripped, and any
+            # second question in the batch is stripped, keeping
+            # the first useful one.
+            if "?" in part and pn.strip() not in (
+                    "hola que tal", "que tal", "hola como estas"):
+                if _is_known_reask(pn):
+                    _known_reask_blocked[0] = True
+                    continue
+                if _questions_kept[0] >= 1:
+                    continue
+                _questions_kept[0] += 1
             # Deterministic confirmation protection (27 Dec
             # 2026): natural-language confirmation claims are
             # blocked unless code authorized this exact verified
@@ -9831,6 +10259,9 @@ def _validate_replies(texts, text, state, sender=None):
         t2 = " ".join(keep).strip()
         if t2:
             cleaned.extend(_split_long_message(t2))
+    if not cleaned and _known_reask_blocked[0] and \
+            not _blocked_confirmation:
+        cleaned = ["Gracias por contármelo, lo tengo en cuenta."]
     if not cleaned and _pc_validator:
         _pc0 = _pc_validator[0]
         cleaned = list(_pc0) if isinstance(_pc0, list) else [_pc0]

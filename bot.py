@@ -11403,10 +11403,38 @@ def _extract_human_takeovers(data):
                 recipient = (status.get("recipient_id") or "").lstrip("+")
                 if not recipient or not wamid:
                     continue
+                # Template-initiated sends (reminder/confirmation
+                # templates, incl. ones sent manually via the API
+                # helper) carry a marketing/utility/authentication
+                # pricing category; a manual free-form app reply is
+                # service. A template status is never Agustin
+                # replying manually (cristian medina, 27 Dec 2026:
+                # his manual-API 48h reminder "read" status set a
+                # false takeover and his Confirmo was skipped).
+                category = ((status.get("pricing") or {})
+                            .get("category") or "")
+                if category in ("marketing", "utility",
+                                "authentication"):
+                    continue
                 with _lock:
                     is_bot = wamid in _bot_sent_ids
                 if not is_bot:
                     yield recipient
+
+
+def _register_reminder_reply_silently(sender, text):
+    """Reminder quick-reply received while the bot cannot answer
+    (human takeover or BOT_PAUSED): never lose it. Confirmo
+    registers the confirmation silently (notify=False); Mover /
+    No podra asistir queue a notify event for Agustin without
+    acting autonomously or replying while he handles the chat.
+    Returns the action or None."""
+    action = _reminder_reply_action(_norm(text))
+    if not action or not sender:
+        return None
+    _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
+                   + action + ": " + text)
+    return action
 
 
 def _load_external_sent_ids():
@@ -11428,7 +11456,10 @@ def _load_external_sent_ids():
             data = json.load(f)
     except (OSError, ValueError):
         return
-    ids = data.get("ids") if isinstance(data, dict) else None
+    # The file ships as a plain JSON list of ids (older copies
+    # used {"ids": [...]}); accept both, otherwise the seed
+    # silently never loads.
+    ids = data.get("ids") if isinstance(data, dict) else data
     if not isinstance(ids, list):
         return
     with _lock:
@@ -11578,6 +11609,8 @@ def _flush_batch_locked(sender):
     # waiting (he replied manually in the window), do NOT send: the
     # conversation is his for 24h.
     if _is_human_takeover(sender):
+        for _t in batch["texts"]:
+            _register_reminder_reply_silently(sender, _t)
         entry = batch["entry"]
         reply = {
             "to": sender,
@@ -11804,6 +11837,7 @@ def _process_delivery(entry):
                     _seen_message_ids.add(msg_id)
             state = _get_state(sender)
             state["last_activity"] = now.isoformat()
+            _register_reminder_reply_silently(sender, text)
             # Paused messages still join the transcript, so nothing
             # the patient said is lost while the bot is paused.
             _history_append(state, "patient", text)
@@ -11841,7 +11875,10 @@ def _process_delivery(entry):
         if _is_human_takeover(sender):
             # Agustin is handling this conversation: no reply, but
             # the patient's message still joins the transcript, so
-            # the context survives for when the bot resumes.
+            # the context survives for when the bot resumes. A
+            # reminder Confirmo/Mover/No podra is still registered
+            # (silently / notify) so it is never lost.
+            _register_reminder_reply_silently(sender, text)
             state = _get_state(sender)
             _history_append(state, "patient", text)
             _set_state(sender, state)

@@ -3271,4 +3271,54 @@ check("formulario disponibilidad va a agenda sin repreguntar",
       and _st["known_facts"].get("zone") == "labios")
 
 
+# 27 Dec 2026 cristian medina: manual-API 48h reminder template
+# "read" status set a false human takeover; his Confirmo! button
+# was skipped and never registered. Template statuses are not
+# manual replies; service statuses still are; reminder buttons
+# under takeover/paused register silently / notify, never lost.
+def _status_delivery(category, wamid="wamid.tpl1",
+                     recipient="34667657979"):
+    st = {"id": wamid, "status": "read", "recipient_id": recipient}
+    if category:
+        st["pricing"] = {"billable": True, "pricing_model": "PMP",
+                         "category": category, "type": "regular"}
+    return {"entry": [{"changes": [{"field": "messages", "value": {
+        "contacts": [{"wa_id": recipient}],
+        "statuses": [st]}}]}]}
+for _cat in ("marketing", "utility", "authentication"):
+    check("status plantilla " + _cat + " no es takeover",
+          list(bot._extract_human_takeovers(
+              _status_delivery(_cat))) == [])
+check("status service sigue siendo takeover manual",
+      list(bot._extract_human_takeovers(
+          _status_delivery("service", "wamid.manual1")))
+      == ["34667657979"])
+check("status sin pricing sigue siendo takeover manual",
+      list(bot._extract_human_takeovers(
+          _status_delivery(None, "wamid.manual2")))
+      == ["34667657979"])
+check("external-sent-ids lista cargada",
+      len(bot._bot_sent_ids) >= 118)
+_n = len(bot._pending_approvals)
+check("Confirmo bajo takeover registra silencio",
+      bot._register_reminder_reply_silently(
+          "34667657980", "Confirmo!") == "CONFIRMO"
+      and len(bot._pending_approvals) == _n + 1
+      and bot._pending_approvals[-1]["event_type"]
+      == "confirmo_cita"
+      and bot._pending_approvals[-1]["notify"] is False)
+check("Mover bajo takeover avisa sin actuar",
+      bot._register_reminder_reply_silently(
+          "34667657981", "Movercita.") == "MOVER CITA"
+      and bot._pending_approvals[-1]["notify"] is True)
+check("No podra bajo takeover avisa sin actuar",
+      bot._register_reminder_reply_silently(
+          "34667657982", "No podre asistir")
+      == "NO PODRA ASISTIR / CANCELAR"
+      and bot._pending_approvals[-1]["notify"] is True)
+check("texto normal bajo takeover no registra recordatorio",
+      bot._register_reminder_reply_silently(
+          "34667657983", "Hola, una duda") is None)
+
+
 sys.exit(1 if fails else 0)

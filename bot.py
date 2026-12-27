@@ -2557,11 +2557,32 @@ def _depends_on_day(norm):
         "dependiendo", "depende"))
 
 
+def _mentions_availability(norm):
+    """Disponibilidad even with patient typos (27 Dec 2026 case:
+    "Que diaponibislidae hay?" was derived as unknown). Fuzzy word
+    match against disponibilidad/disponible, never a rigid exact
+    phrase: a misspelled availability question is still an
+    availability question."""
+    if "disponibilidad" in norm or "disponible" in norm:
+        return True
+    import difflib
+    for word in norm.split():
+        if len(word) < 8 or word[:2] not in ("di", "de", "du"):
+            continue
+        for target in ("disponibilidad", "disponible"):
+            if difflib.SequenceMatcher(
+                    None, word, target).ratio() >= 0.72:
+                return True
+    return False
+
+
 def _availability_question(norm):
     """True when the patient asks about availability without naming
     a day or time ("¿Tenéis citas...?", "¿qué disponibilidad hay?").
     In a booking context this is answered with real Docfav options,
     never with another questionnaire question."""
+    if _mentions_availability(norm):
+        return True
     return _contains_any(norm, (
         "teneis citas", "tienen citas", "hay citas",
         "teneis cita", "tienen cita", "hay cita",
@@ -4314,6 +4335,66 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     # closes at 20:00, so same-day slots are no longer offered.
     cutoff_today = (day == _madrid_now().date() and
                     _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR)
+    # Día concreto + franja sin hueco (Agustin, 27 Dec 2026): say
+    # so in the same message and offer real alternatives - same
+    # day in the other part and/or next days in her part. Never
+    # derive as unknown, never promise slots without giving them.
+    _part0 = state.get("part")
+    if _part0 in ("mañana", "tarde") and not cutoff_today:
+        _day_slots = _docfav_day_slots(day)
+        if _day_slots is not None:
+            _mine = _spaced_starts(_starts_from_slots(
+                _day_slots, day, duration, _part0))
+            if not _mine:
+                _other = "tarde" if _part0 == "mañana" else "mañana"
+                _same = _spaced_starts(_starts_from_slots(
+                    _day_slots, day, duration, _other))
+                _next = _collect_period_slots(
+                    day + timedelta(days=1), None, duration, _part0)
+                if _next is None:
+                    _next = []
+                _offered2 = [{"date": day.isoformat(), "time": t}
+                             for t in _same[:2]]
+                for _sl in _next:
+                    if len(_offered2) >= 3:
+                        break
+                    if _sl not in _offered2:
+                        _offered2.append(_sl)
+                if _offered2:
+                    state["booking_slots"] = _offered2
+                    state["slots_clarify_count"] = 0
+                    state.pop("pending_slot_time", None)
+                    state["stage"] = "slots"
+                    state["topic"] = "reserva"
+                    if _lang_en(state):
+                        _msg = ("On %s I don't have any free %s "
+                                "slots." % (_format_day_en(day),
+                                            _part_en(_part0)))
+                        if _same:
+                            _msg += (" That same day in the %s I "
+                                     "have %s." % (
+                                         _part_en(_other),
+                                         _join_en(_same[:2])))
+                        if _next:
+                            _msg += (" In the %s, the next "
+                                     "availability is on %s." % (
+                                         _part_en(_part0),
+                                         _options(state, _next[:1])))
+                        return (_msg + " Would any of those suit "
+                                "you?", state)
+                    _day_es = _format_day_es(day)
+                    _msg = ("%s por la %s no hay hueco libre."
+                            % (_day_es[:1].upper() + _day_es[1:],
+                               _part0))
+                    if _same:
+                        _msg += (" Ese mismo día por la %s tengo "
+                                 "hueco a las %s."
+                                 % (_other, _join_es(_same[:2])))
+                    if _next:
+                        _msg += (" Por la %s, lo próximo que hay "
+                                 "es %s." % (_part0, _options(
+                                     state, _next[:1])))
+                    return (_msg + " ¿Te viene bien alguno?", state)
     offered = _docfav_offer_slots(day, state.get("part"), duration)
     if offered is None:
         state["stage"] = "done"
@@ -4556,7 +4637,8 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
             "¿Cuál te viene mejor?" % "; ".join(chunks), state)
 
 
-def _collect_period_slots(start, end, duration, part, exclude=None):
+def _collect_period_slots(start, end, duration, part, exclude=None,
+                          limit=3):
     """Real Docfav starts inside [start, end] (end None = search up
     to 45 days), preferably two or three alternatives grouped by
     day. Returns a list of {"date", "time"} (possibly empty), or
@@ -4590,7 +4672,7 @@ def _collect_period_slots(start, end, duration, part, exclude=None):
     # part - availability depends on the day - alternate morning and
     # afternoon across days when Docfav has both, so she can really
     # choose by day instead of getting three mornings in a row.
-    for idx, (day, starts) in enumerate(per_day[:3]):
+    for idx, (day, starts) in enumerate(per_day[:limit]):
         pick = starts[0]
         if part is None and idx % 2 == 1:
             afternoon = [t for t in starts
@@ -4603,7 +4685,7 @@ def _collect_period_slots(start, end, duration, part, exclude=None):
     # from those same days, still at most three alternatives.
     for day, starts in per_day:
         for t in starts:
-            if len(offered) >= 3:
+            if len(offered) >= limit:
                 break
             slot = {"date": day.isoformat(), "time": t}
             if slot not in offered:
@@ -4642,8 +4724,9 @@ def _offer_period_slots(state, sender, period, part=None,
         "start": start.isoformat(),
         "end": end.isoformat() if end else None,
         "label": label}
+    _limit = 4 if (label or "").startswith("de aquí") else 3
     offered = _collect_period_slots(start, end, duration, part,
-                                    exclude=exclude)
+                                    exclude=exclude, limit=_limit)
     if offered is None:
         state["stage"] = "done"
         state["topic"] = None
@@ -4683,7 +4766,7 @@ def _offer_period_slots(state, sender, period, part=None,
         if part in ("mañana", "tarde"):
             return ("Perfecto. Por la %s tengo hueco %s. "
                     "¿Cuál te viene mejor?" % (part, options), state)
-        return ("Tengo hueco %s. ¿Cuál te viene mejor?"
+        return ("Perfecto, tengo hueco %s. ¿Cuál te viene mejor?"
                 % options, state)
     # Nothing in the preferred part: explain and offer a real
     # alternative in the other part inside the same period/horizon,
@@ -5396,6 +5479,17 @@ def _offer_preferred_part_slots(state, sender, part):
     state["part"] = part
     state["availability_depends_on_day"] = False
     state["topic"] = "reserva"
+    # Concrete day already named (27 Dec 2026): the part answer is
+    # for THAT day, never mornings of other days.
+    _saved_day = state.get("booking_date")
+    if _saved_day and not _stored_period(state):
+        try:
+            _d = date.fromisoformat(_saved_day)
+        except (TypeError, ValueError):
+            _d = None
+        if _d is not None and _d >= _madrid_now().date() and \
+                not state.get("booking_slots"):
+            return _offer_day_slots(state, _d, sender)
     weekdays = state.get("booking_weekdays") or []
     if weekdays and not _stored_period(state):
         return _offer_pattern_slots(
@@ -5482,6 +5576,17 @@ def _reserva_reply(norm, state, text, sender=None):
                                      "en vez", "en lugar", "tarde",
                                      "manana")) and \
                 not _parse_time_in_text(norm):
+            # Día puntual ya ofrecido: la nueva franja es para
+            # ese día (27 Dec 2026).
+            if state.get("booking_date") and not _stored_period(state):
+                try:
+                    _bd = date.fromisoformat(state["booking_date"])
+                except (TypeError, ValueError):
+                    _bd = None
+                if _bd is not None and _bd >= _madrid_now().date():
+                    state["part"] = _new_part
+                    state["booking_slots"] = []
+                    return _offer_day_slots(state, _bd, sender)
             return _offer_period_slots(
                 state, sender,
                 _period or _stored_period(state) or {
@@ -6221,6 +6326,51 @@ def _postpone_or_comparing_reply(norm, state):
             "y lo vemos.", new_state)
 
 
+def _promise_followup_reply(norm, state, text, sender):
+    """ "Vale" after Alba promised slots (27 Dec 2026): deliver
+    real options for the day/part already named, never derive as
+    unknown and never re-ask the part. Day/part are recovered
+    from state or from the open history."""
+    if norm.strip() not in ("vale", "ok", "si", "perfecto",
+                            "de acuerdo", "vale gracias", "claro"):
+        return None
+    hist_texts = []
+    for entry in state.get("history") or []:
+        if isinstance(entry, dict):
+            hist_texts.append(entry.get("text") or "")
+        elif isinstance(entry, str):
+            hist_texts.append(entry)
+    hist_norm = _norm(" ".join(hist_texts))
+    promised = _contains_any(hist_norm, (
+        "te paso los huecos", "paso los huecos libres",
+        "ahora te paso", "miro que huecos", "te busco un hueco",
+        "huecos libres de esa franja")) or (
+        state.get("stage") in ("part", "day")
+        and state.get("part") and state.get("booking_date"))
+    if not promised:
+        return None
+    state = dict(state)
+    part = state.get("part") or _part_of_day(hist_norm)
+    day = None
+    if state.get("booking_date"):
+        try:
+            day = date.fromisoformat(state["booking_date"])
+        except (TypeError, ValueError):
+            day = None
+    if day is None:
+        day = _resolve_day(" ".join(hist_texts), hist_norm)
+    if part:
+        state["part"] = part
+    state["topic"] = "reserva"
+    if day is not None and day >= _madrid_now().date():
+        state["booking_date"] = day.isoformat()
+        state["booking_slots"] = []
+        return _offer_day_slots(state, day, sender)
+    if part:
+        return _offer_preferred_part_slots(state, sender, part)
+    return None
+
+
 def _booking_in_progress(norm, state, text, sender, topics):
     """Booking already in progress (motive stages, or topic
     "reserva"): handle the message with the booking state machine.
@@ -6230,6 +6380,9 @@ def _booking_in_progress(norm, state, text, sender, topics):
     and the caller should answer it another way. Shared by the
     script engine and the Claude engine so both behave the same."""
     state = dict(state)
+    _promise = _promise_followup_reply(norm, state, text, sender)
+    if _promise is not None:
+        return _promise
     if state.get("stage") in ("motive", "motive_part", "motive_day") \
             and not topics:
         reply, state = _motive_reply(norm, state, text, sender)
@@ -6264,7 +6417,7 @@ def _booking_intent(norm, state, text, topics, sender=None):
             not _contains_any(norm, ("pedir cita", "pedir una cita",
                                      "quiero cita", "quiero una cita",
                                      "reservar", "agendar",
-                                     "disponibilidad", "hueco",
+                                     "hueco",
                                      "teneis citas", "tienen citas",
                                      "hay citas",
                                      "necesito una cita",
@@ -6294,6 +6447,71 @@ def _booking_intent(norm, state, text, topics, sender=None):
     _period = _period_constraint(norm)
     _depends = _depends_on_day(norm)
     _avail_q = _availability_question(norm)
+    # Franja/periodo abierto (Agustin, 27 Dec 2026): "de aquí al
+    # miércoles" puede preguntar mañana/tarde una vez y luego dar
+    # 3-4 opciones reales dentro del periodo. Periodo con límite
+    # festivo/fecha (antes de Reyes) y dependiendo del día siguen
+    # con opciones directas, sin repreguntar.
+    _open_range = None
+    _m_open = re.search(
+        r"\b(?:de aqui|desde hoy|de hoy|entre hoy y)\s+"
+        r"(?:al|a el|hasta el|y el)\s+"
+        r"(lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b",
+        norm) or re.search(
+        r"\bhasta el\s+"
+        r"(lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b",
+        norm)
+    if _m_open and (_avail_q or _mentions_availability(norm)
+                    or _contains_any(norm, ("cita", "hueco"))):
+        _wd = _WEEKDAYS_ES.index(_m_open.group(1))
+        _today = _madrid_now().date()
+        _end = _today + timedelta(days=(_wd - _today.weekday()) % 7)
+        _open_range = {"start": _today, "end": _end,
+                       "label": "de aquí al "
+                       + _WEEKDAYS_ES_ACCENTED[_wd]}
+    if _open_range and not _depends and not _part_of_day(norm) \
+            and not state.get("part_asked"):
+        if topics:
+            state["booking_for"] = topics[0]
+            state["topics"] = topics
+        elif state.get("topic") not in (None, "reserva"):
+            state["booking_for"] = state["topic"]
+        state["topic"] = "reserva"
+        state["stage"] = "part"
+        state["part_asked"] = True
+        state["booking_period"] = {
+            "start": _open_range["start"].isoformat(),
+            "end": _open_range["end"].isoformat(),
+            "label": _open_range["label"]}
+        if _lang_en(state):
+            return ("Do you prefer mornings or afternoons? "
+                    "That way I can look for a free slot for you.",
+                    state)
+        return ("¿Prefieres por las mañanas o por las tardes? "
+                "Así te busco un hueco libre.", state)
+    if _open_range and not _period:
+        _period = _open_range
+    # Concrete day + availability (27 Dec 2026): remember THAT day
+    # and ask the part for it; the part answer then offers that
+    # day (or says that part has no slot and gives alternatives).
+    _day_named = _resolve_day(text, norm)
+    if _day_named is not None and not _period and (
+            _avail_q or _mentions_availability(norm)) and \
+            not _part_of_day(norm) and \
+            not _parse_time_in_text(norm) and \
+            len(_stated_weekdays(norm)) < 2:
+        if topics:
+            state["booking_for"] = topics[0]
+            state["topics"] = topics
+        elif state.get("topic") not in (None, "reserva"):
+            state["booking_for"] = state["topic"]
+        state["topic"] = "reserva"
+        state["booking_date"] = _day_named.isoformat()
+        state["booking_slots"] = []
+        # Día puntual (Agustin, 27 Dec 2026): ofrecer citas
+        # reales de ESE día directamente, sin preguntar franja.
+        return _offer_day_slots(state, _day_named, sender,
+                                _prefers_last(norm))
     _resume = _contains_any(norm, (
         "volviendo a la cita", "retomando la cita",
         "retomemos la cita", "y de la cita", "lo de la cita",
@@ -6314,11 +6532,12 @@ def _booking_intent(norm, state, text, topics, sender=None):
     elif (_avail_q and not (_resolve_day(text, norm) is not None
                           and (_part_of_day(norm)
                                or _parse_time_in_text(norm)))
-            or (_period and _contains_any(norm, (
-            "cita", "citas", "hueco", "disponibilidad", "reservar",
+            or (_period and (_mentions_availability(norm)
+                             or _contains_any(norm, (
+            "cita", "citas", "hueco", "reservar",
             "agendar", "quiero", "puedo venir", "venir",
             "appointment", "appointments", "book", "available",
-            "availability")))) and \
+            "availability"))))) and \
             not _contains_any(norm, ("informacion", "promocion")):
         if topics:
             state["booking_for"] = topics[0]
@@ -6349,10 +6568,11 @@ def _booking_intent(norm, state, text, topics, sender=None):
                                    _contains_any(norm, (
                                        "mejor el", "prefiero el",
                                        "me viene bien el"))) and \
-            _contains_any(norm, ("cita", "turno", "disponibilidad",
+            (_mentions_availability(norm) or _contains_any(norm, (
+                                 "cita", "turno",
                                  "hueco", "puedo", "quiero", "reservar",
                                  "pedir", "venir", "mejor el",
-                                 "prefiero el", "me viene bien el")):
+                                 "prefiero el", "me viene bien el"))):
         if topics:
             state["booking_for"] = topics[0]
         if _part_of_day(norm):
@@ -6385,7 +6605,7 @@ def _booking_intent(norm, state, text, topics, sender=None):
             if state2.get("booking_slots"):
                 return reply, state2
         return _team_booking_reply(state), dict(state, stage="done")
-    if _contains_any(norm, ("disponibilidad", "disponible", "hueco",
+    if _mentions_availability(norm) or _contains_any(norm, ("hueco",
                             "huecos", "agenda", "pedir cita",
                             "pedir una cita",
                             "quiero cita", "quiero una cita", "quiero otra cita", "me gustaria una cita", "quiero turno", "necesito turno", "reservar",
@@ -7664,6 +7884,7 @@ def _claude_system_prompt(state, text):
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
+        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real: miércoles solo de tarde, libres 17:30 y 18:15, y ella eligió mañana), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad: deriva una sola vez al doctor y avisa. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco en el periodo, dilo claramente y ofrece la primera opción real posterior dejándolo claro. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
         "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si en esa franja no hay hueco explícalo y ofrece una alternativa real aclarando que es de otra franja o posterior. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
@@ -8396,6 +8617,16 @@ def _validate_replies(texts, text, state):
         if t.strip():
             _stripped.append(t)
     texts = _stripped
+    # 27 Dec 2026: whole holding message blocked when the patient
+    # asked availability / named a day or part (Docfav answers it).
+    if (_availability_question(norm)
+            or _mentions_availability(norm)
+            or _part_of_day(norm) or state.get("part")
+            or state.get("booking_date") or _mentions_day(norm)):
+        texts = [t for t in texts if not (
+            "confirmartelo con el doctor" in _norm(t)
+            or "confirmarlo con el doctor" in _norm(t)
+            or "respuesta exacta" in _norm(t))]
     cleaned = []
     for t in texts:
         # Approved booking confirmation (Agustin, 19 Dec 2026):
@@ -8474,10 +8705,28 @@ def _validate_replies(texts, text, state):
                                   "derivo al equipo",
                                   "por que tratamiento preguntas")):
                 continue
+            # 27 Dec 2026: availability with a named day/part is
+            # never an unknown question - the holding/derivation
+            # reply is blocked when day, part or availability
+            # (typos included) is in the message or saved state.
+            if (_is_derivation(pn)
+                    or "confirmartelo con el doctor" in pn
+                    or "confirmarlo con el doctor" in pn) and (
+                    _availability_question(norm)
+                    or _mentions_availability(norm)
+                    or _part_of_day(norm)
+                    or state.get("part")
+                    or state.get("booking_date")
+                    or _mentions_day(norm)):
+                continue
             # Agustin, 25 Dec 2026: "miro qué huecos hay" is fine
             # ONLY with real options in the same message; promising
             # to look, alone or returning the question, is blocked.
-            if _contains_any(pn, ("dejame mirar la agenda",
+            if _contains_any(pn, ("te paso los huecos",
+                                  "paso los huecos libres",
+                                  "ahora te paso los huecos",
+                                  "huecos libres de esa franja",
+                                  "dejame mirar la agenda",
                                   "dejame revisar la agenda",
                                   "voy a mirar huecos",
                                   "voy a mirar la agenda",

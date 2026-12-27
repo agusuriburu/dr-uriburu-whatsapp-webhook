@@ -2069,4 +2069,112 @@ bot._reminders.clear(); bot._save_reminders()
 
 
 
+# --- 27 Dec 2026: día concreto + franja sin hueco (caso real
+# +34644761717). Simulacion con horarios realistas: miercoles 30
+# solo tarde, libres 17:30 y 18:15; manana sin agenda.
+bot._madrid_now = lambda: datetime(2026, 12, 27, 17, 15,
+                                   tzinfo=bot.MADRID_TZ)
+def _mock_wed_afternoon(day):
+    if day.isoformat() == "2026-12-30":
+        times = ["17:30", "17:45", "18:15", "18:30"]
+    elif day.weekday() < 5 and day.isoformat() not in (
+            "2026-12-31", "2027-01-01"):
+        times = ["10:30", "10:45", "11:00", "11:15"]
+    else:
+        times = []
+    return [{"from_utc": datetime(
+        day.year, day.month, day.day, int(t[:2]), int(t[3:]),
+        tzinfo=bot.MADRID_TZ).astimezone(timezone.utc).isoformat(),
+        "available": True} for t in times]
+bot._docfav_day_slots = _mock_wed_afternoon
+# Replay exacto batch + franja
+st = {"greeted": True, "history": ["x"]}
+r, st = gen("Si\nHave a los\nQue diaponibislidae hay?\n"
+            "Para el miércoles por ejemplo", st)
+check("typo disponibilidad dia puntual ofrece ese dia directo",
+      "miércoles 30 de diciembre" in _join(r)
+      and "17:30" in _join(r) and "18:15" in _join(r)
+      and "mañana o por la tarde" not in _join(r)
+      and st.get("booking_date") == "2026-12-30"
+      and "doctor" not in _join(r))
+r, st = gen("Por la mañana", st)
+check("miercoles manana sin hueco ofrece tarde y proxima manana",
+      "miércoles 30 de diciembre por la mañana no hay hueco" in _join(r)
+      and "17:30" in _join(r) and "18:15" in _join(r)
+      and "Por la mañana, lo próximo" in _join(r)
+      and "doctor" not in _join(r)
+      and st.get("stage") == "slots"
+      and {"date": "2026-12-30", "time": "17:30"}
+      in (st.get("booking_slots") or []))
+# Día+franja en un solo mensaje, franja llena/sin agenda
+r, st = gen("¿Qué disponibilidad hay para el miércoles por la mañana?",
+            {"greeted": True, "history": ["x"]})
+check("dia franja un mensaje sin hueco alternativas reales",
+      "por la mañana no hay hueco" in _join(r)
+      and "17:30" in _join(r) and "doctor" not in _join(r))
+# Franja con hueco ese día: ofrece ese día, sin derivar
+r, st = gen("¿Tenéis hueco el miércoles por la tarde?",
+            {"greeted": True, "history": ["x"]})
+check("miercoles tarde huecos reales ese dia",
+      "17:30" in _join(r) and "18:15" in _join(r)
+      and all(s["date"] == "2026-12-30"
+              for s in st.get("booking_slots") or []))
+# Typos de disponibilidad familia completa
+for _typo in ("diaponibislidae", "disponiblidad",
+              "disponivilidad", "dispoibilidad"):
+    check("typo disponibilidad " + _typo,
+          bot._mentions_availability(
+              bot._norm("que " + _typo + " hay")))
+# Vale tras promesa de huecos: cumple con opciones reales
+st = {"greeted": True, "topic": "reserva", "stage": "part",
+      "part": "mañana", "booking_date": "2026-12-30",
+      "history": [{"role": "bot", "text":
+                   "Apuntado, el miércoles por la mañana. Ahora te "
+                   "paso los huecos libres de esa franja."}]}
+r, st = gen("Vale", st)
+check("vale tras promesa entrega huecos reales",
+      "17:30" in _join(r) and "doctor" not in _join(r)
+      and "mañanas o por las tardes" not in _join(r))
+# Validador: promesa sin opciones y holding con día/franja
+check("validador promesa huecos sin opciones bloqueada",
+      bot._validate_replies(
+          ["Ahora te paso los huecos libres de esa franja."],
+          "vale", {"greeted": True, "history": ["x"]}) == [])
+check("validador holding con dia franja bloqueado",
+      bot._validate_replies(
+          [bot.HOLDING_REPLY],
+          "que disponibilidad hay el miercoles por la manana",
+          {"greeted": True, "history": ["x"]}) == [])
+check("validador holding desconocido real pasa",
+      len(bot._validate_replies(
+          [bot.HOLDING_REPLY], "hacen trasplante de cejas",
+          {"greeted": True, "history": ["x"]})) == 1)
+# Prompt completo familia
+_p = bot._claude_system_prompt({}, "hola")
+# Periodo abierto: pregunta franja una vez, luego opciones dentro
+st = {"greeted": True, "history": ["x"]}
+r, st = gen("¿Qué disponibilidad hay de aquí al miércoles?", st)
+check("periodo abierto pregunta franja una vez",
+      "mañanas o por las tardes" in _join(r)
+      and st.get("booking_period", {}).get("end") == "2026-12-30")
+r, st = gen("Por la mañana", st)
+check("periodo abierto opciones reales dentro del periodo",
+      st.get("booking_slots")
+      and 3 <= len(st["booking_slots"]) <= 4
+      and all(s["date"] <= "2026-12-30" and s["time"] < "14:00"
+              for s in st["booking_slots"])
+      and "doctor" not in _join(r))
+# Dependiendo del día / antes de Reyes sigue directo (sin repreguntar)
+r, st = gen("Dependiendo del día, ¿tenéis citas antes de Reyes?",
+            {"greeted": True, "history": ["x"],
+             "topic": "reserva", "stage": "part", "part_asked": True})
+check("dependiendo antes de Reyes directo sin repreguntar",
+      "tengo hueco" in _join(r)
+      and "mañanas o por las tardes" not in _join(r))
+check("prompt disponibilidad real contexto completo",
+      "DISPONIBILIDAD REAL, CONTEXTO COMPLETO" in _p
+      and "chequea en Docfav ANTES" in _p
+      and "diaponibislidae" in _p)
+
+
 sys.exit(1 if fails else 0)

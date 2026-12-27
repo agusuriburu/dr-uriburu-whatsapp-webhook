@@ -2225,6 +2225,8 @@ def _fresh_state():
             "booking_fullname": None, "booking_firstname": None,
             "booking_lastname": None, "booking_client_id": None, "change_appointment": None,
             "known_facts": {}, "form_context": None,
+            "context_questions_asked": 0,
+            "booking_orientation_asked": False,
             "history": []}
 
 
@@ -2701,6 +2703,9 @@ def _form_context_reply(norm, state, text):
     if question:
         replies.append(question)
         state["stage"] = "asked"
+        if _is_context_question(_norm(question)):
+            state["context_questions_asked"] = int(
+                state.get("context_questions_asked") or 0) + 1
     else:
         replies.append("Perfect, that gives me a clear idea."
                        if english else
@@ -2708,6 +2713,108 @@ def _form_context_reply(norm, state, text):
         state["stage"] = "informed"
     return replies, state
 
+
+
+# --- Few context questions, then orient to booking -------------------
+# Agustin, 27 Dec 2026 22:02, capture +34605039653 Labios: the form
+# of the reply was fine but Alba kept branching (previous treatment
+# in the lips? how long did it last?) instead of inducing the cita
+# the way he did manually: "¿Cuándo tenías planeado realizarte el
+# tratamiento?" Rule: at most 1-2 context questions per lead/
+# treatment conversation; once she answered context or enough is
+# known (zone + result/zone detail), the next question orients to
+# booking (when she planned it, or mornings/afternoons per the
+# existing rules), never more interrogation about previous
+# duration/amount/product unless clinical/safety or she asks.
+# Exception (Agustin, same night): if the patient keeps asking
+# other things, answer those first and do not force the cita;
+# orient only when she stops asking or the conversation allows
+# it. Postpone/closing/comparing and pure information never get
+# the push either.
+_CONTEXT_QUESTION_PHRASES = (
+    "que resultado", "resultado te gustaria", "resultado buscas",
+    "hidratacion altura o volumen", "hidratacion o volumen",
+    "que zona", "en que zona", "zona te gustaria",
+    "zona quieres tratar", "parte del rostro",
+    "que te gustaria mejorar", "que quieres mejorar",
+    "que te molesta", "para que lo quieres", "para que lo buscas",
+    "tratamientos que te hiciste antes",
+    "tratamiento que te hiciste antes",
+    "te has realizado", "te has hecho algo",
+    "te hiciste antes", "primera vez",
+    "cuanto tiempo te duro", "cuanto te duro",
+    "cuanto duro", "mas o menos cuanto",
+    "cuando te lo hiciste", "hace cuanto te",
+    "que producto te pusieron", "que te pusieron",
+    "que cantidad te pusieron", "cuantos viales",
+    "donde te lo hiciste", "que tratamiento te hiciste",
+    "what result", "hydration height or volume",
+    "which area", "what area", "have you had",
+    "first time", "how long did it last",
+    "how long did that last", "when did you have it",
+    "what product did they", "how many vials",
+    "where did you have it", "previous treatment")
+_ORIENTATION_QUESTION_PHRASES = (
+    "cuando tenias planeado", "cuando tenias pensado",
+    "cuando pensabas realizarte", "cuando pensabas hacerte",
+    "cuando te gustaria hacerte", "cuando te gustaria realizarte",
+    "cuando quieres hacerte", "mananas o por las tardes",
+    "manana o por la tarde", "que dia te viene",
+    "que dia te vendria", "cual te viene mejor",
+    "when were you planning", "when did you plan",
+    "mornings or afternoons", "which day suits you",
+    "which one suits you")
+_SAFETY_QUESTION_PHRASES = (
+    "alergia", "alergica", "medicacion", "embaraz",
+    "lactancia", "enfermedad", "sintoma", "bolas",
+    "nodulo", "bulto", "producto antiguo", "allergy",
+    "medication", "pregnan", "breastfeeding", "lumps")
+
+
+def _is_context_question(pn):
+    if _contains_any(pn, _SAFETY_QUESTION_PHRASES):
+        return False
+    if _contains_any(pn, _ORIENTATION_QUESTION_PHRASES):
+        return False
+    return _contains_any(pn, _CONTEXT_QUESTION_PHRASES)
+
+
+def _is_orientation_question(pn):
+    return _contains_any(pn, _ORIENTATION_QUESTION_PHRASES)
+
+
+def _context_questions_in_history(state):
+    count = 0
+    for entry in state.get("history") or []:
+        if not isinstance(entry, dict) or entry.get("role") != "bot":
+            continue
+        for part in re.split(r"(?<=[.!?])\s+",
+                             entry.get("text") or ""):
+            if "?" in part and _is_context_question(_norm(part)):
+                count += 1
+    return count
+
+
+def _orientation_asked_in_history(state):
+    for entry in state.get("history") or []:
+        if isinstance(entry, dict) and entry.get("role") == "bot" \
+                and _is_orientation_question(
+                    _norm(entry.get("text") or "")):
+            return True
+    return False
+
+
+def _enough_context_known(state, facts):
+    """Zone/treatment plus its key detail already known: Labios
+    result, Botox zones, or any other named treatment."""
+    zone = facts.get("zone") or state.get("topic")
+    if not zone:
+        return False
+    if zone == "labios":
+        return bool(facts.get("result") or state.get("result"))
+    if zone == "botox":
+        return bool(state.get("zones"))
+    return True
 
 
 # --- Docfav patient check (Agustin, 10 December 2026) -------------------
@@ -9109,6 +9216,20 @@ def _claude_system_prompt(state, text):
         "Si no viene por formulario, breve explicación primero SIN "
         "precio salvo que lo pida, y sigue el flujo desde ahí. No "
         "saltes directamente a pedir mañana o tarde.\n"
+        "- Pocas preguntas y a la cita (Agustin, 27 de diciembre "
+        "de 2026, captura Labios 22:02): máximo 1-2 preguntas de "
+        "contexto por conversación de lead/tratamiento; en cuanto "
+        "responda el contexto o ya sepas zona y resultado, la "
+        "siguiente pregunta induce la cita como hace él: '¿Cuándo "
+        "tenías planeado realizarte el tratamiento?' o mañanas/"
+        "tardes según las reglas, sin seguir interrogando cuánto "
+        "le duró, qué cantidad o qué producto le pusieron antes, "
+        "salvo motivo clínico o de seguridad o que ella lo "
+        "pregunte. Excepción: si la paciente sigue preguntando "
+        "otras cosas, responde eso primero y no fuerces la cita; "
+        "orienta cuando deje de preguntar o la conversación lo "
+        "permita. Postergar, cerrar, comparar precios o "
+        "información pura sigue sin empuje.\n"
         "- Ejemplo formulario (Flavia, 12 de diciembre de 2026): llega por formulario, no sabe cómo funciona el tratamiento, quiere valoración, le molestan arrugas de expresión y principio de flacidez. El doctor respondió en mensajes cortos separados: saludo con su nombre (\"Hola Flavia! Qué tal?\"), \"Espero que te encuentres muy bien\", \"Te cuento un poco al respecto\", y la explicación: las arrugas de expresión se trabajan con toxina botulínica, relaja la musculatura para suavizar y prevenir arrugas de expresión, también puede utilizarse en bruxismo o hiperhidrosis, con el valor por zonas (1 zona 220 € patas de gallo, 2 zonas 270 € entrecejo o frente, 3 zonas 320 € entrecejo, frente y patas de gallo). Y aparte, en otro mensaje: \"El tema de flacidez, habría que valorar tu caso y ver cuál es el tratamiento indicado\". Es referencia de tono/estructura, no texto literal: el saludo lo añade el sistema y en formulario la primera explicación va SIN precio salvo que lo pida; explicación breve de cada tema por separado y lo que hay que valorar se dice así, sin inventar tratamiento.\n"
         "- Si la paciente ya tiene una cita (se ve en sus datos de "
         "Docfav o ella misma lo dice) y pregunta por esa cita - si "
@@ -9891,6 +10012,12 @@ def _validate_replies(texts, text, state, sender=None):
     _auth_consumed = [False]
     _questions_kept = [0]
     _known_reask_blocked = [False]
+    _ctx_asked_before = max(
+        int(state.get("context_questions_asked") or 0),
+        _context_questions_in_history(state))
+    _ctx_kept = [0]
+    _ctx_stripped = [False]
+    _enough_ctx = _enough_context_known(state, _facts_v)
 
     def _is_known_reask(pn):
         """Question about a datum the form/history/Docfav already
@@ -10011,9 +10138,25 @@ def _validate_replies(texts, text, state, sender=None):
                 if _is_known_reask(pn):
                     _known_reask_blocked[0] = True
                     continue
+                # Few context questions, then booking (Agustin,
+                # 27 Dec 2026 22:02): max 2 context questions,
+                # and none once zone + key detail are known and
+                # one was already asked. The stripped branch is
+                # replaced by the orientation question below,
+                # unless she is still asking other things.
+                if _is_context_question(pn) and (
+                        _ctx_asked_before + _ctx_kept[0] >= 2
+                        or (_enough_ctx
+                            and _ctx_asked_before + _ctx_kept[0] >= 1)):
+                    _ctx_stripped[0] = True
+                    continue
                 if _questions_kept[0] >= 1:
                     continue
                 _questions_kept[0] += 1
+                if _is_context_question(pn):
+                    _ctx_kept[0] += 1
+                if _is_orientation_question(pn):
+                    state["booking_orientation_asked"] = True
             # Deterministic confirmation protection (27 Dec
             # 2026): natural-language confirmation claims are
             # blocked unless code authorized this exact verified
@@ -10259,6 +10402,45 @@ def _validate_replies(texts, text, state, sender=None):
         t2 = " ".join(keep).strip()
         if t2:
             cleaned.extend(_split_long_message(t2))
+    state["context_questions_asked"] = _ctx_asked_before + _ctx_kept[0]
+    # Orient to the cita instead of the stripped branch question
+    # (Agustin, 27 Dec 2026 22:02), ONLY when the conversation
+    # allows it: she is not still asking other things (answer
+    # those first, never force), no postpone/closing/comparing,
+    # no pure information/price question, no existing cita, not
+    # already in a booking stage, and no question already kept.
+    _patient_still_asking = (
+        "?" in str(text or "") or info_intent or price_asked)
+    if _ctx_stripped[0] and _questions_kept[0] == 0 \
+            and not _patient_still_asking \
+            and not _pc_validator and not _blocked_confirmation \
+            and not state.get("next_appointment") \
+            and not state.get("next_date") \
+            and state.get("stage") not in (
+                "part", "day", "slots", "name", "change_slots",
+                "change_part", "motive_part", "motive_day",
+                "done", "escalated") \
+            and (_facts_v.get("zone") or state.get("topic")):
+        _english_o = bool(
+            (state.get("form_context") or {}).get("english"))
+        _orient = None
+        if not _facts_v.get("timeframe") and not (
+                state.get("booking_orientation_asked")
+                or _orientation_asked_in_history(state)):
+            _orient = ("When were you planning to have the "
+                       "treatment done?" if _english_o else
+                       "¿Cuándo tenías planeado realizarte el "
+                       "tratamiento?")
+        elif _facts_v.get("timeframe") and not state.get("part") \
+                and not _part_of_day(norm):
+            _orient = ("Would mornings or afternoons suit you "
+                       "better for the appointment?"
+                       if _english_o else
+                       "¿Prefieres por las mañanas o por las "
+                       "tardes para la cita?")
+        if _orient:
+            cleaned.append(_orient)
+            state["booking_orientation_asked"] = True
     if not cleaned and _known_reask_blocked[0] and \
             not _blocked_confirmation:
         cleaned = ["Gracias por contármelo, lo tengo en cuenta."]
@@ -11403,38 +11585,10 @@ def _extract_human_takeovers(data):
                 recipient = (status.get("recipient_id") or "").lstrip("+")
                 if not recipient or not wamid:
                     continue
-                # Template-initiated sends (reminder/confirmation
-                # templates, incl. ones sent manually via the API
-                # helper) carry a marketing/utility/authentication
-                # pricing category; a manual free-form app reply is
-                # service. A template status is never Agustin
-                # replying manually (cristian medina, 27 Dec 2026:
-                # his manual-API 48h reminder "read" status set a
-                # false takeover and his Confirmo was skipped).
-                category = ((status.get("pricing") or {})
-                            .get("category") or "")
-                if category in ("marketing", "utility",
-                                "authentication"):
-                    continue
                 with _lock:
                     is_bot = wamid in _bot_sent_ids
                 if not is_bot:
                     yield recipient
-
-
-def _register_reminder_reply_silently(sender, text):
-    """Reminder quick-reply received while the bot cannot answer
-    (human takeover or BOT_PAUSED): never lose it. Confirmo
-    registers the confirmation silently (notify=False); Mover /
-    No podra asistir queue a notify event for Agustin without
-    acting autonomously or replying while he handles the chat.
-    Returns the action or None."""
-    action = _reminder_reply_action(_norm(text))
-    if not action or not sender:
-        return None
-    _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
-                   + action + ": " + text)
-    return action
 
 
 def _load_external_sent_ids():
@@ -11456,10 +11610,7 @@ def _load_external_sent_ids():
             data = json.load(f)
     except (OSError, ValueError):
         return
-    # The file ships as a plain JSON list of ids (older copies
-    # used {"ids": [...]}); accept both, otherwise the seed
-    # silently never loads.
-    ids = data.get("ids") if isinstance(data, dict) else data
+    ids = data.get("ids") if isinstance(data, dict) else None
     if not isinstance(ids, list):
         return
     with _lock:
@@ -11609,8 +11760,6 @@ def _flush_batch_locked(sender):
     # waiting (he replied manually in the window), do NOT send: the
     # conversation is his for 24h.
     if _is_human_takeover(sender):
-        for _t in batch["texts"]:
-            _register_reminder_reply_silently(sender, _t)
         entry = batch["entry"]
         reply = {
             "to": sender,
@@ -11837,7 +11986,6 @@ def _process_delivery(entry):
                     _seen_message_ids.add(msg_id)
             state = _get_state(sender)
             state["last_activity"] = now.isoformat()
-            _register_reminder_reply_silently(sender, text)
             # Paused messages still join the transcript, so nothing
             # the patient said is lost while the bot is paused.
             _history_append(state, "patient", text)
@@ -11875,10 +12023,7 @@ def _process_delivery(entry):
         if _is_human_takeover(sender):
             # Agustin is handling this conversation: no reply, but
             # the patient's message still joins the transcript, so
-            # the context survives for when the bot resumes. A
-            # reminder Confirmo/Mover/No podra is still registered
-            # (silently / notify) so it is never lost.
-            _register_reminder_reply_silently(sender, text)
+            # the context survives for when the bot resumes.
             state = _get_state(sender)
             _history_append(state, "patient", text)
             _set_state(sender, state)

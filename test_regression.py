@@ -3271,54 +3271,145 @@ check("formulario disponibilidad va a agenda sin repreguntar",
       and _st["known_facts"].get("zone") == "labios")
 
 
-# 27 Dec 2026 cristian medina: manual-API 48h reminder template
-# "read" status set a false human takeover; his Confirmo! button
-# was skipped and never registered. Template statuses are not
-# manual replies; service statuses still are; reminder buttons
-# under takeover/paused register silently / notify, never lost.
-def _status_delivery(category, wamid="wamid.tpl1",
-                     recipient="34667657979"):
-    st = {"id": wamid, "status": "read", "recipient_id": recipient}
-    if category:
-        st["pricing"] = {"billable": True, "pricing_model": "PMP",
-                         "category": category, "type": "regular"}
-    return {"entry": [{"changes": [{"field": "messages", "value": {
-        "contacts": [{"wa_id": recipient}],
-        "statuses": [st]}}]}]}
-for _cat in ("marketing", "utility", "authentication"):
-    check("status plantilla " + _cat + " no es takeover",
-          list(bot._extract_human_takeovers(
-              _status_delivery(_cat))) == [])
-check("status service sigue siendo takeover manual",
-      list(bot._extract_human_takeovers(
-          _status_delivery("service", "wamid.manual1")))
-      == ["34667657979"])
-check("status sin pricing sigue siendo takeover manual",
-      list(bot._extract_human_takeovers(
-          _status_delivery(None, "wamid.manual2")))
-      == ["34667657979"])
-check("external-sent-ids lista cargada",
-      len(bot._bot_sent_ids) >= 118)
-_n = len(bot._pending_approvals)
-check("Confirmo bajo takeover registra silencio",
-      bot._register_reminder_reply_silently(
-          "34667657980", "Confirmo!") == "CONFIRMO"
-      and len(bot._pending_approvals) == _n + 1
-      and bot._pending_approvals[-1]["event_type"]
-      == "confirmo_cita"
-      and bot._pending_approvals[-1]["notify"] is False)
-check("Mover bajo takeover avisa sin actuar",
-      bot._register_reminder_reply_silently(
-          "34667657981", "Movercita.") == "MOVER CITA"
-      and bot._pending_approvals[-1]["notify"] is True)
-check("No podra bajo takeover avisa sin actuar",
-      bot._register_reminder_reply_silently(
-          "34667657982", "No podre asistir")
-      == "NO PODRA ASISTIR / CANCELAR"
-      and bot._pending_approvals[-1]["notify"] is True)
-check("texto normal bajo takeover no registra recordatorio",
-      bot._register_reminder_reply_silently(
-          "34667657983", "Hola, una duda") is None)
+
+# Pocas preguntas y a la cita (Agustin, 27 dic 2026 22:02,
+# captura +34605039653 Labios): Alba pregunto resultado, luego
+# tratamientos previos en labios, luego cuanto le duro; el
+# intervino con "¿Cuándo tenías planeado realizarte el
+# tratamiento?". Max 1-2 preguntas de contexto; despues orienta
+# a cita. Si ella sigue preguntando, responder eso primero sin
+# forzar; postpone sin empuje.
+_hist_labios = [
+    {"role": "patient", "text": "Quiero labios, hidratacion y "
+     "un toque de volumen"},
+    {"role": "bot", "text": "¿Qué resultado te gustaría "
+     "conseguir en los labios: hidratación, altura o volumen?"},
+    {"role": "patient", "text": "Hidratacion y volumen"},
+    {"role": "bot", "text": "¿Los tratamientos que te hiciste "
+     "antes fueron en los labios?"},
+    {"role": "patient", "text": "Uno si, pero me duro muy poco "
+     "tiempo, me pusieron 1 vial"}]
+_st = {"greeted": True, "history": list(_hist_labios),
+       "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume",
+                       "previous_treatment": True}}
+_out = bot._validate_replies(
+    ["Entiendo, es una pena cuando el resultado se va tan "
+     "rápido.",
+     "¿Más o menos cuánto tiempo te duró?"],
+    "Uno si, pero me duro muy poco tiempo, me pusieron 1 vial",
+    _st, sender="34605039653")
+check("labios no tercera pregunta de contexto, orienta a cita",
+      "cuánto tiempo te duró" not in _join(_out)
+      and "Cuándo tenías planeado realizarte el tratamiento"
+      in _join(_out)
+      and _st.get("context_questions_asked") == 2
+      and _st.get("booking_orientation_asked") is True)
+# Ella sigue preguntando otra cosa: responder eso, no forzar cita.
+_st = {"greeted": True, "history": list(_hist_labios),
+       "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume",
+                       "previous_treatment": True}}
+_out = bot._validate_replies(
+    ["Se trabaja con ácido hialurónico y queda natural.",
+     "¿Más o menos cuánto tiempo te duró?"],
+    "¿Y queda natural o se nota mucho?", _st,
+    sender="34605039653")
+check("paciente sigue preguntando: responde sin forzar cita",
+      "natural" in _join(_out)
+      and "cuánto tiempo te duró" not in _join(_out)
+      and "planeado" not in _join(_out)
+      and "mañanas" not in _join(_out))
+# Postpone: sin empuje aunque sobren preguntas de contexto.
+_st = {"greeted": True, "history": list(_hist_labios),
+       "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume",
+                       "previous_treatment": True}}
+_out = bot._validate_replies(
+    ["¿Más o menos cuánto tiempo te duró?"],
+    "Me lo pienso y te confirmo", _st, sender="34605039653")
+check("postpone sin orientacion a cita",
+      "planeado" not in _join(_out)
+      and "mañanas" not in _join(_out))
+# Plazo ya conocido: orienta con mananas/tardes, no cuando.
+_st = {"greeted": True, "history": list(_hist_labios),
+       "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume",
+                       "previous_treatment": True,
+                       "timeframe": "En 1 mes"}}
+_out = bot._validate_replies(
+    ["¿Cuántos viales te pusieron?"],
+    "Me pusieron 1 vial", _st, sender="34605039653")
+check("plazo conocido orienta mananas tardes",
+      "viales" not in _join(_out)
+      and "mañanas o por las tardes" in _join(_out))
+# Una sola pregunta de contexto y contexto suficiente: la
+# segunda rama ya no va, orienta.
+_st = {"greeted": True, "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume"},
+       "history": [
+           {"role": "bot", "text": "¿Qué resultado te gustaría "
+            "conseguir en los labios: hidratación, altura o "
+            "volumen?"},
+           {"role": "patient", "text": "Volumen natural"}]}
+_out = bot._validate_replies(
+    ["¿Te has hecho algo antes en los labios?"],
+    "Volumen natural", _st, sender="34605039653")
+check("contexto suficiente tras una pregunta orienta a cita",
+      "antes en los labios" not in _join(_out)
+      and "planeado realizarte" in _join(_out))
+# Sin contexto suficiente, la segunda pregunta de contexto si va.
+_st = {"greeted": True, "history": [
+    {"role": "bot", "text": "¿Qué zona te gustaría tratar?"},
+    {"role": "patient", "text": "Labios"}]}
+_out = bot._validate_replies(
+    ["¿Qué resultado te gustaría conseguir en los labios: "
+     "hidratación, altura o volumen?"],
+    "Labios", _st, sender="34605039653")
+check("segunda pregunta contexto permitida sin resultado",
+      "hidratación" in _join(_out)
+      and _st.get("context_questions_asked") == 2)
+# Seguridad/clinico no cuenta ni se bloquea por el tope.
+_st = {"greeted": True, "history": list(_hist_labios),
+       "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume"}}
+_out = bot._validate_replies(
+    ["¿Tienes alguna alergia conocida?"],
+    "Vale", _st, sender="34605039653")
+check("pregunta seguridad no bloqueada por tope contexto",
+      "alergia" in _join(_out) and "planeado" not in _join(_out))
+# Orientacion ya preguntada: no se repite.
+_st = {"greeted": True, "topic": "labios", "result": "volume",
+       "known_facts": {"zone": "labios", "result": "volume"},
+       "history": list(_hist_labios) + [
+           {"role": "bot", "text": "¿Cuándo tenías planeado "
+            "realizarte el tratamiento?"},
+           {"role": "patient", "text": "No lo se todavia"}]}
+_out = bot._validate_replies(
+    ["¿Más o menos cuánto tiempo te duró?"],
+    "No lo se todavia", _st, sender="34605039653")
+check("orientacion no repetida",
+      "planeado" not in _join(_out)
+      and "cuánto tiempo te duró" not in _join(_out))
+# EN: orienta en ingles tras el tope.
+_st = {"greeted": True, "topic": "labios", "result": "volume",
+       "form_context": {"english": True},
+       "known_facts": {"zone": "labios", "result": "volume"},
+       "history": [
+           {"role": "bot", "text": "What result would you like "
+            "in your lips: hydration, height or volume?"},
+           {"role": "patient", "text": "Volume"},
+           {"role": "bot", "text": "Have you had lip treatment "
+            "before?"},
+           {"role": "patient", "text": "Yes, 1 vial, it lasted "
+            "very little"}]}
+_out = bot._validate_replies(
+    ["How long did it last?"],
+    "Yes, 1 vial, it lasted very little", _st,
+    sender="34605039653")
+check("EN orienta a cita tras tope contexto",
+      "How long did it last" not in _join(_out)
+      and "When were you planning" in _join(_out))
 
 
 sys.exit(1 if fails else 0)

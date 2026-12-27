@@ -1892,4 +1892,181 @@ check("prompt familia intencion postergacion",
       "Familia completa de intención" in
       bot._claude_system_prompt({}, "hola"))
 
+
+# Recordatorios automaticos Alba (23 Dec 2026): Docfav no envia,
+# Alba crea tareas persistentes, dedupe cita+fecha, cambio actualiza,
+# cancelacion elimina, pausa no envia, estados por status webhook.
+bot.REMINDERS_FILE = "/tmp/test-reminders.json"
+_os.environ["REMINDER_SEND_DELAY_SECONDS"] = "0"
+bot._reminders.clear()
+_now_r = bot._now()
+def _appt(aid, hours, status="confirmed", phone="34611111111"):
+    start = _now_r + timedelta(hours=hours)
+    return {"id": aid, "client_id": "cli-r", "client_name": "Ana Test",
+            "client_phone": phone, "service_name": "Labios",
+            "status": status,
+            "booked_from": start.astimezone(timezone.utc).isoformat()}
+bot._sync_reminders([_appt("r1", 72)], now=_now_r)
+check("recordatorios 48h y 24h creados",
+      bot._reminders["r1:24"]["status"] == "pendiente"
+      and bot._reminders["r1:48"]["status"] == "pendiente"
+      and bot._parse_utc(bot._reminders["r1:48"]["send_at"])
+      == bot._parse_utc(bot._reminders["r1:48"]["booked_from"])
+      - timedelta(hours=48)
+      and bot._parse_utc(bot._reminders["r1:24"]["send_at"])
+      == bot._parse_utc(bot._reminders["r1:24"]["booked_from"])
+      - timedelta(hours=24)
+      and bot._reminders["r1:24"]["template"] == "recordatorio_24hs"
+      and bot._reminders["r1:48"]["template"] == "recordatorio")
+check("recordatorio hora Europe/Madrid",
+      bot._reminders["r1:24"]["when_es"] == bot._reminder_when_es(
+          bot._parse_utc(bot._reminders["r1:24"]["booked_from"]))
+      and bot._parse_utc(bot._reminders["r1:24"]["booked_from"])
+      .astimezone(bot.MADRID_TZ).strftime("%H:%M")
+      in bot._reminders["r1:24"]["when_es"])
+bot._sync_reminders([_appt("r1", 72)], now=_now_r)
+check("recordatorio dedupe cita+fecha",
+      len(bot._reminders) == 2)
+# Persistencia: guardar y recargar (reinicio)
+bot._save_reminders(); bot._reminders.clear(); bot._load_reminders()
+check("recordatorio persiste tras reinicio",
+      bot._reminders.get("r1:24", {}).get("status") == "pendiente"
+      and bot._reminders.get("r1:48", {}).get("status") == "pendiente")
+# Cambio de fecha actualiza ambas tareas
+bot._sync_reminders([_appt("r1", 96)], now=_now_r)
+check("recordatorio cambio actualiza fecha",
+      bot._reminders["r1:48"]["status"] == "pendiente"
+      and bot._reminders["r1:24"]["status"] == "pendiente"
+      and bot._parse_utc(bot._reminders["r1:24"]["booked_from"])
+      > _now_r + timedelta(hours=90))
+# Cancelacion elimina los pendientes; lectura fallida no toca nada
+bot._sync_reminders([_appt("r1", 96, status="cancelled")], now=_now_r)
+check("recordatorio cancelado con la cita",
+      bot._reminders["r1:48"]["status"] == "cancelado"
+      and bot._reminders["r1:24"]["status"] == "cancelado")
+bot._sync_reminders([_appt("r2", 47)], now=_now_r)
+bot._register_reminder_appointment(_appt("r4", 47.5, phone="34633333333"))
+bot._sync_reminders(None, now=_now_r)
+check("recordatorio Docfav caido no cancela",
+      bot._reminders["r2:48"]["status"] == "pendiente")
+# Pausa: vencido dentro de gracia pero no se envia
+_sent_tpl = []
+_lock_held = []
+def _tpl_ok(to, t, lang, params):
+    _sent_tpl.append((to, t, lang, params))
+    _lock_held.append(bot._send_lock.locked())
+    return True, "wamid.rem%d" % len(_sent_tpl)
+bot._send_whatsapp_template = _tpl_ok
+_os.environ["BOT_PAUSED"] = "1"
+check("recordatorio pausa no envia",
+      bot._send_due_reminders(now=_now_r) == 0 and not _sent_tpl
+      and bot._reminders["r2:48"]["status"] == "pendiente")
+# Sin pausa: secuencial por send_at, plantilla oficial (fuera de
+# ventana 24h), bajo el mismo lock que las conversaciones
+_os.environ.pop("BOT_PAUSED", None)
+check("recordatorio 48h secuencial plantilla y lock",
+      bot._send_due_reminders(now=_now_r) == 2
+      and [t[0] for t in _sent_tpl]
+      == ["34611111111", "34633333333"]
+      and {t[1] for t in _sent_tpl} == {"recordatorio"}
+      and all(t[2] == "es" and t[3][0] == "Ana"
+              and len(t[3]) == 2
+              and " a las " in t[3][1] for t in _sent_tpl)
+      and all(_lock_held)
+      and bot._reminders["r2:48"]["status"] == "enviado"
+      and bot._reminders["r2:24"]["status"] == "pendiente")
+check("recordatorio 24h plantilla distinta",
+      bot._send_due_reminders(now=_now_r + timedelta(hours=25)) == 2
+      and {t[1] for t in _sent_tpl[2:]} == {"recordatorio_24hs"}
+      and bot._reminders["r2:24"]["status"] == "enviado")
+# recordatorio_24hs: 4 parametros en orden nombre, fecha, hora,
+# direccion de la clinica (Agustin, 27 dic 2026); fecha sin hora
+_r2_local = bot._parse_utc(
+    bot._reminders["r2:24"]["booked_from"]).astimezone(bot.MADRID_TZ)
+check("recordatorio 24h parametros nombre fecha hora direccion",
+      [t for t in _sent_tpl[2:] if t[0] == "34611111111"][0][3]
+      == ["Ana",
+          bot._format_fecha_larga(
+              _r2_local.date().isoformat(),
+              _r2_local.strftime("%H:%M")).rsplit(" a las ", 1)[0],
+          _r2_local.strftime("%H:%M"),
+          "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona"]
+      and all(len(t[3]) == 4 and t[3][0] == "Ana"
+              and " a las " not in t[3][1]
+              and len(t[3][2]) == 5 and t[3][2][2] == ":"
+              and t[3][3] == "Carrer de Saragossa 58, Bajos 3, "
+                              "08006 Barcelona"
+              for t in _sent_tpl[2:]))
+check("recordatorio no reenvia",
+      bot._send_due_reminders(now=_now_r + timedelta(hours=25)) == 0
+      and len(_sent_tpl) == 4)
+# Status webhook: entregado
+bot._update_reminder_statuses({"entry": [{"changes": [{"value": {
+    "statuses": [{"id": "wamid.rem1", "status": "delivered",
+                  "recipient_id": "34611111111"}]}}]}]})
+check("recordatorio entregado por status",
+      bot._reminders["r2:48"]["status"] == "entregado")
+# Confirmo registra sin responder
+check("recordatorio Confirmo registra",
+      bot._mark_reminder_confirmed("34611111111") is True
+      and bot._reminders["r2:48"]["confirmed_by_patient"] is True)
+# Cita dentro de la ventana: 48h nace expirado, 24h pendiente;
+# fallo de envio queda fallido
+bot._register_reminder_appointment(_appt("r3", 23, phone="34622222222"))
+bot._send_whatsapp_template = lambda to, t, lang, params: (
+    False, "HTTP 400")
+bot._send_due_reminders(now=_now_r)
+check("recordatorio tardio expirado y fallido registrado",
+      bot._reminders["r3:48"]["status"] == "expirado"
+      and bot._reminders["r3:24"]["status"] == "fallido")
+# Atrasados: vencido hace mas de la gracia (6h) nunca se envia
+bot._send_whatsapp_template = _tpl_ok
+bot._register_reminder_appointment(_appt("r5", 72, phone="34644444444"))
+_n = len(_sent_tpl)
+bot._send_due_reminders(now=_now_r + timedelta(hours=31))
+check("recordatorio atrasado expirado no enviado",
+      bot._reminders["r5:48"]["status"] == "expirado"
+      and "expirado" in (bot._reminders["r5:48"]["error"] or "")
+      and bot._reminders["r5:24"]["status"] == "pendiente"
+      and len(_sent_tpl) == _n)
+# Cita ya pasada: ambos expirados, nada sale
+bot._register_reminder_appointment(_appt("r6", 72, phone="34655555555"))
+bot._send_due_reminders(now=_now_r + timedelta(hours=80))
+check("recordatorio cita pasada expirado",
+      bot._reminders["r6:48"]["status"] == "expirado"
+      and bot._reminders["r6:24"]["status"] == "expirado"
+      and len(_sent_tpl) == _n)
+# Pausa larga y reactivacion: el 48h expira en pausa, al reactivar
+# solo sale el 24h vigente, sin rafaga de atrasados
+bot._register_reminder_appointment(_appt("r7", 72, phone="34666666666"))
+_os.environ["BOT_PAUSED"] = "1"
+bot._send_due_reminders(now=_now_r + timedelta(hours=50))
+check("recordatorio expira en pausa sin enviar",
+      bot._reminders["r7:48"]["status"] == "expirado"
+      and bot._reminders["r7:24"]["status"] == "pendiente"
+      and len(_sent_tpl) == _n)
+_os.environ.pop("BOT_PAUSED", None)
+check("reactivacion solo envia recordatorio vigente",
+      bot._send_due_reminders(now=_now_r + timedelta(hours=50)) == 1
+      and _sent_tpl[-1][0] == "34666666666"
+      and _sent_tpl[-1][1] == "recordatorio_24hs"
+      and len(_sent_tpl[-1][3]) == 4
+      and _sent_tpl[-1][3][3]
+      == "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona")
+# Registro inmediato al confirmar (sin reconciliar otras citas) y
+# cancelacion inmediata de sus pendientes
+bot._register_reminder_appointment(_appt("r8", 72,
+                                         phone="34677777777"))
+check("recordatorio creado al confirmar sin tocar otros",
+      bot._reminders["r8:48"]["status"] == "pendiente"
+      and bot._reminders["r8:24"]["status"] == "pendiente"
+      and bot._reminders["r7:24"]["status"] == "enviado")
+bot._cancel_reminders_for("r8")
+check("recordatorio cancelado al cancelar cita",
+      bot._reminders["r8:48"]["status"] == "cancelado"
+      and bot._reminders["r8:24"]["status"] == "cancelado")
+bot._reminders.clear(); bot._save_reminders()
+
+
+
 sys.exit(1 if fails else 0)

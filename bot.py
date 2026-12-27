@@ -3094,6 +3094,11 @@ def _book_appointment(state, sender):
     if not free:
         own_id = state.get("booking_client_id") or state.get("client_id")
         if own_id and _docfav_verify_appointment(own_id, start_iso):
+            _register_reminder_appointment(
+                _docfav_find_appointment(own_id, start_iso),
+                phone=sender,
+                name=state.get("patient_name")
+                or state.get("booking_firstname"))
             name = (state.get("patient_name")
                     or state.get("booking_firstname")
                     or (state.get("booking_fullname") or "").split(" ")[0])
@@ -3170,6 +3175,10 @@ def _book_appointment(state, sender):
     if existing == "LOOKUP_FAILED":
         return ("failed", _team_booking_reply(state), state)
     if existing:
+        _register_reminder_appointment(
+            existing, phone=sender,
+            name=state.get("patient_name")
+            or state.get("booking_firstname"))
         name = (state.get("patient_name")
                 or state.get("booking_firstname")
                 or (state.get("booking_fullname") or "").split(" ")[0])
@@ -3229,6 +3238,12 @@ def _book_appointment(state, sender):
     name = (state.get("patient_name")
             or state.get("booking_firstname")
             or (state.get("booking_fullname") or "").split(" ")[0])
+    _register_reminder_appointment(
+        {"id": appt_id or (existing.get("id")
+                           if isinstance(existing, dict) else None),
+         "client_id": client_id, "client_name": name,
+         "client_phone": sender, "service_name": service_name,
+         "status": "confirmed", "booked_from": start_iso})
     confirm, state = _register_sena_link(
         state, sender, client_id,
         appt_id or (existing.get("id")
@@ -3558,6 +3573,8 @@ def _event_question_text(event):
 
 def _queue_unknown(sender, text):
     event = _structured_event(sender, text)
+    if event.get("event_type") == "confirmo_cita":
+        _mark_reminder_confirmed(sender)
     question = _event_question_text(event)
     now = _now()
     for rec in _pending_approvals:
@@ -6575,6 +6592,7 @@ def _execute_cancel(state, sender, text, appt):
     if status not in ("cancelled", "gone"):
         return _change_fail(state, sender, text,
                             "cancelación sin verificar en Docfav")
+    _cancel_reminders_for(appt["id"])
     if sender:
         _queue_unknown(
             sender,
@@ -6670,6 +6688,16 @@ def _execute_move(state, sender, text, appt, day, time_str):
         return _change_fail(
             state, sender, text,
             "nueva cita creada pero la anterior sigue activa")
+    _cancel_reminders_for(appt["id"])
+    _register_reminder_appointment(
+        {"id": new_id if 'new_id' in locals() else (
+            existing.get("id") if isinstance(existing, dict)
+            else None),
+         "client_id": client_id,
+         "client_name": state.get("patient_name"),
+         "client_phone": sender,
+         "service_name": appt.get("service"),
+         "status": "confirmed", "booked_from": start_iso})
     if sender:
         _queue_unknown(
             sender,
@@ -8901,6 +8929,548 @@ def _send_whatsapp(to, text):
         attempt += 1
     return ok, result
 
+# --- Automatic reminders (Agustin, 23 Dec 2026) -------------------------
+# Docfav does NOT send automatic reminders in this configuration:
+# Alba owns them. Docfav stays the source of truth for appointments;
+# a periodic scan of confirmed upcoming appointments creates
+# persistent reminder tasks (reminders.json in STATE_DIR, atomic
+# write + fsync, survives restarts/deploys), created immediately
+# when Alba confirms/moves a cita and reconciled by the scan for
+# citas booked directly in Docfav. Timing (Agustin, 23 Dec 2026):
+# TWO reminders, 48h and 24h before, Europe/Madrid, each with its
+# own template. Overdue control: a pending reminder is only sent
+# within REMINDER_GRACE_HOURS (default 6) after its send_at and
+# always before the cita; older than that (long pause/downtime,
+# or a cita booked inside the window) it is marked "expirado"
+# with the reason recorded and NEVER sent late. Sending uses the
+# approved WhatsApp templates (es; 48h recordatorio: {{1}} first
+# name, {{2}} date-time; 24h recordatorio_24hs, Agustin 27 Dec
+# 2026: {{1}} patient name, {{2}} cita date, {{3}} cita time,
+# {{4}} clinic address) so it works
+# outside the 24h window, through the same global send lock as
+# conversations (one conversation at a time, no parallel sends),
+# and NEVER while BOT_PAUSED=1. Dedupe is per appointment + date:
+# rescanning never duplicates; a moved appointment updates its
+# pending reminder (a new date after a sent reminder creates a new
+# pending one); a cancelled/gone appointment cancels its pending
+# reminder. States: pendiente -> enviado -> entregado (Meta status
+# webhooks), or fallido. Replies: Confirmo registers confirmation,
+# Mover / No podré asistir enter the autonomous change/cancel flow
+# (see _reminder_reply_action). No new paid service: template
+# messages are billed by Meta per conversation as before.
+REMINDERS_FILE = os.path.join(STATE_DIR, "reminders.json")
+_reminders = {}
+_reminders_lock = threading.Lock()
+_reminders_thread_started = False
+
+
+def _reminders_hours_before():
+    try:
+        return max(0.0, float(_env("REMINDERS_HOURS_BEFORE") or 24))
+    except ValueError:
+        return 24.0
+
+
+def _save_reminders():
+    with _reminders_lock:
+        snapshot = copy.deepcopy(_reminders)
+    tmp = "%s.%d.tmp" % (REMINDERS_FILE, threading.get_ident())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(snapshot, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, REMINDERS_FILE)
+    except OSError:
+        pass
+
+
+def _load_reminders():
+    try:
+        with open(REMINDERS_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    with _reminders_lock:
+        _reminders.clear()
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            if ":" not in k:
+                v = dict(v, kind="24")
+                k = k + ":24"
+            _reminders[k] = v
+    # Reminder wamids are bot-sent: their status webhooks must never
+    # look like a manual human takeover after a restart.
+    with _lock:
+        for task in _reminders.values():
+            if task.get("message_id"):
+                _bot_sent_ids.add(task["message_id"])
+
+
+def _docfav_client_contact(client_id):
+    """(phone, first_name) for a Docfav client, or (None, None)."""
+    if not client_id:
+        return None, None
+    data = _docfav_get("/backofficeclinics/{clinic}/clients/%s"
+                       % client_id)
+    client = (data or {}).get("data") or {}
+    if isinstance(client, dict) and isinstance(
+            client.get("client"), dict):
+        client = client["client"]
+    phone = re.sub(r"\D", "", str(client.get("phone") or ""))
+    if phone and len(phone) == 9:
+        phone = "34" + phone
+    name = (client.get("firstname") or "").strip() or None
+    return (phone or None), name
+
+
+def _reminder_when_es(start_utc):
+    local = start_utc.astimezone(MADRID_TZ)
+    return _format_fecha_larga(local.date().isoformat(),
+                               local.strftime("%H:%M"))
+
+
+CLINIC_ADDRESS = "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona"
+
+
+def _reminder_template_params(task):
+    """Body params per template (Agustin, 27 Dec 2026).
+
+    48h recordatorio: [nombre, fecha-hora]. 24h recordatorio_24hs:
+    [nombre, fecha, hora, direccion de la clinica], in that order.
+    Fecha/hora derive from booked_from in Europe/Madrid so tasks
+    persisted before this change also send correctly."""
+    name = task.get("first_name") or ""
+    if (task.get("kind") or "24") != "24":
+        return [name, task["when_es"]]
+    start = _parse_utc(task.get("booked_from") or "")
+    if start is None:
+        return [name, task["when_es"], "", CLINIC_ADDRESS]
+    local = start.astimezone(MADRID_TZ)
+    fecha = _format_fecha_larga(
+        local.date().isoformat(),
+        local.strftime("%H:%M")).rsplit(" a las ", 1)[0]
+    return [name, fecha, local.strftime("%H:%M"), CLINIC_ADDRESS]
+
+
+def _reminder_kinds():
+    """Two reminders per cita (Agustin, 23 Dec 2026): 48h and 24h
+    before, each with its own WhatsApp template. Template names are
+    configurable; the second template still needs Meta approval
+    before it can send outside the 24h window."""
+    return (("48", 48.0, _env("REMINDER_TEMPLATE_48")
+             or "recordatorio"),
+            ("24", 24.0, _env("REMINDER_TEMPLATE_24")
+             or "recordatorio_24hs"))
+
+
+def _reminder_grace_hours():
+    try:
+        return max(0.0, float(_env("REMINDER_GRACE_HOURS") or 6))
+    except ValueError:
+        return 6.0
+
+
+def _expire_overdue_reminders(now=None):
+    """Mark stale pending reminders "expirado", never send them.
+
+    Conservative criterion: send only within the grace window
+    (default 6h) after send_at and before the cita starts. A
+    reminder missed by more than that (bot paused, service down,
+    reactivation after days) or whose cita already passed is
+    expired with the reason recorded, so reactivating Alba can
+    never fire a burst of incorrect late reminders."""
+    now = now or _now()
+    deadline = now - timedelta(hours=_reminder_grace_hours())
+    changed = 0
+    with _reminders_lock:
+        for key, task in list(_reminders.items()):
+            if task.get("status") != "pendiente":
+                continue
+            start = _parse_utc(task.get("booked_from") or "")
+            send_at = _parse_utc(task.get("send_at") or "")
+            if start is not None and start <= now:
+                reason = "expirado: la cita ya pasó"
+            elif send_at is not None and send_at < deadline:
+                reason = ("expirado: venció hace más de %gh sin "
+                          "enviarse" % _reminder_grace_hours())
+            else:
+                continue
+            _reminders[key] = dict(
+                task, status="expirado", error=reason,
+                expired_at=_now_iso(), updated_at=_now_iso())
+            changed += 1
+    if changed:
+        _save_reminders()
+    return changed
+
+
+def _cancel_reminders_for(appointment_id):
+    """Cancel pending reminders of one cita (cancel/move verified
+    in Docfav). Sent/delivered history is kept."""
+    if not appointment_id:
+        return 0
+    changed = 0
+    with _reminders_lock:
+        for key, task in list(_reminders.items()):
+            if task.get("appointment_id") == appointment_id and \
+                    task.get("status") == "pendiente":
+                _reminders[key] = dict(
+                    task, status="cancelado", updated_at=_now_iso())
+                changed += 1
+    if changed:
+        _save_reminders()
+    return changed
+
+
+def _register_reminder_appointment(appt, phone=None, name=None):
+    """Create/update the 48h+24h tasks for ONE confirmed cita the
+    moment Alba confirms or moves it, without reconciling (and
+    possibly cancelling) other citas. Never breaks the booking:
+    the periodic Docfav scan is the safety net."""
+    try:
+        if not isinstance(appt, dict) or not appt.get("id"):
+            return 0
+        appt = dict(appt)
+        if phone and not appt.get("client_phone"):
+            appt["client_phone"] = phone
+        if name and not appt.get("client_name"):
+            appt["client_name"] = name
+        appt.setdefault("status", "confirmed")
+        return _sync_reminders([appt], reconcile=False)
+    except Exception:
+        return 0
+
+
+def _sync_reminders(appointments, now=None, reconcile=True):
+    """Reconcile reminder tasks with Docfav appointments.
+
+    Two tasks per cita (48h + 24h), dedupe per cita + tipo + fecha.
+    appointments None (Docfav unreadable) changes nothing. A moved
+    cita updates both pending tasks (a new date after a sent one
+    creates a new pending one); cancelled/gone cancels both."""
+    now = now or _now()
+    _expire_overdue_reminders(now)
+    if appointments is None:
+        return 0
+    seen = set()
+    changed = 0
+    for appt in appointments:
+        appt_id = appt.get("id")
+        start = _parse_utc(appt.get("booked_from") or "")
+        if not appt_id or start is None:
+            continue
+        seen.add(appt_id)
+        status = appt.get("status") or "confirmed"
+        date_key = start.astimezone(MADRID_TZ).strftime(
+            "%Y-%m-%d %H:%M")
+        phone = re.sub(r"\D", "", str(
+            appt.get("client_phone") or appt.get("phone") or ""))
+        if phone and len(phone) == 9:
+            phone = "34" + phone
+        name = (appt.get("client_name") or "").strip()
+        first = name.split()[0] if name else None
+        if status not in ("cancelled", "no_show") and start > now \
+                and (not phone or not first):
+            cphone, cname = _docfav_client_contact(
+                appt.get("client_id"))
+            phone = phone or cphone
+            first = first or cname
+        for kind, hours, template in _reminder_kinds():
+            key = "%s:%s" % (appt_id, kind)
+            with _reminders_lock:
+                task = _reminders.get(key)
+            if status in ("cancelled", "no_show") or start <= now:
+                if task and task.get("status") == "pendiente":
+                    with _reminders_lock:
+                        _reminders[key] = dict(
+                            task, status="cancelado",
+                            updated_at=_now_iso())
+                    changed += 1
+                continue
+            if task and task.get("date_key") == date_key and \
+                    task.get("status") in ("pendiente", "enviado",
+                                           "entregado", "fallido",
+                                           "expirado"):
+                continue  # dedupe: cita + tipo + fecha
+            new_task = {
+                "appointment_id": appt_id, "kind": kind,
+                "template": template,
+                "client_id": appt.get("client_id"),
+                "phone": phone, "first_name": first,
+                "service": (appt.get("service_name") or "").strip(),
+                "booked_from": appt.get("booked_from"),
+                "date_key": date_key,
+                "when_es": _reminder_when_es(start),
+                "send_at": (start - timedelta(hours=hours)).isoformat(),
+                # Booked inside the window (or first seen too
+                # late): recorded as expirado, never sent late.
+                "status": ("expirado" if start - timedelta(
+                    hours=hours) < now - timedelta(
+                        hours=_reminder_grace_hours())
+                    else "pendiente"),
+                "message_id": None, "attempts": 0, "error": None,
+                "confirmed_by_patient": False,
+                "updated_at": _now_iso(),
+            }
+            with _reminders_lock:
+                _reminders[key] = new_task
+            changed += 1
+    horizon = now + timedelta(days=5)
+    if not reconcile:
+        if changed:
+            _save_reminders()
+        return changed
+    with _reminders_lock:
+        for key, task in list(_reminders.items()):
+            if task.get("status") != "pendiente":
+                continue
+            if task.get("appointment_id") in seen:
+                continue
+            start = _parse_utc(task.get("booked_from") or "")
+            if start is not None and now < start <= horizon:
+                _reminders[key] = dict(
+                    task, status="cancelado", updated_at=_now_iso())
+                changed += 1
+    if changed:
+        _save_reminders()
+    return changed
+
+
+def _docfav_upcoming_appointments(now=None):
+    """Confirmed upcoming appointments in the reminder horizon,
+    or None when Docfav could not be read."""
+    if not _env("DOCFAV_API_KEY"):
+        return None
+    now = now or _now()
+    days = 6
+    today = now.astimezone(MADRID_TZ).date()
+    out = []
+    for offset in range(days):
+        appts = _docfav_appointments_on(today + timedelta(days=offset))
+        if appts is None:
+            return None
+        out.extend(appts)
+    return out
+
+
+def _send_whatsapp_template_once(to, template, lang, params):
+    """One Meta template send attempt. (ok, id_or_error, transient)."""
+    if _env("DRY_RUN") == "1":
+        return True, None, False
+    token = _env("WHATSAPP_TOKEN")
+    phone_id = _env("WHATSAPP_PHONE_NUMBER_ID")
+    if not token or not phone_id:
+        return False, "missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID", False
+    body = json.dumps({
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to, "type": "template",
+        "template": {"name": template,
+                     "language": {"code": lang},
+                     "components": [{
+                         "type": "body",
+                         "parameters": [{"type": "text", "text": p}
+                                        for p in params]}]},
+    }).encode()
+    req = urllib.request.Request(
+        "%s/%s/messages" % (GRAPH_BASE, phone_id), data=body,
+        method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+        messages = data.get("messages") or []
+        if messages and messages[0].get("id"):
+            with _lock:
+                _bot_sent_ids.add(messages[0]["id"])
+            return True, messages[0]["id"], False
+        return False, "unexpected response from Meta", True
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode(errors="replace")
+        except Exception:
+            detail = "HTTP %s" % e.code
+        return False, detail[:500], e.code == 429 or e.code >= 500
+    except Exception as e:
+        return False, str(e)[:500], True
+
+
+def _send_whatsapp_template(to, template, lang, params):
+    """Template send with the same controlled retries as texts."""
+    delays = [1.0, 3.0]
+    override = _env("WHATSAPP_RETRY_DELAYS")
+    if override:
+        try:
+            delays = [max(0.0, float(x)) for x in override.split(",")]
+        except ValueError:
+            pass
+    ok, result, transient = _send_whatsapp_template_once(
+        to, template, lang, params)
+    attempt = 0
+    while not ok and transient and attempt < len(delays):
+        if delays[attempt]:
+            time.sleep(delays[attempt])
+        ok, result, transient = _send_whatsapp_template_once(
+            to, template, lang, params)
+        attempt += 1
+    return ok, result
+
+
+def _send_due_reminders(now=None):
+    """Send due pending reminders, sequentially, never while paused.
+    Returns how many were sent. Same global send lock as
+    conversations: reminders never overlap a conversation reply."""
+    now = now or _now()
+    _expire_overdue_reminders(now)
+    if _env("BOT_PAUSED") == "1":
+        return 0
+    lang = _env("REMINDER_TEMPLATE_LANG") or "es"
+    sent = 0
+    with _reminders_lock:
+        due = [dict(t) for t in _reminders.values()
+               if t.get("status") == "pendiente"
+               and (_parse_utc(t.get("send_at") or "") or now) <= now
+               and (_parse_utc(t.get("booked_from") or "") or now) > now]
+    due.sort(key=lambda t: t.get("send_at") or "")
+    for task in due:
+        if _env("BOT_PAUSED") == "1":
+            break
+        if not task.get("phone"):
+            with _reminders_lock:
+                key = "%s:%s" % (task["appointment_id"], task.get("kind") or "24")
+                cur = _reminders.get(key)
+                if cur and cur.get("status") == "pendiente":
+                    _reminders[key] = dict(
+                        cur, status="fallido",
+                        error="sin teléfono en Docfav",
+                        updated_at=_now_iso())
+            _save_reminders()
+            continue
+        with _send_lock:
+            ok, result = _send_whatsapp_template(
+                task["phone"], task.get("template") or "recordatorio", lang,
+                _reminder_template_params(task))
+        with _reminders_lock:
+            key = "%s:%s" % (task["appointment_id"], task.get("kind") or "24")
+            cur = _reminders.get(key) or task
+            if cur.get("date_key") != task.get("date_key"):
+                continue  # moved while sending; new task stands
+            _reminders[key] = dict(
+                cur,
+                status="enviado" if ok else "fallido",
+                message_id=result if ok else cur.get("message_id"),
+                attempts=int(cur.get("attempts") or 0) + 1,
+                error=None if ok else str(result)[:300],
+                sent_at=_now_iso() if ok else cur.get("sent_at"),
+                updated_at=_now_iso())
+        _save_reminders()
+        if ok:
+            sent += 1
+            # Bulk sends go one by one with a delay, never a burst.
+            try:
+                delay = float(_env("REMINDER_SEND_DELAY_SECONDS")
+                              or 8)
+            except ValueError:
+                delay = 8.0
+            if delay > 0:
+                time.sleep(delay)
+    return sent
+
+
+def _update_reminder_statuses(data):
+    """Meta status webhooks -> reminder state entregado/fallido."""
+    changed = False
+    try:
+        entries = data.get("entry") or []
+    except AttributeError:
+        return
+    for entry in entries:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            for status in value.get("statuses") or []:
+                wamid = status.get("id") or ""
+                st = (status.get("status") or "").lower()
+                if not wamid or st not in ("sent", "delivered",
+                                           "read", "failed"):
+                    continue
+                with _reminders_lock:
+                    for appt_id, task in _reminders.items():
+                        if task.get("message_id") != wamid:
+                            continue
+                        new = {"sent": "enviado",
+                               "delivered": "entregado",
+                               "read": "entregado",
+                               "failed": "fallido"}[st]
+                        if task.get("status") != new and not (
+                                task.get("status") == "entregado"
+                                and new == "enviado"):
+                            _reminders[appt_id] = dict(
+                                task, status=new,
+                                updated_at=_now_iso())
+                            changed = True
+    if changed:
+        _save_reminders()
+
+
+def _mark_reminder_confirmed(sender):
+    """Confirmo reply: register confirmation on the patient's
+    nearest sent/pending reminder. Silence to the patient."""
+    digits = re.sub(r"\D", "", sender or "")
+    best = None
+    with _reminders_lock:
+        for appt_id, task in _reminders.items():
+            phone = re.sub(r"\D", "", task.get("phone") or "")
+            if not phone or phone[-9:] != digits[-9:]:
+                continue
+            if task.get("status") in ("pendiente", "enviado",
+                                      "entregado"):
+                if best is None or (task.get("booked_from") or "") < \
+                        (best[1].get("booked_from") or ""):
+                    best = (appt_id, task)
+        if best:
+            _reminders[best[0]] = dict(
+                best[1], confirmed_by_patient=True,
+                confirmed_at=_now_iso(), updated_at=_now_iso())
+    if best:
+        _save_reminders()
+    return bool(best)
+
+
+def _reminders_scan_once():
+    """One scan + due-send cycle. Safe while paused: tasks are
+    created/updated, nothing is sent."""
+    _sync_reminders(_docfav_upcoming_appointments())
+    return _send_due_reminders()
+
+
+def _reminders_loop():
+    try:
+        interval = max(30.0, float(
+            _env("REMINDERS_SCAN_SECONDS") or 900))
+    except ValueError:
+        interval = 900.0
+    while True:
+        try:
+            _reminders_scan_once()
+        except Exception:
+            pass
+        time.sleep(interval)
+
+
+def _start_reminders_thread():
+    global _reminders_thread_started
+    if _reminders_thread_started:
+        return
+    _reminders_thread_started = True
+    _load_reminders()
+    thread = threading.Thread(target=_reminders_loop, daemon=True)
+    thread.start()
+
 def _extract_text_messages(data):
     """Yield (from_number, message_id, text) for incoming text messages."""
     try:
@@ -9329,6 +9899,7 @@ def _process_delivery(entry):
     needs_manual_reply, so they can be answered manually.
     """
     data = entry["delivery"]
+    _update_reminder_statuses(data)
     now = _now()
     for _entry in data.get("entry") or []:
         for _change in _entry.get("changes") or []:
@@ -9869,5 +10440,6 @@ _load_pending_batches()
 
 
 if __name__ == "__main__":
+    _start_reminders_thread()
     port = int(os.environ.get("PORT", "8000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

@@ -255,6 +255,7 @@ import hmac
 import json
 import os
 import random
+import secrets
 import re
 import threading
 import time
@@ -1064,38 +1065,307 @@ def _alarm_match(norm):
     return False
 
 
-def _saturday_hours_reply(norm):
-    """Saturday-opening question (Janis case, 21 December 2026).
+def _weekday_hours_reply(norm, state):
+    """Opening/availability question for a named weekday.
 
-    Agustin's concept, not verbatim: for now the clinic does not
-    attend on Saturdays, it opens Tuesday to Friday; whether a
-    past product has gone down is something to see with the
-    doctor. Never answer this with the mornings/afternoons
-    booking question, least of all when she already said
-    weekdays are impossible for her.
-    """
-    if "sabado" not in norm:
+    DOCFAV IS THE ONLY SOURCE OF TRUTH FOR THE AGENDA (Agustin,
+    27 December 2026): no weekday is coded open or closed here and
+    no opening/closing hour is fixed in the bot. The named day is
+    checked in Docfav and only slots Docfav returns free for the
+    booking duration are offered; if Docfav shows none that day,
+    that is said plainly with real alternatives from Docfav, and
+    if Docfav cannot be read or answers ambiguously nothing is
+    invented or offered. A past product that has gone down is
+    still something to see with the doctor (Janis case), and a
+    patient who said weekdays are impossible is never bounced
+    back to a mornings/afternoons question.
+    Returns (replies, state) or None."""
+    weekdays = ("lunes", "martes", "miercoles", "jueves",
+                "viernes", "sabado", "domingo")
+    named = [w for w in weekdays
+             if re.search(r"\b" + w + r"s?\b", norm)]
+    if not named:
         return None
+    # Only an opening question for that weekday is answered
+    # here; a plain cita/disponibilidad/hueco request for a named
+    # day follows the normal booking routes (also Docfav-only),
+    # and an existing-cita/change message is never hijacked.
     if not _contains_any(norm, (
             "atendeis", "atienden", "atendes", "atiendes", "abren",
-            "abris", "abierto", "hay atencion", "se atiende",
-            "puedo ir", "podria ir", "agendar", "cita", "turno",
-            "solo puedo", "solamente puedo", "unicamente puedo")):
+            "abris", "abierto", "abierta", "hay atencion",
+            "se atiende", "que horario", "que horarios",
+            "horario teneis", "horarios teneis",
+            "solo puedo", "solamente puedo",
+            "unicamente puedo")):
         return None
-    reply = ("Por el momento no estamos atendiendo los sábados, "
-             "la clínica abre de martes a viernes.")
+    state = dict(state)
+    today = _madrid_now().date()
+    wd = weekdays.index(named[0])
+    day = today + timedelta(days=(wd - today.weekday()) % 7)
+    service_id, service_name, duration = _booking_service_for(state)
+    state["booking_service_id"] = service_id
+    state["booking_service_name"] = service_name
+    state["booking_duration"] = duration
+    slots = _docfav_day_slots(day)
     past_product = _contains_any(norm, (
         "se ha perdido", "se me fue", "bajo el producto",
         "se bajo", "retocar", "retoque", "poner otro",
         "poner un poco mas", "me puse", "me pusieron",
         "me hice", "me realice"))
+    suffix = ""
     if past_product:
-        reply += (" Con respecto a si bajó el producto, "
+        suffix = (" Con respecto a si bajó el producto, "
                   "deberíamos verlo con el doctor.")
-    if "imposible" not in norm:
-        reply += (" ¿Algún día de martes a viernes te podría "
-                  "venir bien?")
-    return [reply]
+    if slots is None:
+        # Docfav unreadable/ambiguous: offer nothing, invent no
+        # opening days or hours.
+        return ([_team_booking_reply(state) + suffix], state)
+    starts = _spaced_starts(_starts_from_slots(
+        slots, day, duration, state.get("part")))
+    day_es = _format_day_es(day)
+    if starts:
+        offered = [{"date": day.isoformat(), "time": t}
+                   for t in starts[:BOOKING_OFFER_COUNT]]
+        state["booking_slots"] = offered
+        state["booking_date"] = day.isoformat()
+        state["stage"] = "slots"
+        state["topic"] = "reserva"
+        reply = ("Sí, %s tengo hueco a las %s. ¿Cuál te viene "
+                 "mejor?" % (day_es, _join_es(
+                     [o["time"] for o in offered])))
+        return ([reply + suffix], state)
+    # Docfav shows no free slot that day: say so for that concrete
+    # date only (never a fixed weekly rule) and offer the nearest
+    # real alternatives Docfav returns.
+    offered = _docfav_offer_slots(day, state.get("part"), duration)
+    if offered is None:
+        return ([_team_booking_reply(state) + suffix], state)
+    if offered:
+        state["booking_slots"] = offered
+        state["booking_date"] = offered[0]["date"]
+        state["stage"] = "slots"
+        state["topic"] = "reserva"
+        reply = ("%s no queda hueco libre. Lo más cercano que "
+                 "hay es %s. ¿Te viene bien alguno?"
+                 % (day_es[:1].upper() + day_es[1:],
+                    _options(state, offered)))
+        return ([reply + suffix], state)
+    reply = ("%s no queda hueco libre en la agenda."
+             % (day_es[:1].upper() + day_es[1:]))
+    return ([reply + suffix], state)
+
+
+# Usual informative schedule (Agustin, 27 December 2026): ONLY
+# for a general days/hours question, never to decide opening or
+# offer slots. Availability/booking always checks Docfav and
+# offers only real free slots Docfav returns.
+GENERAL_HOURS_REPLY_ES = (
+    "El horario habitual de atención es martes de 10:30 a 20:00 "
+    "y miércoles, jueves y viernes de 15:30 a 20:00. Si me dices "
+    "qué día pensabas venir, te confirmo si ese día tiene agenda.")
+GENERAL_HOURS_REPLY_EN = (
+    "The usual opening hours are Tuesdays from 10:30 to 20:00 "
+    "and Wednesdays, Thursdays and Fridays from 15:30 to 20:00. "
+    "If you tell me which day you were thinking of coming, I'll "
+    "confirm whether he has agenda that day.")
+_GENERAL_HOURS_PATTERNS = (
+    # ES: general days/hours the doctor/clinic attends, or what
+    # time the patient can find the doctor. Information only.
+    r"\bque dias\b.*\b(atiende|atienden|atendeis|atendes|esta|estan|abren|abris|hay atencion)\b",
+    r"\bque dias y (a que hora|que horarios?)\b",
+    r"\bdias y horarios?\b.*\b(doctor|medico|clinica|atiende|atencion)\b",
+    r"\ba que hora\b.*\b(atiende|atienden|atendeis|atendes|esta|estan|abren|abris|encuentro|encontrar)\b",
+    r"\bque horarios?\b.*\b(teneis|tienen|tiene|soleis|hay|doctor|medico|clinica|atencion|apertura)\b",
+    r"\bhorarios? de (atencion|apertura|la clinica|el doctor|el medico)\b",
+    r"\bcuando\b.*\b(atiende|atienden|atendeis|esta|estan|abren|abris)\b",
+    r"\bque dias (abren|abris|atienden|atendeis)\b",
+    # EN equivalents.
+    r"\bwhat days\b.*\b(doctor|clinic|work|works|open|in|there)\b",
+    r"\bwhat (times|hours)\b.*\b(doctor|clinic|work|works|open)\b",
+    r"\b(opening|office|clinic|working) hours\b",
+    r"\bwhen is the doctor (in|there|working)\b",
+    r"\bwhat time\b.*\b(doctor|find)\b",
+    r"\bwhen can i find the doctor\b",
+)
+
+
+
+def _agenda_days_info_reply(norm, state):
+    """Informative "¿qué días hay agenda?" (Agustin, 27 Dec
+    2026): consult Docfav and answer which upcoming days have
+    agenda, WITHOUT starting a slot offer. Slots are offered
+    only with booking intention. Distinct from the general
+    usual-hours question, which keeps its approved informative
+    schedule. Returns (replies, state) or None."""
+    if not re.search(
+            r"\b(que dias|dias)\b.*\b(hay|tiene|tienen|con)\b.*"
+            r"\bagenda\b|\bwhat days\b.*\b(agenda|schedule)\b|"
+            r"\bdays with (agenda|schedule)\b", norm):
+        return None
+    if _contains_any(norm, (
+            "quiero", "reservar", "reserva", "cita", "citas",
+            "hueco", "huecos", "turno", "turnos", "disponibilidad",
+            "appointment", "book", "booking", "slot", "slots",
+            "available", "availability")):
+        return None
+    if (state or {}).get("stage") in ("slots", "part", "name",
+                                      "switch", "escalated"):
+        return None
+    state = dict(state or {})
+    en = _is_english(norm) or _lang_en(state)
+    if en:
+        state["lang"] = "en"
+    today = _madrid_now().date()
+    days = []
+    for offset in range(14):
+        day = today + timedelta(days=offset)
+        slots = _docfav_day_slots(day)
+        if slots is None:
+            return ([_team_booking_reply(state)], state)
+        if slots:
+            days.append(day)
+    state["stage"] = "hours_info"
+    state.pop("booking_slots", None)
+    if not days:
+        if en:
+            return (["Docfav shows no agenda days in the next "
+                     "two weeks."], state)
+        return (["En Docfav no figura agenda en las próximas "
+                 "dos semanas."], state)
+    if en:
+        return (["In the next two weeks, Docfav shows agenda on "
+                 + _join_en([_format_day_en(d) for d in days])
+                 + "."], state)
+    return (["En las próximas dos semanas, en Docfav figura "
+             "agenda " + _join_es([_format_day_es(d) for d in days])
+             + "."], state)
+
+
+def _general_hours_info_reply(norm, state):
+    """General days/hours question = information, not availability
+    (Agustin, 27 December 2026, approved concept): "¿qué días y a
+    qué hora atiende el médico?", "¿a qué hora lo encuentro?" and
+    EN equivalents get no slots; Alba answers only the usual
+    informative schedule Agustin approved and asks
+    which concrete day the patient was thinking of; only when the
+    patient then names a day (or explicitly asks for a slot) are
+    real Docfav slots offered. Explicit availability/booking and
+    a named weekday keep their existing Docfav-only routes.
+    Returns (replies, state) or None."""
+    state = dict(state or {})
+    weekdays_es = ("lunes", "martes", "miercoles", "jueves",
+                   "viernes", "sabado", "domingo")
+    weekdays_en = ("monday", "tuesday", "wednesday", "thursday",
+                   "friday", "saturday", "sunday")
+    named_es = [w for w in weekdays_es
+                if re.search(r"\b" + w + r"s?\b", norm)]
+    named_en = [w for w in weekdays_en
+                if re.search(r"\b" + w + r"s?\b", norm)]
+    # Follow-up: after the general answer the patient names a
+    # concrete day -> offer that day's real Docfav slots.
+    if state.get("stage") == "hours_info" and (named_es or named_en):
+        if _contains_any(norm, ("lo pienso", "mas adelante",
+                                "otro momento", "ya te aviso",
+                                "let me think", "get back to you")):
+            return None
+        en = bool(named_en) or _lang_en(state)
+        wd = (weekdays_en.index(named_en[0]) if named_en
+              else weekdays_es.index(named_es[0]))
+        today = _madrid_now().date()
+        day = today + timedelta(days=(wd - today.weekday()) % 7)
+        part = state.get("part")
+        if _contains_any(norm, ("por la manana", "de manana",
+                                "morning", "mornings")):
+            part = "mañana"
+        elif _contains_any(norm, ("por la tarde", "de tarde",
+                                  "afternoon", "afternoons")):
+            part = "tarde"
+        service_id, service_name, duration = _booking_service_for(state)
+        state["booking_service_id"] = service_id
+        state["booking_service_name"] = service_name
+        state["booking_duration"] = duration
+        if en:
+            state["lang"] = "en"
+        slots = _docfav_day_slots(day)
+        if slots is None:
+            return ([_team_booking_reply(state)], state)
+        starts = _spaced_starts(_starts_from_slots(
+            slots, day, duration, part))
+        if starts:
+            offered = [{"date": day.isoformat(), "time": t}
+                       for t in starts[:BOOKING_OFFER_COUNT]]
+            state["booking_slots"] = offered
+            state["booking_date"] = day.isoformat()
+            state["part"] = part
+            state["stage"] = "slots"
+            state["topic"] = "reserva"
+            if en:
+                reply = ("I have availability on %s at %s. "
+                         "Which one suits you best?"
+                         % (_format_day_en(day),
+                            _join_en([o["time"] for o in offered])))
+            else:
+                reply = ("Perfecto, %s tengo hueco a las %s. "
+                         "¿Cuál te viene mejor?"
+                         % (_format_day_es(day),
+                            _join_es([o["time"] for o in offered])))
+            return ([reply], state)
+        offered = _docfav_offer_slots(day, part, duration)
+        if offered is None:
+            return ([_team_booking_reply(state)], state)
+        if offered:
+            state["booking_slots"] = offered
+            state["booking_date"] = offered[0]["date"]
+            state["part"] = part
+            state["stage"] = "slots"
+            state["topic"] = "reserva"
+            if en:
+                reply = ("No slots left on %s. The closest I have "
+                         "is %s. Would any of those suit you?"
+                         % (_format_day_en(day),
+                            _options(state, offered)))
+            else:
+                day_es = _format_day_es(day)
+                reply = ("%s no queda hueco libre. Lo más cercano "
+                         "que hay es %s. ¿Te viene bien alguno?"
+                         % (day_es[:1].upper() + day_es[1:],
+                            _options(state, offered)))
+            return ([reply], state)
+        if en:
+            return (["No slots left in the agenda on %s."
+                     % _format_day_en(day)], state)
+        day_es = _format_day_es(day)
+        return (["%s no queda hueco libre en la agenda."
+                 % (day_es[:1].upper() + day_es[1:])], state)
+    # A booking already in progress is never hijacked by a general
+    # hours question, and explicit availability/booking, a named
+    # day/date/period, price or a named treatment keep their
+    # existing routes (multi-intention is resolved there).
+    if state.get("stage") in ("slots", "part", "name", "switch",
+                              "escalated"):
+        return None
+    if named_es or named_en:
+        return None
+    if _mentions_availability(norm) or _contains_any(norm, (
+            "hueco", "huecos", "cita", "citas", "turno", "turnos",
+            "reservar", "reserva", "agendar", "quiero venir",
+            "appointment", "appointments", "book", "booking",
+            "slot", "slots", "available", "availability",
+            "hoy", "today", "antes de", "despues de",
+            "cuanto cuesta", "cuanto vale", "precio", "how much")):
+        return None
+    matched_en = any(re.search(pat, norm)
+                     for pat in _GENERAL_HOURS_PATTERNS[8:])
+    if not matched_en and not any(
+            re.search(pat, norm)
+            for pat in _GENERAL_HOURS_PATTERNS[:8]):
+        return None
+    state["stage"] = "hours_info"
+    state.pop("booking_slots", None)
+    if matched_en or _is_english(norm) or _lang_en(state):
+        state["lang"] = "en"
+        return ([GENERAL_HOURS_REPLY_EN], state)
+    return ([GENERAL_HOURS_REPLY_ES], state)
 
 
 def _find_service(norm):
@@ -1481,6 +1751,236 @@ RESERVA_REPLY_EN = (
     "or deducted from the treatment if you do.")
 
 
+# --- Confirmation authorization (Agustin, 27 Dec 2026) -------------
+# Only deterministic code that has just verified the complete cita
+# in Docfav may authorize communicating it as confirmed. The
+# authorization lives only in the in-memory state dict for this
+# reply batch and is consumed (popped) by the pre-send validator;
+# model text can never create it, and it is never persisted.
+_CONFIRMATION_AUTH_TTL_SECONDS = 180
+
+
+def _authorize_confirmation(state, appointment_id=None,
+                            day_iso=None, time_str=None,
+                            kind="booked", sender=None):
+    """Issue the ONLY authorization that lets a reply communicate
+    a cita as confirmed/cancelled/moved/existing. Called solely
+    by deterministic code after complete Docfav verification.
+    Bound to appointment id + date + time + patient (sender and
+    client id when known), single-batch, single-use, expires in
+    _CONFIRMATION_AUTH_TTL_SECONDS, never persisted (underscore
+    keys are stripped on save/load), and never exposed to the
+    model: it lives only in this in-memory state dict, which is
+    not part of any prompt or history."""
+    state["_confirmation_authorized"] = {
+        "appointment_id": str(appointment_id) if appointment_id else None,
+        "date": day_iso, "time": time_str, "kind": kind,
+        "sender": str(sender) if sender else None,
+        "client_id": (str(state.get("booking_client_id")
+                          or state.get("client_id"))
+                      if (state.get("booking_client_id")
+                          or state.get("client_id")) else None),
+        "nonce": secrets.token_hex(8),
+        "issued_at": time.time(), "consumed": False}
+    return state
+
+
+_CONFIRMATION_PATTERNS = (
+    # ES: cita/reserva/turno + confirmed-state adjective/verb
+    r"\b(?:tu\s+)?(?:cita|reserva|turno)\b[^.]{0,40}\b(?:queda|quedo|esta|es|quedara)\s+(?:confirmad[ao]|reservad[ao]|agendad[ao]|apuntad[ao]|cambiad[ao]|cancelad[ao]|anulad[ao])\b",
+    r"\b(?:cita|reserva)\s+(?:confirmada|reservada|agendada)\b",
+    r"\b(?:esta|queda|quedo)\s+(?:confirmada|reservada|agendada)\s+(?:tu\s+)?(?:cita|reserva)\b",
+    r"\bte\s+(?:lo|la)\s+(?:dejo|dejamos|he dejado|hemos dejado)\s+(?:agendad[ao]|reservad[ao]|apuntad[ao]|confirmad[ao])\b",
+    r"\bya\s+(?:te\s+)?(?:reserve|agende|apunte|confirme)\b",
+    r"\bte\s+(?:reserve|agende|apunte)\b",
+    r"\btu\s+cita\s+(?:es|queda|quedo)\s+(?:el|la|para)\b",
+    r"\b(?:nos vemos|te esperamos|te espero)\s+(?:el|la|este|esta|manana)\b",
+    r"\bqueda\s+(?:confirmad[ao]|reservad[ao]|agendad[ao])\b",
+    r"\btu\s+cita\s+sigue\s+(?:como estaba|reservada|confirmada)\b",
+    # EN
+    r"\b(?:your\s+)?appointment\s+(?:is|has been)\s+(?:confirmed|booked|scheduled|cancelled|canceled|rescheduled)\b",
+    r"\byou(?: re| are)\s+(?:booked|scheduled|confirmed)\b",
+    r"\bi(?: ve| have)?\s+(?:booked|scheduled|confirmed)\s+(?:you|your|the appointment)\b",
+    r"\bsee you\s+(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow)\b",
+    r"\byour appointment is\b",
+)
+_SLOT_OFFER_PATTERNS = (
+    r"\btengo hueco\b", r"\bhay hueco\b",
+    r"\bhueco libre\b", r"\bi have availability\b",
+    r"\bavailable at\b", r"\bhay disponibilidad\b",
+)
+
+
+_WEEKDAY_WORDS = {
+    "lunes": 0, "monday": 0, "martes": 1, "tuesday": 1,
+    "miercoles": 2, "wednesday": 2, "jueves": 3, "thursday": 3,
+    "viernes": 4, "friday": 4, "sabado": 5, "saturday": 5,
+    "domingo": 6, "sunday": 6}
+_MONTH_WORDS = {
+    "enero": 1, "january": 1, "febrero": 2, "february": 2,
+    "marzo": 3, "march": 3, "abril": 4, "april": 4, "mayo": 5,
+    "may": 5, "junio": 6, "june": 6, "julio": 7, "july": 7,
+    "agosto": 8, "august": 8, "septiembre": 9, "september": 9,
+    "octubre": 10, "october": 10, "noviembre": 11,
+    "november": 11, "diciembre": 12, "december": 12}
+# Completion / expectation semantics: in a booking context these
+# communicate "it is done / we will meet" even with no cita noun.
+_COMPLETION_PATTERNS = (
+    r"\b(?:listo|lista|hecho|hecha|confirmado|confirmada|nos vemos|te espero|te esperamos|"
+    r"reservado|reservada|agendado|agendada|apuntado|apuntada|"
+    r"anotado|anotada|guardado|guardada|quedamos|ya quedo|"
+    r"ya esta|queda asi|te veo|hasta el|hasta la|"
+    r"te recibira|te atiende|te atendera)\b",
+    r"\b(?:all set|all done|done|booked|scheduled|confirmed|saved|reserved|held|"
+    r"locked in|see you|you have an appointment|"
+    r"your slot is|appointment is set)\b",
+    r"\b(?:tu|su)\s+(?:hueco|turno|sitio|plaza)\s+es\b",
+    r"\bya tienes\s+(?:tu\s+)?(?:hueco|cita|turno|sitio)\b",
+    r"\bte\s+(?:guardo|reservo|agendo|apunto|anoto)\b",
+    r"\b(?:ya lo tienes|eso queda|queda hecho|tu sitio|"
+    r"your (?:spot|place) is)\b",
+    r"\b(?:cita|turno|appointment|slot)\s*:\s*\S",
+)
+
+
+def _claim_times(norm_part):
+    out = []
+    for h, m in re.findall(r"\b(\d{1,2})[: ](\d{2})\b", norm_part):
+        out.append("%02d:%s" % (int(h), m))
+    for h, m, ap in re.findall(
+            r"\b(\d{1,2})[: ](\d{2})\s*(am|pm)\b", norm_part):
+        hh = int(h) % 12 + (12 if ap == "pm" else 0)
+        out.append("%02d:%s" % (hh, m))
+    return out
+
+
+def _is_confirmation_claim(norm_part, booking_ctx=False,
+                           slot_times=(), slot_dates=(), raw=""):
+    """True when a reply part communicates a cita as settled.
+
+    Structural rule (27 Dec 2026 adversarial): in a booking
+    context, ANY concrete date/time assertion that is not a real
+    Docfav slot offer, and any completion/expectation wording,
+    is a confirmation claim - paraphrases, emojis, split
+    messages and implicit forms included. Only a valid internal
+    authorization (see _authorize_confirmation) lets it pass."""
+    if any(re.search(pat, norm_part)
+           for pat in _CONFIRMATION_PATTERNS):
+        return True
+    _times0 = _claim_times(norm_part)
+    _weekdays0 = [w for w in _WEEKDAY_WORDS
+                  if re.search(r"\b" + w + r"\b", norm_part)]
+    _completion0 = any(re.search(pat, norm_part)
+                       for pat in _COMPLETION_PATTERNS)
+    # Completion + concrete day/time is a confirmation claim in
+    # ANY context, even if booking state was lost.
+    if _completion0 and (_times0 or _weekdays0):
+        return True
+    if not booking_ctx:
+        return False
+    # Approved usual-hours information is not a confirmation.
+    if ("martes de 10 30 a 20 00" in norm_part
+            or "tuesdays from 10 30 to 20 00" in norm_part):
+        return False
+    times = _claim_times(norm_part)
+    weekdays = [w for w in _WEEKDAY_WORDS
+                if re.search(r"\b" + w + r"\b", norm_part)]
+    if re.search(r"\b(?:una|dos|tres|cuatro|cinco|seis|siete|"
+                 r"ocho|nueve|diez|once|doce)\s+y\s+"
+                 r"(?:media|cuarto)\b|\b(?:one|two|three|four|"
+                 r"five|six|seven|eight|nine|ten|eleven|twelve)"
+                 r"\s+(?:thirty|fifteen|forty five)\b",
+                 norm_part):
+        times = times or ["word-time"]
+    if raw and any(e in raw for e in ("\u2705", "\U0001f44d",
+                                      "\u2714")) and (
+            times or weekdays or not norm_part.strip()):
+        return True
+    if norm_part.strip() in ("perfecto", "vale", "ok", "genial"):
+        return True
+    # A real Docfav slot offer: every concrete time offered is a
+    # slot Docfav returned, phrased as an offer/question, with no
+    # completion wording. That is availability, not confirmation.
+    offerish = bool(re.search(
+        r"hueco|disponibilidad|availability|available|"
+        r"cual te viene|which .*suits|te viene bien|"
+        r"prefieres|prefer", norm_part))
+    completion = any(re.search(pat, norm_part)
+                     for pat in _COMPLETION_PATTERNS)
+    if times and offerish and not completion and all(
+            t in slot_times for t in times):
+        return False
+    if completion:
+        return True
+    # Concrete weekday/date/time assertion in booking context
+    # that is not the slot offer above = settled cita claim.
+    if times and (weekdays or re.search(
+            r"\bcita\b|\bturno\b|\bhueco\b|\bappointment\b|"
+            r"\bslot\b|\bmanana\b|\btomorrow\b|\bhoy\b|"
+            r"\btoday\b|\bdoctor\b|\bclinica\b", norm_part)):
+        return True
+    if weekdays and re.search(
+            r"\bcita\b|\bturno\b|\bhueco\b|\bappointment\b|"
+            r"\bslot\b|\bdoctor\b", norm_part) and not offerish:
+        return True
+    return False
+
+
+def _confirmation_authorized_for(state, norm_part, sender=None):
+    """Valid only for the exact verified cita/patient/batch it
+    was issued for. Wrong patient, wrong date, wrong time,
+    expired, already consumed, or a sender the authorization was
+    not issued to: never authorized."""
+    auth = state.get("_confirmation_authorized")
+    if not isinstance(auth, dict) or auth.get("consumed"):
+        return False
+    issued = auth.get("issued_at")
+    if not isinstance(issued, (int, float)) or \
+            time.time() - issued > _CONFIRMATION_AUTH_TTL_SECONDS:
+        return False
+    if auth.get("sender") and str(sender) != auth["sender"]:
+        return False
+    client = state.get("booking_client_id") or state.get("client_id")
+    if auth.get("client_id") and client and \
+            str(client) != auth["client_id"]:
+        return False
+    times = _claim_times(norm_part)
+    weekdays = [w for w in _WEEKDAY_WORDS
+                if re.search(r"\b" + w + r"\b", norm_part)]
+    if re.search(r"\b(?:una|dos|tres|cuatro|cinco|seis|siete|"
+                 r"ocho|nueve|diez|once|doce)\s+y\s+"
+                 r"(?:media|cuarto)\b|\b(?:one|two|three|four|"
+                 r"five|six|seven|eight|nine|ten|eleven|twelve)"
+                 r"\s+(?:thirty|fifteen|forty five)\b",
+                 norm_part):
+        times = times or ["word-time"]
+    if auth.get("time") and times and auth["time"] not in times:
+        return False
+    # Date binding: any weekday / day-of-month / month named in
+    # the claim must be the verified cita's date.
+    if auth.get("date"):
+        try:
+            want = date.fromisoformat(auth["date"])
+        except (ValueError, TypeError):
+            return False
+        for word, wd in _WEEKDAY_WORDS.items():
+            if re.search(r"\b" + word + r"\b", norm_part) and \
+                    wd != want.weekday():
+                return False
+        for word, mo in _MONTH_WORDS.items():
+            if re.search(r"\b" + word + r"\b", norm_part) and \
+                    mo != want.month:
+                return False
+        for dnum in re.findall(
+                r"\b(?:el|dia|on|the|lunes|martes|miercoles|"
+                r"jueves|viernes|sabado|domingo|monday|tuesday|"
+                r"wednesday|thursday|friday|saturday|sunday)"
+                r"\s+(\d{1,2})\b", norm_part):
+            if int(dnum) != want.day:
+                return False
+    return True
+
+
 def _confirmation_text(name, day_iso, time_str, include_link=True, lang=None):
     """Booking confirmation in Agustin's exact 19 Dec 2026 format,
     first name capitalized ("agustin" -> "Agustin"). The Stripe
@@ -1549,6 +2049,8 @@ def _register_sena_link(state, sender, client_id, appointment_id,
     if prev.get("key") == key and prev.get("link_sent_at"):
         prev = dict(prev, duplicate_link_suppressed=True)
         state["payment"] = prev
+        _authorize_confirmation(state, appointment_id, day_iso,
+                                time_str, sender=sender)
         return (_confirmation_text(name, day_iso, time_str,
                                    include_link=False,
                                    lang=state.get("lang")), state)
@@ -1569,6 +2071,8 @@ def _register_sena_link(state, sender, client_id, appointment_id,
         "paid_verified_at": None,
         "stripe_event_ids": [],
     }
+    _authorize_confirmation(state, appointment_id, day_iso, time_str,
+                            sender=sender)
     return (_confirmation_text(name, day_iso, time_str,
                                lang=state.get("lang")), state)
 
@@ -1658,7 +2162,10 @@ def _save_states():
     """Persist all conversation states atomically."""
     with _save_lock:
         with _lock:
-            snapshot = copy.deepcopy(_states)
+            snapshot = {
+                snd: {k: copy.deepcopy(v) for k, v in st.items()
+                      if not k.startswith("_")}
+                for snd, st in _states.items()}
         tmp = "%s.%d.tmp" % (STATE_FILE, threading.get_ident())
         try:
             with open(tmp, "w") as f:
@@ -1679,7 +2186,8 @@ def _load_states():
             for sender, st in data.items():
                 if isinstance(st, dict):
                     merged = _fresh_state()
-                    merged.update(st)
+                    merged.update({k: v for k, v in st.items()
+                                   if not k.startswith("_")})
                     _states[sender] = merged
 
 
@@ -1714,10 +2222,16 @@ def _get_state(sender):
                 except ValueError:
                     pass
             _states[sender] = state
+        state = {k: v for k, v in state.items()
+                 if not k.startswith("_")}
         return copy.deepcopy(state)
 
 
 def _set_state(sender, state):
+    # In-memory-only keys (confirmation authorization) are never
+    # persisted nor carried into a later batch/conversation.
+    state = {k: v for k, v in state.items()
+             if not k.startswith("_")}
     with _lock:
         _states[sender] = copy.deepcopy(state)
     _save_states()
@@ -1967,6 +2481,43 @@ def _docfav_get_client(client_id):
     return client or None
 
 
+def _docfav_appointments_range(chunks):
+    """Appointments for weekly chunks, or "LOOKUP_FAILED".
+
+    Agustin, 27 Dec 2026: a failed/empty/malformed Docfav read is
+    UNKNOWN, never "the patient has no citas". Any chunk that
+    fails (network, timeout, auth, malformed body) fails the
+    whole lookup; only a well-formed response from every chunk
+    may be read as an empty agenda."""
+    def fetch(span):
+        start, end = span
+        path = ("/backofficeclinics/{clinic}/availability?"
+                "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
+                "result_type=appointments&local_start_date=%s&"
+                "local_end_date=%s"
+                % ((start - timedelta(days=1)).isoformat(),
+                   end.isoformat(), start.isoformat(),
+                   end.isoformat()))
+        data = _docfav_get(path)
+        if not isinstance(data, dict):
+            return None
+        inner = data.get("data")
+        if not isinstance(inner, dict):
+            return None
+        appts = inner.get("appointments")
+        if not isinstance(appts, list) or not all(
+                isinstance(a, dict) for a in appts):
+            return None
+        return appts
+    out = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for appts in pool.map(fetch, chunks):
+            if appts is None:
+                return "LOOKUP_FAILED"
+            out.extend(appts)
+    return out
+
+
 def _docfav_last_appointment(client_id):
     """Most recent past TREATMENT appointment for the client.
 
@@ -1982,22 +2533,12 @@ def _docfav_last_appointment(client_id):
         chunks.append((start, end))
         end = start - timedelta(days=1)
 
-    def fetch(span):
-        start, end = span
-        path = ("/backofficeclinics/{clinic}/availability?"
-                "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
-                "result_type=appointments&local_start_date=%s&"
-                "local_end_date=%s"
-                % ((start - timedelta(days=1)).isoformat(),
-                   end.isoformat(), start.isoformat(), end.isoformat()))
-        data = _docfav_get(path)
-        if not data:
-            return []
-        return (data.get("data") or {}).get("appointments") or []
-
+    appts_all = _docfav_appointments_range(chunks)
+    if appts_all == "LOOKUP_FAILED":
+        return "LOOKUP_FAILED"
     best = None
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for appts in pool.map(fetch, chunks):
+    if True:
+        for appts in [appts_all]:
             for appt in appts:
                 if appt.get("client_id") != client_id:
                     continue
@@ -2023,7 +2564,8 @@ def _docfav_last_appointment(client_id):
 
 
 def _docfav_next_appointment(client_id):
-    """Next upcoming appointment (14 days) or None. Brenda case
+    """Next upcoming appointment, None (checked: none), or
+    "LOOKUP_FAILED" (unknown - never read as no cita). Brenda case
     (14 December 2026): she already had a cita tomorrow and only
     asked a question; the bot must know she has a cita and never
     offer her another one."""
@@ -2033,22 +2575,17 @@ def _docfav_next_appointment(client_id):
     for _ in range(9):
         end = start + timedelta(days=6)
         chunks.append((start, end)); start = end + timedelta(days=1)
-    def fetch(span):
-        s, e = span
-        path = ("/backofficeclinics/{clinic}/availability?"
-                "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
-                "result_type=appointments&local_start_date=%s&"
-                "local_end_date=%s"
-                % ((s - timedelta(days=1)).isoformat(), e.isoformat(),
-                   s.isoformat(), e.isoformat()))
-        data = _docfav_get(path)
-        return ((data.get("data") or {}).get("appointments") or []) if data else []
+    appts_all = _docfav_appointments_range(chunks)
+    if appts_all == "LOOKUP_FAILED":
+        return "LOOKUP_FAILED"
     best = None
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for appts in pool.map(fetch, chunks):
+    if True:
+        for appts in [appts_all]:
             for appt in appts:
                 if appt.get("client_id") != client_id: continue
-                if appt.get("status") in ("cancelled", "no_show"): continue
+                # Only a complete confirmed cita is ever
+                # communicated/moved as the patient's cita.
+                if not _appointment_record_verified(appt): continue
                 bf = appt.get("booked_from") or ""
                 if bf < _now_iso(): continue
                 if best is None or bf < best["booked_from"]: best = appt
@@ -2065,6 +2602,8 @@ def _docfav_next_appointment(client_id):
             "booked_from": best.get("booked_from"),
             "booked_to": best.get("booked_to"),
             "duration": duration if duration > 0 else 30,
+            "staff_id": best.get("staff_id"),
+            "calendar_id": best.get("calendar_id"),
             "status": best.get("status")}
 
 
@@ -2085,10 +2624,15 @@ def _docfav_patient_lookup(sender):
             or None,
             "client_id": client.get("id")}
     appt = _docfav_last_appointment(client.get("id"))
-    if appt:
+    if appt == "LOOKUP_FAILED":
+        info["docfav_lookup_unknown"] = True
+    elif appt:
         info["last_service"] = appt["service"]
         info["last_date"] = appt["date"]
     nxt = _docfav_next_appointment(client.get("id"))
+    if nxt == "LOOKUP_FAILED":
+        info["docfav_lookup_unknown"] = True
+        nxt = None
     if nxt:
         info["next_service"] = nxt["service"]
         info["next_date"] = nxt["date"]
@@ -2149,9 +2693,12 @@ def _ensure_docfav_checked(sender, state):
         # later message instead of delaying this reply any longer.
         state = dict(state)
         state["patient_check_failed_at"] = _now_iso()
+        state["docfav_lookup_unknown"] = True
         return state
     state = dict(state)
     state.update(info)
+    if not info.get("docfav_lookup_unknown"):
+        state.pop("docfav_lookup_unknown", None)
     state["patient_checked"] = True
     state.pop("patient_check_failed_at", None)
     return state
@@ -2163,9 +2710,8 @@ def _ensure_docfav_checked(sender, state):
 #   - Availability comes ONLY from GET /available-slots
 #     (calendar_name=Dr. Uriburu): the only endpoint that knows the
 #     real working hours AND what is free. The appointments endpoint
-#     only lists what is booked, and working hours vary by day
-#     (e.g. Thursday 17 December 2026 runs 15:30-20:00 Madrid,
-#     Tuesday 15 December 2026 runs 10:30-20:00), so no slot is ever
+#     only lists what is booked, and working hours are whatever
+#     Docfav is configured with that day, so no slot is ever
 #     guessed from the booked list alone.
 #   - Slots are 15 minutes; a 30-minute appointment needs two
 #     consecutive free slots. In the response "from" is the Madrid
@@ -2179,6 +2725,11 @@ def _ensure_docfav_checked(sender, state):
 MADRID_TZ = ZoneInfo("Europe/Madrid")
 DOCFAV_STAFF_CALENDAR_ID = "583a55b6-d4e5-42c5-9b80-2caf24cb923b"
 DOCFAV_CALENDAR_NAME = "Dr. Uriburu"
+# Professional/calendar a verified cita must belong to (real
+# Docfav ids, verified by agenda read 27 Dec 2026). Env can
+# override if the clinic reconfigures Docfav.
+DOCFAV_STAFF_ID = "f70fbc1b-368a-4e48-a85e-e1636820455b"
+DOCFAV_CALENDAR_ID = "65bac707-6036-4c35-8c8c-0ff84be2e33c"
 # Docfav service ids (verified 8 December 2026). Botox 1 zona has no
 # verified id - it falls back to the valoración (Agustin to confirm).
 SERVICE_VALORACION = "c287fc4c-d9c4-44b7-973e-51d780d20c08"
@@ -2189,13 +2740,16 @@ SERVICE_LABIOS = "456da927-0b12-474a-9e55-a085e1bcea5f"
 SERVICE_POLINUCLEOTIDOS = "35ff44fc-b960-493c-ba57-9b0426ef9eff"
 BOOKING_SLOT_STEP_MINUTES = 15
 BOOKING_OFFER_COUNT = 3
-BOOKING_SAME_DAY_MIN_AHEAD = 30
 BOOKING_LOOKAHEAD_DAYS = 4
 BOOKING_PART_SPLIT_HOUR = 14  # mañana < 14:00, tarde >= 14:00 Madrid
-# Same-day cutoff (Agustin, 11 December 2026): from 17:00 Madrid the
-# clinic closes at 20:00, so same-day slots are no longer offered -
-# availability is searched from the next day with open agenda.
-BOOKING_SAME_DAY_CUTOFF_HOUR = 17
+# DOCFAV IS THE ONLY SOURCE OF TRUTH FOR THE AGENDA (Agustin,
+# 27 December 2026): no weekday is coded open/closed and no
+# opening/closing hour or same-day cutoff is fixed here. Every
+# search/offer/booking/move route asks Docfav and offers only
+# slots Docfav returns free; changing the agenda in Docfav
+# changes Alba with no code change. BOOKING_PART_SPLIT_HOUR is
+# only the patient's mañana/tarde preference filter over real
+# slots, never an opening-hours rule.
 BOOKING_DEFAULT_DURATION = 30
 BOOKING_REVISION_DURATION = 20
 
@@ -2256,7 +2810,10 @@ def _docfav_write(method, path, payload=None):
 
 
 def _docfav_appointments_on(day):
-    """All appointments on one Madrid date, or None if unreadable."""
+    """All appointments on one Madrid date, or None if unreadable
+    or the answer is incomplete/ambiguous (not a dict, no
+    appointments list, or a non-dict appointment). [] means
+    Docfav answered and shows no appointments that day."""
     path = ("/backofficeclinics/{clinic}/availability?"
             "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
             "result_type=appointments&local_start_date=%s&"
@@ -2264,40 +2821,166 @@ def _docfav_appointments_on(day):
             % ((day - timedelta(days=1)).isoformat(), day.isoformat(),
                day.isoformat(), day.isoformat()))
     data = _docfav_get(path)
-    if data is None:
+    if not isinstance(data, dict):
         return None
-    return (data.get("data") or {}).get("appointments") or []
+    inner = data.get("data")
+    if not isinstance(inner, dict):
+        return None
+    appts = inner.get("appointments")
+    if not isinstance(appts, list):
+        return None
+    if any(not isinstance(a, dict) for a in appts):
+        return None
+    return appts
 
 
 def _docfav_find_appointment(client_id, start_utc):
-    """Existing non-cancelled appointment for client at start, or
-    None; "LOOKUP_FAILED" when Docfav could not be read.
-    Idempotency check before creating/retrying (23 Dec 2026)."""
+    """Existing appointment for client at start (any status; the
+    full verification decides), or None; "LOOKUP_FAILED" when
+    Docfav could not be read. More than one candidate is
+    returned as a list so verification can fail ambiguous
+    instead of silently picking one."""
     start = _parse_utc(start_utc)
     if start is None:
         return None
     appts = _docfav_appointments_on(start.astimezone(MADRID_TZ).date())
     if appts is None:
         return "LOOKUP_FAILED"
-    for appt in appts:
-        if appt.get("client_id") != client_id:
-            continue
-        if appt.get("status") in ("cancelled", "no_show"):
-            continue
-        if _parse_utc(appt.get("booked_from") or "") == start:
-            return appt
-    return None
+    found = [a for a in appts
+             if a.get("client_id") == client_id
+             and _parse_utc(a.get("booked_from") or "") == start]
+    if not found:
+        return None
+    if len(found) == 1:
+        return found[0]
+    return found
+
+
+def _expected_appointment(client_id, start_iso, end_iso, service_id,
+                          appointment_id=None, staff_id=None,
+                          calendar_id=None):
+    return {"appointment_id": appointment_id,
+            "client_id": client_id, "start_utc": start_iso,
+            "end_utc": end_iso, "service_id": service_id,
+            "staff_id": staff_id or _env("DOCFAV_STAFF_ID")
+            or DOCFAV_STAFF_ID,
+            "calendar_id": calendar_id or _env("DOCFAV_CALENDAR_ID")
+            or DOCFAV_CALENDAR_ID, "status": "confirmed"}
+
+
+def _verify_appointment_record(appt, expected):
+    """Complete field-by-field verification of one Docfav
+    appointment record against what was booked (Agustin,
+    27 Dec 2026): id, patient, date, start, end, treatment/
+    service, professional/calendar and confirmed status must
+    ALL match. Returns (ok, reason). A creation id alone never
+    confirms; missing fields are incomplete, never assumed."""
+    if not isinstance(appt, dict):
+        return False, "incomplete_record"
+    for field in ("id", "client_id", "booked_from", "booked_to",
+                  "service_id", "staff_id", "calendar_id", "status"):
+        if not appt.get(field):
+            return False, "incomplete_" + field
+    if expected.get("appointment_id") and \
+            appt["id"] != expected["appointment_id"]:
+        return False, "id_mismatch"
+    if appt["client_id"] != expected.get("client_id"):
+        return False, "client_mismatch"
+    start = _parse_utc(appt.get("booked_from") or "")
+    exp_start = _parse_utc(expected.get("start_utc") or "")
+    if start is None or exp_start is None:
+        return False, "incomplete_booked_from"
+    if start.astimezone(MADRID_TZ).date() != \
+            exp_start.astimezone(MADRID_TZ).date():
+        return False, "date_mismatch"
+    if start != exp_start:
+        return False, "start_mismatch"
+    end = _parse_utc(appt.get("booked_to") or "")
+    exp_end = _parse_utc(expected.get("end_utc") or "")
+    if end is None or exp_end is None:
+        return False, "incomplete_booked_to"
+    if end != exp_end:
+        return False, "end_mismatch"
+    if appt["service_id"] != expected.get("service_id"):
+        return False, "service_mismatch"
+    if appt["staff_id"] != expected.get("staff_id"):
+        return False, "staff_mismatch"
+    if appt["calendar_id"] != expected.get("calendar_id"):
+        return False, "calendar_mismatch"
+    if appt["status"] != "confirmed":
+        return False, "status_" + str(appt["status"])
+    return True, "ok"
+
+
+def _docfav_verify_appointment(expected):
+    """Re-read Docfav and completely verify the expected cita.
+    Returns {"ok", "reason", "appointment"}. Only ok=True may
+    be communicated as confirmed: id (when known), patient,
+    date, start, end, service, staff/calendar and confirmed
+    status all verified on the re-read. Lookup failure,
+    missing data, ambiguity or any discrepancy is not ok."""
+    if not isinstance(expected, dict):
+        return {"ok": False, "reason": "incomplete_expected",
+                "appointment": None}
+    start = _parse_utc(expected.get("start_utc") or "")
+    if start is None or not expected.get("client_id") or \
+            not expected.get("end_utc") or \
+            not expected.get("service_id"):
+        return {"ok": False, "reason": "incomplete_expected",
+                "appointment": None}
+    appts = _docfav_appointments_on(start.astimezone(MADRID_TZ).date())
+    if appts is None:
+        return {"ok": False, "reason": "lookup_failed",
+                "appointment": None}
+    if expected.get("appointment_id"):
+        cand = [a for a in appts
+                if a.get("id") == expected["appointment_id"]]
+        if not cand:
+            return {"ok": False, "reason": "id_not_found",
+                    "appointment": None}
+        if len(cand) > 1:
+            return {"ok": False, "reason": "ambiguous",
+                    "appointment": None}
+        appt = cand[0]
+    else:
+        cand = [a for a in appts
+                if a.get("client_id") == expected["client_id"]
+                and _parse_utc(a.get("booked_from") or "") == start]
+        if not cand:
+            return {"ok": False, "reason": "not_found",
+                    "appointment": None}
+        if len(cand) > 1:
+            return {"ok": False, "reason": "ambiguous",
+                    "appointment": None}
+        appt = cand[0]
+    ok, reason = _verify_appointment_record(appt, expected)
+    return {"ok": ok, "reason": reason,
+            "appointment": appt if ok else None}
+
+
+def _verify_with_retries(expected):
+    """Verify, retrying re-reads only for eventual consistency
+    (lookup/not-found); data discrepancies are definitive."""
+    result = _docfav_verify_appointment(expected)
+    for _ in range(3):
+        if result.get("ok") or result.get("reason") not in (
+                "lookup_failed", "not_found", "id_not_found"):
+            break
+        time.sleep(2)
+        result = _docfav_verify_appointment(expected)
+    return result
 
 
 def _docfav_appointment_status(appointment_id, day):
     """Status of one appointment re-read from Docfav: its status
-    string, "gone" when absent, or None when unreadable."""
+    string, "gone" when absent, or None when unreadable/
+    incomplete (a missing status is never assumed confirmed)."""
     appts = _docfav_appointments_on(day)
     if appts is None:
         return None
     for appt in appts:
         if appt.get("id") == appointment_id:
-            return appt.get("status") or "confirmed"
+            return appt.get("status") or None
     return "gone"
 
 
@@ -2314,10 +2997,13 @@ def _docfav_cancel_appointment(appointment_id):
 def _docfav_day_slots(day):
     """Docfav's 15-minute slots for one Madrid date: a list of
     {"from_utc": iso, "time": "HH:MM" Madrid, "available": bool},
-    or None when Docfav could not be read (no key, unreachable, bad
-    response). Only slots inside working hours are returned - the
-    day's working hours come from Docfav itself, they are never
-    guessed here."""
+    or None when Docfav could not be read or its answer is
+    ambiguous (no key, unreachable, malformed/empty structure,
+    a slot without a parseable from_utc or a boolean available,
+    or conflicting duplicates). [] means Docfav answered and
+    shows no slots that day. Only slots Docfav returns are ever
+    offered - the day's agenda comes from Docfav itself, never
+    from fixed days/hours in this code."""
     if not _env("DOCFAV_API_KEY"):
         return None
     cal = quote(_env("DOCFAV_CALENDAR_NAME") or DOCFAV_CALENDAR_NAME)
@@ -2325,22 +3011,47 @@ def _docfav_day_slots(day):
             "calendar_name=%s&start_date=%s&end_date=%s"
             % (cal, day.isoformat(), day.isoformat()))
     data = _docfav_get(path)
-    if not data:
+    if not isinstance(data, dict):
+        return None
+    staff_list = data.get("data")
+    if not isinstance(staff_list, list) or not staff_list:
         return None
     out = []
-    for staff in data.get("data") or []:
-        for item in staff.get("available_slots") or []:
+    seen = {}
+    for staff in staff_list:
+        if not isinstance(staff, dict):
+            return None
+        items = staff.get("available_slots")
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, dict):
+                return None
             if item.get("date") != day.isoformat():
                 continue
-            for slot in item.get("slots") or []:
-                start = _parse_utc(slot.get("from_utc")
-                                   or slot.get("from"))
+            slots = item.get("slots")
+            if not isinstance(slots, list):
+                return None
+            for slot in slots:
+                if not isinstance(slot, dict):
+                    return None
+                if not isinstance(slot.get("available"), bool):
+                    return None
+                start = _parse_utc(slot.get("from_utc"))
                 if start is None:
-                    continue
+                    return None
                 local = start.astimezone(MADRID_TZ)
-                out.append({"from_utc": slot.get("from_utc"),
+                if local.date() != day:
+                    return None
+                key = slot["from_utc"]
+                if key in seen:
+                    if seen[key] != slot["available"]:
+                        return None
+                    continue
+                seen[key] = slot["available"]
+                out.append({"from_utc": key,
                             "time": local.strftime("%H:%M"),
-                            "available": bool(slot.get("available"))})
+                            "available": slot["available"]})
     out.sort(key=lambda s: s["from_utc"] or "")
     return out
 
@@ -2349,8 +3060,10 @@ def _starts_from_slots(slots, day, duration_min, part):
     """Bookable start times ("HH:MM" Madrid) from one day's slots:
     starts where `duration_min` fits in consecutive free 15-minute
     slots, in the requested part ("mañana" before 14:00, "tarde"
-    from 14:00, None = the whole day). Same-day starts less than
-    30 minutes away are skipped. [] means nothing fits."""
+    from 14:00, None = the whole day; the split only filters by
+    the patient's stated preference). Starts already past are
+    skipped; no fixed lead time or closing hour is applied -
+    Docfav decides what is bookable. [] means nothing fits."""
     need = max(1, -(-duration_min // BOOKING_SLOT_STEP_MINUTES))
     now_madrid = _madrid_now()
     starts = []
@@ -2373,8 +3086,7 @@ def _starts_from_slots(slots, day, duration_min, part):
             continue
         if part == "tarde" and hour < BOOKING_PART_SPLIT_HOUR:
             continue
-        if day == now_madrid.date() and local <= now_madrid + timedelta(
-                minutes=BOOKING_SAME_DAY_MIN_AHEAD):
+        if local <= now_madrid:
             continue
         starts.append(local.strftime("%H:%M"))
     return starts
@@ -2407,14 +3119,7 @@ def _docfav_offer_slots(day, part, duration_min):
     other = "tarde" if part == "mañana" else "mañana"
     parts = [part, other] if part in ("mañana", "tarde") else [None]
     offered = []
-    # Agustin (11 December 2026): from 17:00 Madrid the clinic
-    # closes at 20:00, so same-day slots are no longer offered -
-    # start from the next day with open agenda.
-    start_offset = 0
-    if day == _madrid_now().date() and \
-            _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR:
-        start_offset = 1
-    for offset in range(start_offset, BOOKING_LOOKAHEAD_DAYS + 1):
+    for offset in range(BOOKING_LOOKAHEAD_DAYS + 1):
         d = day + timedelta(days=offset)
         slots = _docfav_day_slots(d)
         if slots is None:
@@ -3015,31 +3720,6 @@ def _docfav_create_appointment(client_id, service_id, start_utc,
     return created.get("id")
 
 
-def _docfav_verify_appointment(client_id, start_utc):
-    """Re-read Docfav and check the appointment exists: the day's
-    appointments for this client, matching the start instant.
-    True/False, or None when the read itself failed."""
-    start = _parse_utc(start_utc)
-    if start is None:
-        return False
-    day = start.astimezone(MADRID_TZ).date()
-    path = ("/backofficeclinics/{clinic}/availability?"
-            "start_date=%sT23:00:00Z&end_date=%sT22:59:59Z&"
-            "result_type=appointments&local_start_date=%s&"
-            "local_end_date=%s"
-            % ((day - timedelta(days=1)).isoformat(), day.isoformat(),
-               day.isoformat(), day.isoformat()))
-    data = _docfav_get(path)
-    if data is None:
-        return None
-    for appt in (data.get("data") or {}).get("appointments") or []:
-        if appt.get("client_id") != client_id:
-            continue
-        if _parse_utc(appt.get("booked_from") or "") == start:
-            return True
-    return False
-
-
 def _identity_mismatch_reply(state, sender):
     """Discordancia nombre+apellido <-> telefono: no crear cliente,
     no crear cita, no confirmar. Derivar a Agustin con aviso."""
@@ -3054,6 +3734,22 @@ def _identity_mismatch_reply(state, sender):
     state = dict(state)
     state["stage"] = "escalated"
     state["takeover_until"] = _takeover_until_iso()
+    return ("failed", _team_booking_reply(state), state)
+
+
+def _verify_failed_booking(state, sender, day_iso, time_str, reason):
+    """Verification discrepancy: never confirm, record the
+    reason and derive to the human team with an alert."""
+    if sender:
+        _queue_unknown(
+            sender,
+            "REVISAR: cita sin verificar en Docfav %s %s; "
+            "motivo=%s; no se confirmo nada al paciente"
+            % (day_iso, time_str, reason))
+    state = dict(state)
+    state["stage"] = "escalated"
+    state["takeover_until"] = _takeover_until_iso()
+    state["verify_failed_reason"] = reason
     return ("failed", _team_booking_reply(state), state)
 
 
@@ -3118,21 +3814,40 @@ def _book_appointment(state, sender):
         return ("failed", _team_booking_reply(state), state)
     if not free:
         own_id = state.get("booking_client_id") or state.get("client_id")
-        if own_id and _docfav_verify_appointment(own_id, start_iso):
-            _register_reminder_appointment(
-                _docfav_find_appointment(own_id, start_iso),
-                phone=sender,
-                name=state.get("patient_name")
-                or state.get("booking_firstname"))
-            name = (state.get("patient_name")
-                    or state.get("booking_firstname")
-                    or (state.get("booking_fullname") or "").split(" ")[0])
-            confirm, state = _register_sena_link(
-                state, sender, own_id, None, day_iso, time_str, name)
-            state["stage"] = "done"
-            state["topic"] = None
-            state["booking_for"] = None
-            return ("booked", confirm, state)
+        if own_id:
+            own = _docfav_find_appointment(own_id, start_iso)
+            if own == "LOOKUP_FAILED":
+                return _verify_failed_booking(
+                    state, sender, day_iso, time_str, "lookup_failed")
+            if own:
+                # Occupied by an existing cita of this patient:
+                # confirm ONLY after complete verification.
+                expected = _expected_appointment(
+                    own_id, start_iso, end_iso, service_id,
+                    appointment_id=(own.get("id")
+                                    if isinstance(own, dict)
+                                    else None))
+                result = _verify_with_retries(expected)
+                if not result.get("ok"):
+                    return _verify_failed_booking(
+                        state, sender, day_iso, time_str,
+                        result.get("reason"))
+                verified_appt = result["appointment"]
+                _register_reminder_appointment(
+                    verified_appt, phone=sender,
+                    name=state.get("patient_name")
+                    or state.get("booking_firstname"))
+                name = (state.get("patient_name")
+                        or state.get("booking_firstname")
+                        or (state.get("booking_fullname")
+                            or "").split(" ")[0])
+                confirm, state = _register_sena_link(
+                    state, sender, own_id, verified_appt.get("id"),
+                    day_iso, time_str, name)
+                state["stage"] = "done"
+                state["topic"] = None
+                state["booking_for"] = None
+                return ("booked", confirm, state)
         offered = _docfav_offer_slots(day, state.get("part"), duration)
         if offered is None:
             return ("failed", _team_booking_reply(state), state)
@@ -3200,16 +3915,26 @@ def _book_appointment(state, sender):
     if existing == "LOOKUP_FAILED":
         return ("failed", _team_booking_reply(state), state)
     if existing:
+        # Retry/existing cita: complete verification before any
+        # confirmation; a discrepancy derives, never confirms.
+        expected = _expected_appointment(
+            client_id, start_iso, end_iso, service_id,
+            appointment_id=(existing.get("id")
+                            if isinstance(existing, dict) else None))
+        result = _verify_with_retries(expected)
+        if not result.get("ok"):
+            return _verify_failed_booking(
+                state, sender, day_iso, time_str, result.get("reason"))
+        verified_appt = result["appointment"]
         _register_reminder_appointment(
-            existing, phone=sender,
+            verified_appt, phone=sender,
             name=state.get("patient_name")
             or state.get("booking_firstname"))
         name = (state.get("patient_name")
                 or state.get("booking_firstname")
                 or (state.get("booking_fullname") or "").split(" ")[0])
         confirm, state = _register_sena_link(
-            state, sender, client_id,
-            existing.get("id") if isinstance(existing, dict) else None,
+            state, sender, client_id, verified_appt.get("id"),
             day_iso, time_str, name)
         state["stage"] = "done"
         state["topic"] = None
@@ -3221,9 +3946,9 @@ def _book_appointment(state, sender):
     created_appt = _docfav_create_appointment_retry(
         client_id, service_id, start_iso, end_iso)
     appt_id = created_appt if isinstance(created_appt, str) else None
-    if isinstance(created_appt, dict):
+    if isinstance(created_appt, (dict, list)):
         existing = created_appt
-    if not appt_id and not isinstance(existing, dict):
+    if not appt_id and not isinstance(existing, (dict, list)):
         if sender:
             _queue_unknown(
                 sender,
@@ -3235,25 +3960,19 @@ def _book_appointment(state, sender):
         state["stage"] = "escalated"
         state["takeover_until"] = _takeover_until_iso()
         return ("failed", _team_booking_reply(state), state)
-    verified = _docfav_verify_appointment(client_id, start_iso)
-    for _ in range(3):
-        if verified:
-            break
-        time.sleep(2)
-        verified = _docfav_verify_appointment(client_id, start_iso)
-    if not verified:
-        # Created (or possibly created) but NOT verified on re-read:
-        # never confirm an unverified cita to the patient. Alert
-        # Agustin; the idempotency check above prevents a duplicate
-        # if the patient writes again.
-        if sender:
-            _queue_unknown(
-                sender,
-                "REVISAR: cita creada sin verificar en Docfav %s %s"
-                % (day_iso, time_str))
-        state["stage"] = "escalated"
-        state["takeover_until"] = _takeover_until_iso()
-        return ("failed", _team_booking_reply(state), state)
+    # A creation id is NOT enough: re-read and verify id,
+    # patient, date, start, end, service, staff/calendar and
+    # confirmed status before confirming anything.
+    expected = _expected_appointment(
+        client_id, start_iso, end_iso, service_id,
+        appointment_id=appt_id or (existing.get("id")
+                                   if isinstance(existing, dict)
+                                   else None))
+    result = _verify_with_retries(expected)
+    if not result.get("ok"):
+        return _verify_failed_booking(
+            state, sender, day_iso, time_str, result.get("reason"))
+    verified_appt = result["appointment"]
     # Agustin (11 December 2026, Paula case): once the appointment
     # is closed, send the Docfav pre-confirmation message
     # ("Confirmacion de cita 2") with the patient's name and the
@@ -3264,15 +3983,12 @@ def _book_appointment(state, sender):
             or state.get("booking_firstname")
             or (state.get("booking_fullname") or "").split(" ")[0])
     _register_reminder_appointment(
-        {"id": appt_id or (existing.get("id")
-                           if isinstance(existing, dict) else None),
-         "client_id": client_id, "client_name": name,
-         "client_phone": sender, "service_name": service_name,
-         "status": "confirmed", "booked_from": start_iso})
+        dict(verified_appt, client_name=name, client_phone=sender,
+             service_name=verified_appt.get("service_name")
+             or service_name),
+        phone=sender, name=name)
     confirm, state = _register_sena_link(
-        state, sender, client_id,
-        appt_id or (existing.get("id")
-                    if isinstance(existing, dict) else None),
+        state, sender, client_id, verified_appt.get("id"),
         day_iso, time_str, name)
     state["stage"] = "done"
     state["topic"] = None
@@ -4335,16 +5051,12 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     state["booking_service_name"] = service_name
     state["booking_duration"] = duration
     state["booking_date"] = day.isoformat()
-    # Agustin (11 December 2026): from 17:00 Madrid the clinic
-    # closes at 20:00, so same-day slots are no longer offered.
-    cutoff_today = (day == _madrid_now().date() and
-                    _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR)
     # Día concreto + franja sin hueco (Agustin, 27 Dec 2026): say
     # so in the same message and offer real alternatives - same
     # day in the other part and/or next days in her part. Never
     # derive as unknown, never promise slots without giving them.
     _part0 = state.get("part")
-    if _part0 in ("mañana", "tarde") and not cutoff_today:
+    if _part0 in ("mañana", "tarde"):
         _day_slots = _docfav_day_slots(day)
         if _day_slots is not None:
             _mine = _spaced_starts(_starts_from_slots(
@@ -4407,7 +5119,7 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
         if sender:
             _queue_unknown(sender, "REVISAR: Docfav no responde al ofrecer huecos")
         return (_team_booking_reply(state), state)
-    if prefer_last and not cutoff_today:
+    if prefer_last:
         slots = _docfav_day_slots(day)
         if slots is None:
             state["stage"] = "done"
@@ -4437,17 +5149,6 @@ def _offer_day_slots(state, day, sender, prefer_last=False):
     state["slots_clarify_count"] = 0
     state.pop("pending_slot_time", None)
     state["stage"] = "slots"
-    if cutoff_today:
-        # Same-day offers stopped at the cutoff: say so plainly and
-        # offer from tomorrow on (Agustin, 11 December 2026).
-        if _lang_en(state):
-            return ("It's too late for today, so I'll look from "
-                    "tomorrow onwards. The closest availability is "
-                    "on %s. Would any of those suit you?"
-                    % _options(state, offered), state)
-        return ("Por hoy ya es tarde, así que te busco a partir de "
-                "mañana. Lo más cercano que hay es %s. ¿Te viene bien "
-                "alguno?" % _options(state, offered), state)
     if offered[0]["date"] == day.isoformat():
         # The offer may have fallen back to the other part of the
         # day (no morning slots, so an afternoon one): say so, never
@@ -4596,9 +5297,6 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
         parts = constraints.get(day.weekday())
         if not parts:
             continue
-        if offset == 0 and _madrid_now().hour >= \
-                BOOKING_SAME_DAY_CUTOFF_HOUR:
-            continue
         slots = _docfav_day_slots(day)
         if slots is None:
             state["stage"] = "done"
@@ -4658,10 +5356,6 @@ def _collect_period_slots(start, end, duration, part, exclude=None,
     per_day = []
     day = start
     while day <= end and len(per_day) < 6:
-        if day == today and _madrid_now().hour >= \
-                BOOKING_SAME_DAY_CUTOFF_HOUR:
-            day += timedelta(days=1)
-            continue
         slots = _docfav_day_slots(day)
         if slots is None:
             return None
@@ -5082,10 +5776,6 @@ def _slots_reply(norm, state, text, sender):
             except (TypeError, ValueError):
                 day = None
         if day is not None:
-            if day == _madrid_now().date() and \
-                    _madrid_now().hour >= BOOKING_SAME_DAY_CUTOFF_HOUR:
-                return _offer_day_slots(state, day + timedelta(days=1),
-                                        sender, _prefers_last(norm))
             free = _docfav_is_start_free(day, want, duration)
             if free is None:
                 return (_team_booking_reply(state), state)
@@ -6236,7 +6926,8 @@ def _postpone_or_comparing_reply(norm, state):
                          # "mejor el miercoles" si ofrece huecos.
                          "mejor el lunes", "mejor el martes",
                          "mejor el miercoles", "mejor el jueves",
-                         "mejor el viernes", "prefiero el lunes",
+                         "mejor el viernes", "mejor el sabado",
+                         "mejor el domingo", "prefiero el lunes",
                          "prefiero el martes", "prefiero el miercoles",
                          "prefiero el jueves", "prefiero el viernes",
                          "me viene bien el lunes",
@@ -6244,9 +6935,12 @@ def _postpone_or_comparing_reply(norm, state):
                          "me viene bien el miercoles",
                          "me viene bien el jueves",
                          "me viene bien el viernes",
+                         "me viene bien el sabado",
+                         "me viene bien el domingo",
                          "actually wednesday", "actually tuesday",
                          "actually thursday", "actually friday",
-                         "actually monday")
+                         "actually monday", "actually saturday",
+                         "actually sunday")
     _postpone_phrases = (
         "recontacto", "te aviso", "lo pienso", "me lo pienso",
         "lo consulto", "te escribo", "me pongo en contacto",
@@ -6612,11 +7306,10 @@ def _booking_intent(norm, state, text, topics, sender=None):
         if topics:
             state["booking_for"] = topics[0]
         state["topic"] = "reserva"
-        # First working day with a free slot, real Docfav hours.
+        # First day with a free slot per Docfav (any weekday:
+        # Docfav alone decides which days have agenda).
         for offset in range(14):
             day = _madrid_now().date() + timedelta(days=offset)
-            if day.weekday() >= 5:
-                continue
             reply, state2 = _offer_day_slots(state, day, sender)
             if state2.get("booking_slots"):
                 return reply, state2
@@ -6793,11 +7486,21 @@ def _fresh_next_appointment(state, sender):
         return state.get("next_appointment"), state, False
     nxt = _docfav_next_appointment(client_id)
     state = dict(state)
+    if nxt == "LOOKUP_FAILED":
+        # Unknown, not "no cita": keep whatever was known, flag
+        # it, and report unchecked so callers derive instead of
+        # asserting the patient has no appointment.
+        state["docfav_lookup_unknown"] = True
+        return None, state, False
+    state.pop("docfav_lookup_unknown", None)
     if nxt:
         state["next_appointment"] = nxt
         state["next_date"] = nxt["date"]
         state["next_time"] = nxt["time"]
         state["next_service"] = nxt["service"]
+        _authorize_confirmation(state, nxt.get("id"),
+                                nxt.get("date"), nxt.get("time"),
+                                kind="existing", sender=sender)
     else:
         state["next_appointment"] = None
         state["next_date"] = None
@@ -6845,6 +7548,9 @@ def _execute_cancel(state, sender, text, appt):
                  change_appointment=None, next_appointment=None,
                  next_date=None, next_time=None, next_service=None,
                  takeover_until=_takeover_until_iso())
+    _authorize_confirmation(state, appt.get("id"),
+                            appt.get("date"), appt.get("time"),
+                            kind="cancelled", sender=sender)
     return _wrap([
         "Listo, tu cita del %s quedó cancelada." % _appt_when_es(appt),
         "Cuando quieras retomarla, escríbenos y te buscamos hueco.",
@@ -6869,6 +7575,9 @@ def _execute_move(state, sender, text, appt, day, time_str):
     end_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     if appt.get("date") == day.isoformat() and \
             appt.get("time") == time_str:
+        _authorize_confirmation(state, appt.get("id"),
+                                appt.get("date"), appt.get("time"),
+                                kind="existing", sender=sender)
         return _wrap(["Tu cita ya está para el %s."
                       % _format_fecha_larga(day.isoformat(), time_str)],
                      dict(state, stage="done", change_appointment=None))
@@ -6888,6 +7597,10 @@ def _execute_move(state, sender, text, appt, day, time_str):
                 return _change_fail(state, sender, text,
                                     "Docfav no responde al mover la cita")
             if not offered:
+                _authorize_confirmation(state, appt.get("id"),
+                                        appt.get("date"),
+                                        appt.get("time"),
+                                        kind="existing", sender=sender)
                 return _wrap([
                     "Ese hueco está ocupado y no queda ninguno libre "
                     "en los próximos días. Tu cita sigue como estaba, "
@@ -6896,6 +7609,10 @@ def _execute_move(state, sender, text, appt, day, time_str):
             state = dict(state, stage="change_slots",
                          change_appointment=appt,
                          booking_slots=offered)
+            _authorize_confirmation(state, appt.get("id"),
+                                    appt.get("date"),
+                                    appt.get("time"),
+                                    kind="existing", sender=sender)
             return _wrap([
                 "Ese hueco está ocupado. Lo más cercano que hay es "
                 "%s. ¿Te viene bien alguno? Tu cita actual sigue "
@@ -6909,15 +7626,23 @@ def _execute_move(state, sender, text, appt, day, time_str):
                 return _change_fail(
                     state, sender, text,
                     "no se pudo crear la nueva cita al moverla")
-    verified = _docfav_verify_appointment(client_id, start_iso)
-    for _ in range(3):
-        if verified:
-            break
-        time.sleep(2)
-        verified = _docfav_verify_appointment(client_id, start_iso)
-    if not verified:
-        return _change_fail(state, sender, text,
-                            "nueva cita sin verificar al moverla")
+    # Complete verification of the NEW cita before cancelling
+    # the old one or communicating the change as confirmed.
+    expected = _expected_appointment(
+        client_id, start_iso, end_iso, service_id,
+        appointment_id=(new_id if 'new_id' in locals() and new_id
+                        else (existing.get("id")
+                              if isinstance(existing, dict)
+                              else None)),
+        staff_id=appt.get("staff_id"), calendar_id=appt.get(
+            "calendar_id"))
+    result = _verify_with_retries(expected)
+    if not result.get("ok"):
+        return _change_fail(
+            state, sender, text,
+            "nueva cita sin verificar al moverla; motivo=%s; "
+            "la anterior no se cancelo" % result.get("reason"))
+    verified_appt = result["appointment"]
     old_day = date.fromisoformat(appt["date"])
     if not _docfav_cancel_appointment(appt["id"]):
         status = _docfav_appointment_status(appt["id"], old_day)
@@ -6932,14 +7657,12 @@ def _execute_move(state, sender, text, appt, day, time_str):
             "nueva cita creada pero la anterior sigue activa")
     _cancel_reminders_for(appt["id"])
     _register_reminder_appointment(
-        {"id": new_id if 'new_id' in locals() else (
-            existing.get("id") if isinstance(existing, dict)
-            else None),
-         "client_id": client_id,
-         "client_name": state.get("patient_name"),
-         "client_phone": sender,
-         "service_name": appt.get("service"),
-         "status": "confirmed", "booked_from": start_iso})
+        dict(verified_appt,
+             client_name=state.get("patient_name"),
+             client_phone=sender,
+             service_name=verified_appt.get("service_name")
+             or appt.get("service")),
+        phone=sender, name=state.get("patient_name"))
     if sender:
         _queue_unknown(
             sender,
@@ -6953,6 +7676,8 @@ def _execute_move(state, sender, text, appt, day, time_str):
                  next_date=day.isoformat(), next_time=time_str,
                  next_service=appt.get("service"),
                  takeover_until=_takeover_until_iso())
+    _authorize_confirmation(state, verified_appt.get("id"),
+                            day.isoformat(), time_str, kind="moved", sender=sender)
     return _wrap([
         "Listo, tu cita quedó cambiada para el %s."
         % _format_fecha_larga(day.isoformat(), time_str),
@@ -6968,6 +7693,9 @@ def _offer_change_slots(state, sender, text, appt, day, part):
         return _change_fail(state, sender, text,
                             "Docfav no responde al mover la cita")
     if not offered:
+        _authorize_confirmation(state, appt.get("id"),
+                                appt.get("date"), appt.get("time"),
+                                kind="existing", sender=sender)
         return _wrap([
             "No queda ningún hueco libre en los próximos días. "
             "Tu cita sigue como estaba, para el %s."
@@ -6975,6 +7703,9 @@ def _offer_change_slots(state, sender, text, appt, day, part):
             dict(state, stage="done", change_appointment=None))
     state = dict(state, stage="change_slots", change_appointment=appt,
                  booking_slots=offered, part=part)
+    _authorize_confirmation(state, appt.get("id"),
+                            appt.get("date"), appt.get("time"),
+                            kind="existing", sender=sender)
     return _wrap([
         "Claro. Tu cita es el %s. Tengo hueco %s. ¿Cuál te viene "
         "mejor?" % (_appt_when_es(appt),
@@ -6998,9 +7729,26 @@ def _change_cancel_reply(norm, state, text, sender):
                             "penalizacion por cancelar")):
         return None
     appt = state.get("change_appointment") if in_change else None
+    checked = True
     if not appt:
         appt, state, checked = _fresh_next_appointment(state, sender)
     if not appt:
+        if not checked or state.get("docfav_lookup_unknown"):
+            # Docfav could not be read: UNKNOWN. Never assert
+            # there is no cita; derive to a human.
+            if sender:
+                _queue_unknown(
+                    sender,
+                    "REVISAR: pidió %s pero Docfav no responde, "
+                    "cita próxima desconocida: %s"
+                    % ("cancelar" if wants_cancel else "mover",
+                       text))
+            return _wrap([
+                "Ahora mismo no puedo comprobar tu cita en la "
+                "agenda. Se lo paso al doctor para que lo revise "
+                "y te confirme."],
+                dict(state, stage="escalated", greeted=True,
+                     takeover_until=_takeover_until_iso()))
         if sender:
             _queue_unknown(
                 sender,
@@ -7085,6 +7833,9 @@ def _change_cancel_reply(norm, state, text, sender):
     if stage == "change_part":
         return _wrap([
             "¿Prefieres por las mañanas o por las tardes?"], state)
+    _authorize_confirmation(state, appt.get("id"),
+                            appt.get("date"), appt.get("time"),
+                            kind="existing", sender=sender)
     return _wrap([
         "Claro, te la muevo. Tu cita es el %s. ¿Prefieres por las "
         "mañanas o por las tardes?" % _appt_when_es(appt)],
@@ -7217,9 +7968,15 @@ def generate_replies(text, state=None, sender=None):
         if sender:
             _queue_unknown(sender, "REVISAR derivacion: " + text)
         return _wrap([HUMAN_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
-    saturday = _saturday_hours_reply(norm)
-    if saturday:
-        return _wrap(saturday, state)
+    agenda_days = _agenda_days_info_reply(norm, state)
+    if agenda_days:
+        return _wrap(agenda_days[0], agenda_days[1])
+    general_hours = _general_hours_info_reply(norm, state)
+    if general_hours:
+        return _wrap(general_hours[0], general_hours[1])
+    weekday_hours = _weekday_hours_reply(norm, state)
+    if weekday_hours:
+        return _wrap(weekday_hours[0], weekday_hours[1])
     appt_info = _appointment_info_reply(norm, state, sender)
     if appt_info:
         return _wrap([appt_info[0]], appt_info[1])
@@ -7839,27 +8596,53 @@ def _claude_system_prompt(state, text):
         "48h antes es solo un mensaje para que abonen; internamente "
         "ninguna cita se cancela por falta de pago. No la ofrezcas "
         "en el primer mensaje.\n"
-        "- Horario de atención (Agustin, 21 de diciembre de 2026, "
-        "caso Janis): la clínica abre de martes a viernes; por el "
-        "momento no estamos atendiendo los sábados. Si preguntan "
-        "por sábados, dilo así con naturalidad, sin ofrecer huecos "
-        "de sábado y sin preguntar mañanas o tardes como si "
-        "pudiera venir entre semana cuando ya dijo que no puede. "
-        "Un tratamiento pasado mencionado sin síntomas (por "
-        "ejemplo, hialurónico en labios en marzo que bajó y "
-        "quiere retocar) NO es urgencia post tratamiento: es "
-        "información o cita, y si bajó el producto eso "
-        "deberíamos verlo con el doctor. Solo hay urgencia si "
-        "reporta síntomas o un efecto adverso presente. "
-        "Cuando "
-        "el paciente muestra interés en reservar, pregunta primero "
-        "\"¿Prefieres por las mañanas o por las tardes?\" y solo "
-        "después el día. NUNCA inventes un día ni una hora ni "
-        "confirmes una cita por tu cuenta: el sistema comprueba la "
-        "disponibilidad real en Docfav y ofrece solo huecos libres, y "
-        "la cita se crea en Docfav cuando el paciente confirma. Los "
-        "tratamientos casi siempre pueden hacerse el mismo día de la "
-        "valoración.\n"
+        "- DOCFAV ES LA ÚNICA FUENTE DE VERDAD DE LA AGENDA "
+        "(Agustin, 27 de diciembre de 2026; REEMPLAZA cualquier "
+        "regla anterior de días u horarios fijos, incluidas las "
+        "excepciones de lunes/miércoles y el sábado cerrado): "
+        "ningún día de la semana está codificado como abierto o "
+        "cerrado y no hay horas fijas de apertura o cierre. Para "
+        "cualquier día que nombre la paciente, la disponibilidad "
+        "se consulta en Docfav y solo se ofrecen los huecos que "
+        "Docfav devuelva libres para el tratamiento, la duración "
+        "y el profesional correspondientes. Nunca digas que la "
+        "clínica abre o no abre un día, ni un horario habitual "
+        "distinto del informativo aprobado abajo, sin que Docfav "
+        "lo haya devuelto para esa fecha "
+        "concreta; si Docfav no devuelve disponibilidad, hay un "
+        "error de consulta o la respuesta es ambigua, no "
+        "inventes horarios ni ofrezcas citas: comunica que no "
+        "puedes verificar la agenda en ese momento. Si Agustin "
+        "abre un sábado, cierra un miércoles o cambia cualquier "
+        "horario en Docfav, te adaptas automáticamente al "
+        "consultarlo, sin reglas fijas. Pregunta general de "
+        "días/hora en que atiende el médico o a qué hora se lo "
+        "encuentra, sin pedir disponibilidad ni cita, es "
+        "información: no ofrezcas huecos; responde solo el "
+        "horario habitual informativo aprobado: martes de 10:30 "
+        "a 20:00 y miércoles, jueves y viernes de 15:30 a 20:00, "
+        "y pide el día concreto para confirmar si ese día tiene "
+        "agenda. Ese horario habitual NUNCA decide apertura ni "
+        "oferta: disponibilidad, cita y huecos se chequean "
+        "siempre en Docfav y solo se ofrecen huecos reales que "
+        "Docfav devuelva; recién si nombra un día o pide turno "
+        "ofrece huecos reales de Docfav. Mañana/tarde es solo la "
+        "preferencia de la paciente para filtrar huecos reales, "
+        "no una regla de apertura. Un tratamiento pasado "
+        "mencionado sin síntomas (por ejemplo, hialurónico en "
+        "labios en marzo que bajó y quiere retocar) NO es "
+        "urgencia post tratamiento: es información o cita, y si "
+        "bajó el producto eso deberíamos verlo con el doctor. "
+        "Solo hay urgencia si reporta síntomas o un efecto "
+        "adverso presente. Cuando el paciente muestra interés "
+        "en reservar, pregunta primero \"¿Prefieres por las "
+        "mañanas o por las tardes?\" y solo después el día. "
+        "NUNCA inventes un día ni una hora ni confirmes una "
+        "cita por tu cuenta: el sistema comprueba la "
+        "disponibilidad real en Docfav y ofrece solo huecos "
+        "libres, y la cita se crea en Docfav cuando el paciente "
+        "confirma. Los tratamientos casi siempre pueden hacerse "
+        "el mismo día de la valoración.\n"
         "- Cuando la conversación está pactando una cita (el paciente "
         "ya pidió disponibilidad, día u hora, o está eligiendo entre "
         "huecos), la PRIORIDAD es cerrar la cita: no cambies de tema, "
@@ -7879,8 +8662,9 @@ def _claude_system_prompt(state, text):
         "información. Si habla de otra persona (una amiga, un "
         "familiar), no indagues su caso: dile que el doctor lo ve con "
         "esa persona en consulta y vuelve a la cita de la paciente. A "
-        "partir de las 17:00 no ofrezcas huecos para hoy (la consulta "
-        "cierra a las 20:00): busca desde el próximo día con agenda.\n"
+        "huecos de hoy solo se ofrecen si Docfav los devuelve "
+        "libres y aún no han pasado; ningún corte horario fijo "
+        "los descarta.\n"
         "- Pacientes que llegan por un formulario de contacto o un "
         "anuncio (mencionan el formulario, el anuncio, o piden una "
         "valoración de un tratamiento concreto sin conocerlo): dales "
@@ -7906,7 +8690,7 @@ def _claude_system_prompt(state, text):
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
-        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real: miércoles solo de tarde, libres 17:30 y 18:15, y ella eligió mañana), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
+        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real del 27 dic: ese miércoles Docfav solo devolvía tarde, libres 17:30 y 18:15, y ella eligió mañana; no es una regla fija de los miércoles), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco en el periodo, dilo claramente y ofrece la primera opción real posterior dejándolo claro. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
         "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si en esa franja no hay hueco explícalo y ofrece una alternativa real aclarando que es de otra franja o posterior. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
@@ -8361,9 +9145,18 @@ def generate_replies_claude(text, state=None, sender=None):
             _queue_unknown(sender, "REVISAR derivacion: " + text)
         return _wrap([HUMAN_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
-    saturday = _saturday_hours_reply(norm)
-    if saturday:
-        return _wrap(saturday, state) + ("script-learned",)
+    agenda_days = _agenda_days_info_reply(norm, state)
+    if agenda_days:
+        return _wrap(agenda_days[0],
+                     agenda_days[1]) + ("script-learned",)
+    general_hours = _general_hours_info_reply(norm, state)
+    if general_hours:
+        return _wrap(general_hours[0],
+                     general_hours[1]) + ("script-learned",)
+    weekday_hours = _weekday_hours_reply(norm, state)
+    if weekday_hours:
+        return _wrap(weekday_hours[0],
+                     weekday_hours[1]) + ("script-learned",)
     appt_info = _appointment_info_reply(norm, state, sender)
     if appt_info:
         return _wrap([appt_info[0]], appt_info[1]) + ("script-learned",)
@@ -8551,7 +9344,7 @@ def _derivation_said(state):
     return False
 
 
-def _validate_replies(texts, text, state):
+def _validate_replies(texts, text, state, sender=None):
     """Pre-send validator (Agustin, 16 December 2026, Claudia case):
     contextualize the whole conversation; if the patient asks for
     information, no cita is offered - a cita is offered only as the
@@ -8650,18 +9443,86 @@ def _validate_replies(texts, text, state):
             or "confirmarlo con el doctor" in _norm(t)
             or "respuesta exacta" in _norm(t))]
     cleaned = []
+    _blocked_confirmation = False
+    _auth_consumed = [False]
+
+    def _claim_ok(pn):
+        # Single-use: the first authorized confirmation consumes
+        # the authorization; a second claim in the same batch
+        # (or any later one) needs a fresh verification.
+        if _auth_consumed[0]:
+            return False
+        if _confirmation_authorized_for(state, pn, sender=sender):
+            _auth_consumed[0] = True
+            auth = state.get("_confirmation_authorized")
+            if isinstance(auth, dict):
+                auth["consumed"] = True
+            return True
+        return False
+
+    _slot_times = {
+        str(o.get("time")) for o in (state.get("booking_slots")
+                                     or []) if isinstance(o, dict)}
+    _slot_dates = {
+        str(o.get("date")) for o in (state.get("booking_slots")
+                                     or []) if isinstance(o, dict)}
+    _booking_ctx = bool(
+        state.get("stage") in (
+            "part", "day", "slots", "name", "change_slots",
+            "change_part", "motive_part", "motive_day", "done",
+            "escalated")
+        or state.get("booking_slots") or state.get("booking_date")
+        or state.get("change_appointment")
+        or state.get("next_appointment")
+        or _availability_question(norm)
+        or _mentions_availability(norm) or _mentions_day(norm)
+        or _part_of_day(norm)
+        or _contains_any(norm, (
+            "cita", "reservar", "agendar", "hueco", "turno",
+            "appointment", "book", "reschedule", "cancel",
+            "mover", "cancelar", "confirmo", "vale", "17", "18"))
+        or _claim_times(norm))
     for t in texts:
         # Approved booking confirmation (Agustin, 19 Dec 2026):
         # exact multi-section format, exempt from the 1-6 lines
-        # rule and from sentence re-joining, which would destroy
-        # its blank lines.
-        if "Tu cita es:" in t and "Link de pago:" in t:
-            cleaned.append(t)
+        # rule ONLY when deterministic code authorized it after
+        # complete Docfav verification (27 Dec 2026). The same
+        # format produced by the model without that authorization
+        # is blocked whole.
+        if ("Tu cita es:" in t and "Link de pago:" in t) or (
+                "Your appointment is:" in t
+                and "Payment link:" in t):
+            if _claim_ok(_norm(t)):
+                cleaned.append(t)
+            else:
+                _blocked_confirmation = True
             continue
         parts = re.split(r"(?<=[.!?])\s+", t)
         keep = []
         for part in parts:
             pn = _norm(part)
+            # Deterministic confirmation protection (27 Dec
+            # 2026): natural-language confirmation claims are
+            # blocked unless code authorized this exact verified
+            # cita. The prompt cannot override this.
+            if _is_confirmation_claim(
+                    pn, booking_ctx=_booking_ctx,
+                    slot_times=_slot_times,
+                    slot_dates=_slot_dates, raw=part) and not _claim_ok(pn):
+                _blocked_confirmation = True
+                continue
+            # Model slot offers with a concrete time that Docfav
+            # did not return (not in the offered booking_slots)
+            # are blocked; deterministic Docfav offers pass.
+            _offer_times = re.findall(
+                r"\b(\d{1,2})[: ](\d{2})\b", pn)
+            if _offer_times and any(
+                    re.search(pat, pn)
+                    for pat in _SLOT_OFFER_PATTERNS) and not all(
+                        "%02d:%s" % (int(h), m) in _slot_times
+                        for h, m in _offer_times):
+                _blocked_confirmation = True
+                continue
             if info_intent and ("manana" in pn and "tarde" in pn or
                                 "busco un hueco" in pn or
                                 "que dia te viene" in pn):
@@ -8716,6 +9577,48 @@ def _validate_replies(texts, text, state):
                     continue
                 _derivation_said_flag = True
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
+                continue
+            # DOCFAV ONLY (27 Dec 2026): a generic fixed-schedule
+            # claim from the model is blocked - opening days/hours
+            # exist only as slots Docfav returns for a concrete
+            # date. Concrete-date replies ("ese sábado no queda
+            # hueco") do not match these generic patterns. Sole
+            # exception: Agustin's exact usual informative
+            # schedule (Tue 10:30-20:00, Wed/Thu/Fri 15:30-20:00),
+            # and only when no other fixed claim rides along.
+            _approved_hours = (
+                ("martes de 10 30 a 20 00" in pn
+                 and "miercoles jueves y viernes de 15 30 a 20 00"
+                 in pn)
+                or ("tuesdays from 10 30 to 20 00" in pn
+                    and "wednesdays thursdays and fridays from "
+                    "15 30 to 20 00" in pn))
+            _other_fixed = re.search(
+                    r"\bno\s+(?:atendemos|abrimos)\s+"
+                    r"(?:los|las|el|la)\b"
+                    r"|\b(?:abrimos|atendemos|cerramos)\s+"
+                    r"(?:de|a las|los|las)\b"
+                    r"|\bopen\s+(?:monday|tuesday|wednesday|"
+                    r"thursday|friday|saturday|sunday)\b"
+                    r"|\bclosed\s+on\s+(?:mondays|tuesdays|"
+                    r"wednesdays|thursdays|fridays|saturdays|"
+                    r"sundays)\b", pn)
+            if (_approved_hours and not _other_fixed):
+                pass
+            elif re.search(
+                    r"\b(?:clinica|consulta)\s+(?:abre|cierra|"
+                    r"atiende|no abre|no atiende)\b"
+                    r"|\bno\s+(?:atendemos|abrimos|atendemos)\s+"
+                    r"(?:los|las|el|la)\b"
+                    r"|\b(?:abrimos|atendemos|cerramos)\s+"
+                    r"(?:de|a las|los|las)\b"
+                    r"|\bhorario\s+(?:habitual|de atencion)\b"
+                    r"|\bopening hours are\b"
+                    r"|\bopen\s+(?:monday|tuesday|wednesday|"
+                    r"thursday|friday|saturday|sunday)\b"
+                    r"|\bclosed\s+on\s+(?:mondays|tuesdays|"
+                    r"wednesdays|thursdays|fridays|saturdays|"
+                    r"sundays)\b", pn):
                 continue
             if _contains_any(pn, ("dejemos reservado", "lo dejamos reservado",
                                   "sin mezclarlo", "eso ya es otro tema",
@@ -8846,6 +9749,14 @@ def _validate_replies(texts, text, state):
     if not cleaned and _pc_validator:
         _pc0 = _pc_validator[0]
         cleaned = list(_pc0) if isinstance(_pc0, list) else [_pc0]
+    # Authorization is single-batch and never persisted.
+    state.pop("_confirmation_authorized", None)
+    if _blocked_confirmation and not cleaned:
+        state["stage"] = "escalated"
+        state["takeover_until"] = _takeover_until_iso()
+        cleaned = [
+            "Ahora mismo no puedo confirmarte una cita. Se lo "
+            "paso al doctor para que lo revise y te confirme."]
     return cleaned
 
 
@@ -8877,13 +9788,55 @@ def _split_long_message(text):
 def _generate_replies_routed(text, state, sender):
     texts, state, engine = _generate_replies_routed_inner(
         text, state, sender)
-    return _validate_replies(texts, text, state), state, engine
+    return _validate_replies(texts, text, state,
+                             sender=sender), state, engine
+
+
+def _docfav_unknown_booking_guard(text, state, sender):
+    """Docfav unknown + booking/change intent -> derive.
+
+    When the patient/next-cita lookup failed, Alba must not
+    assert there is no cita nor offer another booking based on
+    that failed read (Agustin, 27 Dec 2026). Pure information
+    (treatment/price) still answers normally."""
+    if not state.get("docfav_lookup_unknown"):
+        return None
+    norm = _norm(text)
+    bookingish = (
+        _availability_question(norm)
+        or _mentions_availability(norm)
+        or _contains_any(norm, _CANCEL_PHRASES + _MOVE_PHRASES)
+        or _contains_any(norm, (
+            "quiero una cita", "quiero cita", "pedir cita",
+            "pedir una cita", "reservar", "agendar", "hueco",
+            "mi cita", "tengo cita", "book an appointment",
+            "book appointment", "my appointment", "reschedule",
+            "cancel my appointment"))
+        or state.get("stage") in (
+            "part", "day", "slots", "name", "change_slots",
+            "change_part", "motive_part", "motive_day"))
+    if not bookingish:
+        return None
+    if sender:
+        _queue_unknown(
+            sender,
+            "REVISAR: Docfav no responde, estado de citas "
+            "desconocido; no se ofrecio reserva: %s" % text)
+    replies, state = _wrap([
+        "Ahora mismo no puedo comprobar tus citas en la agenda. "
+        "Se lo paso al doctor para que lo revise y te confirme."],
+        dict(state, stage="escalated", greeted=True,
+             takeover_until=_takeover_until_iso()))
+    return replies, state, "script"
 
 
 def _generate_replies_routed_inner(text, state, sender):
     """Reply routing: Claude first when ANTHROPIC_API_KEY is set,
     script engine otherwise, and script engine as fallback on any
     Claude error. Returns (texts, new_state, engine)."""
+    _guard = _docfav_unknown_booking_guard(text, state, sender)
+    if _guard is not None:
+        return _guard
     if not _claude_enabled():
         texts, state = generate_replies(text, state, sender=sender)
         return texts, state, "script"
@@ -9397,6 +10350,25 @@ def _cancel_reminders_for(appointment_id):
     return changed
 
 
+def _appointment_record_verified(appt):
+    """True only for a complete Docfav record with confirmed
+    status: id, patient, start, end, service, staff/calendar
+    all present. Used before reminders communicate a cita."""
+    if not isinstance(appt, dict):
+        return False
+    expected = {"appointment_id": appt.get("id"),
+                "client_id": appt.get("client_id"),
+                "start_utc": appt.get("booked_from"),
+                "end_utc": appt.get("booked_to"),
+                "service_id": appt.get("service_id"),
+                "staff_id": appt.get("staff_id"),
+                "calendar_id": appt.get("calendar_id")}
+    if not all(expected.values()):
+        return False
+    ok, _reason = _verify_appointment_record(appt, expected)
+    return ok
+
+
 def _register_reminder_appointment(appt, phone=None, name=None):
     """Create/update the 48h+24h tasks for ONE confirmed cita the
     moment Alba confirms or moves it, without reconciling (and
@@ -9410,7 +10382,10 @@ def _register_reminder_appointment(appt, phone=None, name=None):
             appt["client_phone"] = phone
         if name and not appt.get("client_name"):
             appt["client_name"] = name
-        appt.setdefault("status", "confirmed")
+        # Only a completely verified confirmed cita registers
+        # reminders; status is never assumed.
+        if not _appointment_record_verified(appt):
+            return 0
         return _sync_reminders([appt], reconcile=False)
     except Exception:
         return 0
@@ -9435,7 +10410,7 @@ def _sync_reminders(appointments, now=None, reconcile=True):
         if not appt_id or start is None:
             continue
         seen.add(appt_id)
-        status = appt.get("status") or "confirmed"
+        status = appt.get("status")
         date_key = start.astimezone(MADRID_TZ).strftime(
             "%Y-%m-%d %H:%M")
         phone = re.sub(r"\D", "", str(
@@ -9444,7 +10419,7 @@ def _sync_reminders(appointments, now=None, reconcile=True):
             phone = "34" + phone
         name = (appt.get("client_name") or "").strip()
         first = name.split()[0] if name else None
-        if status not in ("cancelled", "no_show") and start > now \
+        if status == "confirmed" and start > now \
                 and (not phone or not first):
             cphone, cname = _docfav_client_contact(
                 appt.get("client_id"))
@@ -9454,7 +10429,9 @@ def _sync_reminders(appointments, now=None, reconcile=True):
             key = "%s:%s" % (appt_id, kind)
             with _reminders_lock:
                 task = _reminders.get(key)
-            if status in ("cancelled", "no_show") or start <= now:
+            if status != "confirmed" or \
+                    not _appointment_record_verified(appt) or \
+                    start <= now:
                 if task and task.get("status") == "pendiente":
                     with _reminders_lock:
                         _reminders[key] = dict(
@@ -9466,6 +10443,21 @@ def _sync_reminders(appointments, now=None, reconcile=True):
                     task.get("status") in ("pendiente", "enviado",
                                            "entregado", "fallido",
                                            "expirado"):
+                if task.get("status") == "pendiente" and (
+                        task.get("booked_to") != appt.get("booked_to")
+                        or task.get("service_id")
+                        != appt.get("service_id")
+                        or task.get("staff_id") != appt.get("staff_id")
+                        or task.get("calendar_id")
+                        != appt.get("calendar_id")):
+                    with _reminders_lock:
+                        _reminders[key] = dict(
+                            task, booked_to=appt.get("booked_to"),
+                            service_id=appt.get("service_id"),
+                            staff_id=appt.get("staff_id"),
+                            calendar_id=appt.get("calendar_id"),
+                            updated_at=_now_iso())
+                    changed += 1
                 continue  # dedupe: cita + tipo + fecha
             new_task = {
                 "appointment_id": appt_id, "kind": kind,
@@ -9474,6 +10466,10 @@ def _sync_reminders(appointments, now=None, reconcile=True):
                 "phone": phone, "first_name": first,
                 "service": (appt.get("service_name") or "").strip(),
                 "booked_from": appt.get("booked_from"),
+                "booked_to": appt.get("booked_to"),
+                "service_id": appt.get("service_id"),
+                "staff_id": appt.get("staff_id"),
+                "calendar_id": appt.get("calendar_id"),
                 "date_key": date_key,
                 "when_es": _reminder_when_es(start),
                 "send_at": (start - timedelta(hours=hours)).isoformat(),
@@ -9611,6 +10607,39 @@ def _send_due_reminders(now=None):
     for task in due:
         if _env("BOT_PAUSED") == "1":
             break
+        # Re-verify completely in Docfav right before sending:
+        # a reminder communicates the cita as confirmed, so an
+        # unverified/cancelled/discrepant cita never gets one.
+        expected = {"appointment_id": task.get("appointment_id"),
+                    "client_id": task.get("client_id"),
+                    "start_utc": task.get("booked_from"),
+                    "end_utc": task.get("booked_to"),
+                    "service_id": task.get("service_id"),
+                    "staff_id": task.get("staff_id"),
+                    "calendar_id": task.get("calendar_id")}
+        result = _docfav_verify_appointment(expected)
+        if not result.get("ok"):
+            key = "%s:%s" % (task["appointment_id"],
+                             task.get("kind") or "24")
+            with _reminders_lock:
+                cur = _reminders.get(key)
+                if cur and cur.get("status") == "pendiente":
+                    _reminders[key] = dict(
+                        cur,
+                        status=("pendiente" if result.get("reason")
+                                == "lookup_failed" else "cancelado"),
+                        error="sin verificar en Docfav; motivo=%s"
+                              % result.get("reason"),
+                        updated_at=_now_iso())
+            _save_reminders()
+            if result.get("reason") != "lookup_failed" and \
+                    task.get("phone"):
+                _queue_unknown(
+                    task["phone"],
+                    "REVISAR: recordatorio no enviado, cita sin "
+                    "verificar en Docfav; motivo=%s"
+                    % result.get("reason"))
+            continue
         if not task.get("phone"):
             with _reminders_lock:
                 key = "%s:%s" % (task["appointment_id"], task.get("kind") or "24")

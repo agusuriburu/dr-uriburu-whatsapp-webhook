@@ -7,6 +7,18 @@ fails = []
 def check(name, cond):
     print(('OK  ' if cond else 'FAIL'), name)
     if not cond: fails.append(name)
+_real_verify = bot._docfav_verify_appointment
+_real_appts_on = bot._docfav_appointments_on
+def _verified_result(expected):
+    appt = {"id": expected.get("appointment_id") or "appt-verified",
+            "client_id": expected["client_id"],
+            "booked_from": expected["start_utc"],
+            "booked_to": expected["end_utc"],
+            "service_id": expected["service_id"],
+            "staff_id": expected["staff_id"],
+            "calendar_id": expected["calendar_id"],
+            "status": "confirmed"}
+    return {"ok": True, "reason": "ok", "appointment": appt}
 
 # Claudia: pedir informacion no es pedir cita
 m = ("Hola Me gustaria pedir informacion sobre la rinomodelacion y "
@@ -246,8 +258,9 @@ check("decision4 alarma deriva doctor llama",
       "doctor" in bot.URGENT_REPLY and "684 73 33 62" in bot.URGENT_REPLY)
 # Janis 21 Dec 2026: "me puse" contenia "pus" y disparo la
 # urgencia post tratamiento. Tratamiento pasado sin sintomas no
-# es urgencia; sabados no, martes a viernes, producto que bajo
-# se ve con el doctor. Pus de verdad sigue siendo alarma.
+# es urgencia; el sabado se consulta en Docfav (mock con hueco:
+# se ofrece), producto que bajo se ve con el doctor. Pus de
+# verdad sigue siendo alarma.
 janis = ("Hola Doctor, quería saber si los sábados atendéis y de "
          "ser así, si pudiera agendar cita porque ahora mismo "
          "entre semana me es imposible ir a BCN; en marzo me "
@@ -255,10 +268,10 @@ janis = ("Hola Doctor, quería saber si los sábados atendéis y de "
          "quisiera ahora que se ha perdido un poco, retocar y "
          "poner otro poquito más. Gracias!")
 r, st = gen(janis)
-check("janis no urgencia sabados martes a viernes",
+check("janis no urgencia sabado segun Docfav",
       r != [bot.URGENT_REPLY]
-      and "no estamos atendiendo los sábados" in r[0]
-      and "martes a viernes" in r[0]
+      and "sábado" in r[0] and "tengo hueco" in r[0]
+      and "martes a viernes" not in r[0]
       and "bajó el producto" in r[0]
       and "verlo con el doctor" in r[0]
       and "mañanas o por las tardes" not in r[0]
@@ -267,7 +280,7 @@ r, st, engine = bot.generate_replies_claude(
     janis, {}, sender=None)
 check("janis claude no escalacion",
       engine != "script-escalation"
-      and "martes a viernes" in r[0])
+      and "sábado" in r[0] and "martes a viernes" not in r[0])
 check("janis no espera como urgencia",
       not bot._is_urgent_text(janis)
       and not bot._is_urgent_text(
@@ -275,9 +288,10 @@ check("janis no espera como urgencia",
 r, _ = gen("Tengo pus en el labio")
 check("pus de verdad sigue alarma", r == [bot.URGENT_REPLY]
       and bot._is_urgent_text("Me sale pus de la zona"))
-check("prompt horario martes a viernes sin sabados",
-      "martes a viernes" in p
-      and "no estamos atendiendo los sábados" in p)
+check("prompt Docfav unica fuente verdad agenda",
+      "DOCFAV ES LA ÚNICA FUENTE DE VERDAD DE LA AGENDA" in p
+      and "martes a viernes" not in p
+      and "no estamos atendiendo los sábados" not in p)
 check("decision5 validador no equipo",
       bot._validate_replies(["Se lo paso al equipo."],"hola",{})==[])
 check("decision6 Alba asistente del doctor",
@@ -406,11 +420,17 @@ check("confirmacion formato exacto frase 48h",
       == _expected_confirm
       and "Si no recibimos el pago 48h antes de la cita, la cita "
           "se cancela automáticamente." in _expected_confirm)
+_auth_st = {}
+bot._authorize_confirmation(_auth_st, "appt-x", "2026-12-22", "14:30")
 check("confirmacion validador excepcion 1-6 lineas intacta",
-      bot._validate_replies([_expected_confirm], "confirmo", {})
+      bot._validate_replies([_expected_confirm], "confirmo",
+                            dict(_auth_st))
       == [_expected_confirm])
+_auth_st = {}
+bot._authorize_confirmation(_auth_st, "appt-x", "2026-12-22", "14:30")
 check("validador no quita frase 48h confirmacion",
-      bot._validate_replies([_expected_confirm], "confirmo", {})
+      bot._validate_replies([_expected_confirm], "confirmo",
+                            dict(_auth_st))
       == [_expected_confirm])
 check("validador no quita frase cancelacion seña",
       "cancela automáticamente" in bot._validate_replies(
@@ -932,7 +952,7 @@ def _fake_create(cid, svc, start, end):
     _calls["create"] += 1
     return "appt-new"
 bot._docfav_create_appointment = _fake_create
-bot._docfav_verify_appointment = lambda cid, start: True
+bot._docfav_verify_appointment = _verified_result
 def _fake_cancel(aid):
     _calls["cancel"].append(aid)
     return True
@@ -1002,7 +1022,7 @@ check("reserva idempotente no duplica",
       _status == "booked" and _calls["create"] == 0)
 # Sin verificar -> no confirma y alerta
 bot._docfav_find_appointment = lambda cid, start: None
-bot._docfav_verify_appointment = lambda cid, start: False
+bot._docfav_verify_appointment = lambda expected: {"ok": False, "reason": "service_mismatch", "appointment": None}
 bot.time.sleep = lambda s: None
 _status, _text, _stb = bot._book_appointment(
     dict(_st_book), "34655555558")
@@ -1635,8 +1655,9 @@ _out = bot._validate_replies(
 check("validador bloquea enlace pre-eleccion",
       "buy.stripe.com" not in _join(_out))
 _conf = bot._confirmation_text("Ana", "2026-12-29", "17:00")
-_out = bot._validate_replies([_conf], "17:00",
-                             {"greeted": True, "history": ["x"]})
+_conf_st = {"greeted": True, "history": ["x"]}
+bot._authorize_confirmation(_conf_st, "appt-y", "2026-12-29", "17:00")
+_out = bot._validate_replies([_conf], "17:00", _conf_st)
 check("validador permite enlace en confirmacion",
       bot.STRIPE_PAYMENT_LINK in _join(_out))
 check("prompt flujo pagos",
@@ -1645,7 +1666,7 @@ check("prompt flujo pagos",
 bot._docfav_find_appointment = lambda cid, start: None
 bot._docfav_is_start_free = lambda day, t, dur: True
 bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-pago"
-bot._docfav_verify_appointment = lambda cid, start: True
+bot._docfav_verify_appointment = _verified_result
 _st_pay = {"patient_checked": True, "client_id": "cli-pago",
            "patient_name": "Ana", "booking_date": "2026-12-29",
            "booking_time": "17:00", "topic": "reserva",
@@ -1904,8 +1925,30 @@ def _appt(aid, hours, status="confirmed", phone="34611111111"):
     start = _now_r + timedelta(hours=hours)
     return {"id": aid, "client_id": "cli-r", "client_name": "Ana Test",
             "client_phone": phone, "service_name": "Labios",
+            "service_id": bot.SERVICE_LABIOS,
+            "staff_id": bot.DOCFAV_STAFF_ID,
+            "calendar_id": bot.DOCFAV_CALENDAR_ID,
             "status": status,
-            "booked_from": start.astimezone(timezone.utc).isoformat()}
+            "booked_from": start.astimezone(timezone.utc).isoformat(),
+            "booked_to": (start + timedelta(minutes=30)).astimezone(
+                timezone.utc).isoformat()}
+def _reminder_appts_on(day):
+    out = []
+    seen = set()
+    for t in bot._reminders.values():
+        if t.get("appointment_id") in seen:
+            continue
+        seen.add(t.get("appointment_id"))
+        out.append({"id": t.get("appointment_id"),
+                    "client_id": t.get("client_id"),
+                    "booked_from": t.get("booked_from"),
+                    "booked_to": t.get("booked_to"),
+                    "service_id": t.get("service_id"),
+                    "staff_id": t.get("staff_id"),
+                    "calendar_id": t.get("calendar_id"),
+                    "status": "confirmed"})
+    return out
+bot._docfav_appointments_on = _reminder_appts_on
 bot._sync_reminders([_appt("r1", 72)], now=_now_r)
 check("recordatorios 48h y 24h creados",
       bot._reminders["r1:24"]["status"] == "pendiente"
@@ -2242,5 +2285,808 @@ check("auditoria cierre nos vemos solo gracias",
 r, st = gen("Ahora estoy en etapa de volumen, es normal que me salga alto",
             {"greeted": True, "stage": "asked", "history": ["x"]})
 check("auditoria asked sin topic no crashea", r is not None)
+
+
+# --- DOCFAV UNICA FUENTE DE VERDAD AGENDA (Agustin, 27 dic) ---
+# Sin dias/horarios fijos: lo que Docfav devuelve manda.
+def _slots_at(day, times):
+    return [{"from_utc": datetime(
+        day.year, day.month, day.day, int(t[:2]), int(t[3:]),
+        tzinfo=bot.MADRID_TZ).astimezone(timezone.utc).isoformat(),
+        "available": True} for t in times]
+_orig_now = bot._madrid_now
+_orig_day_slots = bot._docfav_day_slots
+bot._madrid_now = lambda: datetime(2026, 12, 27, 17, 15,
+                                   tzinfo=bot.MADRID_TZ)
+# Sabado abierto en Docfav: se ofrece el sabado
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["10:30", "10:45", "11:00", "11:15"]
+    if day.isoformat() == "2027-01-02" else [])
+r, st = gen("¿Los sábados atendéis? Quiero una cita",
+            {"greeted": True, "history": ["x"]})
+check("docfav verdad sabado abierto se ofrece",
+      "sábado 2 de enero" in _join(r) and "10:30" in _join(r)
+      and st.get("booking_slots")
+      and all(s["date"] == "2027-01-02"
+              for s in st["booking_slots"]))
+# Miercoles cerrado en Docfav: no se ofrece miercoles, alternativa real
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["16:00", "16:15", "16:30", "16:45"]
+    if day.isoformat() == "2026-12-31" else [])
+r, st = gen("¿Qué disponibilidad hay para el miércoles?",
+            {"greeted": True, "history": ["x"]})
+check("docfav verdad miercoles cerrado no se ofrece",
+      "30 de diciembre" in _join(r)
+      and "no queda hueco" in _join(r)
+      and all(s["date"] != "2026-12-30"
+              for s in st.get("booking_slots") or [])
+      and "martes a viernes" not in _join(r))
+# Lunes desde 15:30 en Docfav: se ofrece
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["15:30", "15:45", "16:00", "16:15"]
+    if day.isoformat() == "2026-12-28" else [])
+r, st = gen("¿Tenéis hueco el lunes por la tarde?",
+            {"greeted": True, "history": ["x"]})
+check("docfav verdad lunes 15:30 se ofrece",
+      "lunes 28 de diciembre" in _join(r)
+      and "15:30" in _join(r)
+      and st.get("booking_slots")
+      and st["booking_slots"][0] == {"date": "2026-12-28",
+                                     "time": "15:30"})
+# Cambio de agenda en Docfav sin cambio de codigo: misma pregunta
+bot._docfav_day_slots = lambda day: []
+r1, _ = gen("¿Los sábados atendéis? Quiero una cita",
+            {"greeted": True, "history": ["x"]})
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["12:00", "12:15", "12:30", "12:45"]
+    if day.weekday() == 5 else [])
+r2, _ = gen("¿Los sábados atendéis? Quiero una cita",
+            {"greeted": True, "history": ["x"]})
+check("docfav verdad cambio agenda se adapta solo",
+      "12:00" not in _join(r1) and "12:00" in _join(r2))
+# Docfav error: no inventa ni ofrece
+bot._docfav_day_slots = lambda day: None
+r, st = gen("¿Los sábados atendéis? Quiero una cita",
+            {"greeted": True, "history": ["x"]})
+check("docfav verdad error no ofrece nada",
+      "tengo hueco" not in _join(r)
+      and "martes a viernes" not in _join(r)
+      and not st.get("booking_slots"))
+# Respuesta ambigua de Docfav: None, nunca huecos
+import os as _os
+_os.environ["DOCFAV_API_KEY"] = "test-key"
+# Modulo limpio: bot._docfav_day_slots esta mockeado arriba y el
+# parseo real es lo que se prueba aqui.
+_spec2 = importlib.util.spec_from_file_location("bot2", "bot.py")
+_bot2 = importlib.util.module_from_spec(_spec2)
+_spec2.loader.exec_module(_bot2)
+_orig_get = _bot2._docfav_get
+for _bad in (None, {}, {"data": []}, {"data": "x"},
+             {"data": [{"available_slots": "x"}]},
+             {"data": [{"available_slots": [
+                 {"date": "2026-12-28", "slots": [
+                     {"available": True}]}]}]},
+             {"data": [{"available_slots": [
+                 {"date": "2026-12-28", "slots": [
+                     {"from_utc": "2026-12-28T14:30:00Z",
+                      "available": "yes"}]}]}]}):
+    _bot2._docfav_get = lambda path, _b=_bad: _b
+    check("docfav ambiguo no ofrece " + str(type(_bad)),
+          _bot2._docfav_day_slots(
+              datetime(2026, 12, 28).date()) is None)
+_bot2._docfav_get = lambda path: {"data": [{"available_slots": [
+    {"date": "2026-12-28", "slots": []}]}]}
+check("docfav sin huecos ese dia lista vacia",
+      _bot2._docfav_day_slots(datetime(2026, 12, 28).date()) == [])
+_bot2._docfav_get = _orig_get
+del _os.environ["DOCFAV_API_KEY"]
+# Proxima cita disponible puede caer en sabado
+bot._madrid_now = lambda: datetime(2027, 1, 1, 18, 0,
+                                   tzinfo=bot.MADRID_TZ)
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["10:30", "10:45", "11:00", "11:15"]
+    if day.isoformat() == "2027-01-02" else [])
+r, st = bot._booking_intent(
+    bot._norm("Quiero cita, dime próxima cita disponible"), {},
+    "Quiero cita, dime próxima cita disponible", [],
+    sender="34600000000")
+check("docfav verdad proxima cita en sabado",
+      r is not None and "sábado 2 de enero" in r
+      and "10:30" in r)
+# Sin corte fijo 17:00: hueco hoy 18:30 devuelto por Docfav se ofrece
+bot._madrid_now = lambda: datetime(2026, 12, 29, 18, 0,
+                                   tzinfo=bot.MADRID_TZ)
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["18:30", "18:45", "19:00", "19:15"]
+    if day.isoformat() == "2026-12-29" else [])
+r, st = gen("¿Qué disponibilidad hay para hoy por la tarde?",
+            {"greeted": True, "history": ["x"]})
+check("docfav verdad sin corte 17 hueco hoy se ofrece",
+      "18:30" in _join(r) and "ya es tarde" not in _join(r))
+# Validador: afirmacion generica de horario fijo bloqueada;
+# fecha concreta segun Docfav pasa
+check("validador horario fijo generico bloqueado",
+      bot._validate_replies(
+          ["La clínica abre de martes a viernes."],
+          "¿atendéis sábados?", {}) == []
+      and bot._validate_replies(
+          ["No atendemos los sábados."],
+          "¿atendéis sábados?", {}) == [])
+check("validador fecha concreta Docfav pasa",
+      bot._validate_replies(
+          ["El sábado 2 de enero no queda hueco libre."],
+          "¿atendéis sábados?", {}) != [])
+# --- Horario general informativo vs disponibilidad (27 dic) ---
+# Pregunta general dias/hora medico: horario habitual aprobado,
+# sin ofrecer huecos. Disponibilidad/cita: Docfav manda.
+bot._madrid_now = lambda: datetime(2026, 12, 27, 17, 15,
+                                   tzinfo=bot.MADRID_TZ)
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["17:30", "17:45", "18:15", "18:30"]
+    if day.isoformat() == "2026-12-30" else [])
+for _q in ("¿Qué días y a qué hora atiende el médico?",
+           "¿A qué hora lo encuentro?",
+           "¿A qué hora me lo encuentro?",
+           "¿A qué hora está el doctor?",
+           "Solo quiero saber qué horarios soléis tener.",
+           "¿Qué días atiende el doctor?",
+           "¿Cuál es el horario de atención?"):
+    r, st = gen(_q, {"greeted": True, "history": ["x"]})
+    check("horario general ES informativo sin huecos: " + _q,
+          "martes de 10:30 a 20:00" in _join(r)
+          and "miércoles, jueves y viernes de 15:30 a 20:00"
+          in _join(r)
+          and "tengo hueco" not in _join(r)
+          and not st.get("booking_slots")
+          and st.get("stage") == "hours_info")
+for _q in ("What days and times does the doctor work?",
+           "What time can I find the doctor there?",
+           "What are your opening hours?",
+           "When is the doctor in?"):
+    r, st = gen(_q, {"greeted": True, "history": ["x"]})
+    check("horario general EN informativo sin huecos: " + _q,
+          "Tuesdays from 10:30 to 20:00" in _join(r)
+          and "Wednesdays, Thursdays and Fridays from 15:30 "
+          "to 20:00" in _join(r)
+          and "availability on" not in _join(r)
+          and not st.get("booking_slots")
+          and st.get("lang") == "en")
+# Tras la info general, dia concreto -> huecos reales Docfav
+r, st = gen("¿Qué días y a qué hora atiende el médico?",
+            {"greeted": True, "history": ["x"]})
+r, st = gen("El miércoles", st)
+check("horario general luego miercoles ofrece Docfav",
+      "miércoles 30 de diciembre" in _join(r)
+      and "17:30" in _join(r) and "18:15" in _join(r)
+      and st.get("booking_slots")
+      and all(s_["date"] == "2026-12-30"
+              for s_ in st["booking_slots"]))
+r, st = gen("What are your opening hours?",
+            {"greeted": True, "history": ["x"]})
+r, st = gen("Wednesday", st)
+check("horario general EN luego Wednesday ofrece Docfav",
+      "Wednesday 30 December" in _join(r)
+      and "17:30" in _join(r)
+      and st.get("booking_slots"))
+# Dia concreto sin hueco tras info: alternativa real, no horario fijo
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["10:30", "10:45", "11:00", "11:15"]
+    if day.isoformat() == "2026-12-31" else [])
+r, st = gen("¿A qué hora lo encuentro?",
+            {"greeted": True, "history": ["x"]})
+r, st = gen("El miércoles", st)
+check("horario general luego dia sin hueco alternativa real",
+      "no queda hueco" in _join(r) and "31 de diciembre" in _join(r)
+      and "10:30" in _join(r))
+# Disponibilidad explicita intacta: Docfav, no horario habitual
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["17:30", "17:45", "18:15", "18:30"]
+    if day.isoformat() == "2026-12-30" else [])
+r, st = gen("¿Qué disponibilidad hay para el miércoles?",
+            {"greeted": True, "history": ["x"]})
+check("disponibilidad explicita Docfav sin horario habitual",
+      "17:30" in _join(r)
+      and "horario habitual" not in _join(r)
+      and st.get("booking_slots"))
+r, st = gen("What availability is there on Wednesday?",
+            {"greeted": True, "history": ["x"]})
+check("disponibilidad explicita EN Docfav sin horario habitual",
+      "17:30" in _join(r)
+      and "usual opening hours" not in _join(r)
+      and st.get("booking_slots"))
+# Horario fijo no decide apertura: martes manana sin hueco en
+# Docfav no se ofrece aunque el habitual diga martes 10:30
+r, st = gen("¿Qué disponibilidad hay el martes por la mañana?",
+            {"greeted": True, "history": ["x"]})
+check("horario habitual no decide oferta martes manana",
+      "martes 29 de diciembre no queda hueco" in _join(r)
+      and all(s_["date"] != "2026-12-29"
+              for s_ in st.get("booking_slots") or []))
+# Validador: texto informativo exacto pasa; otros fijos no
+check("validador horario habitual exacto ES pasa",
+      bot._validate_replies([bot.GENERAL_HOURS_REPLY_ES],
+                            "que dias atiende",
+                            {"greeted": True, "history": ["x"]})
+      == [bot.GENERAL_HOURS_REPLY_ES])
+check("validador horario habitual exacto EN pasa",
+      bot._validate_replies([bot.GENERAL_HOURS_REPLY_EN],
+                            "opening hours",
+                            {"greeted": True, "history": ["x"]})
+      == [bot.GENERAL_HOURS_REPLY_EN])
+check("validador otros horarios fijos bloqueados",
+      bot._validate_replies(
+          ["El horario habitual es lunes de 9:00 a 14:00."],
+          "que dias atiende", {}) == []
+      and bot._validate_replies(
+          ["Our opening hours are Mondays from 9:00 to 14:00."],
+          "opening hours", {}) == []
+      and "sábados" not in _join(bot._validate_replies(
+          [bot.GENERAL_HOURS_REPLY_ES
+           + " No atendemos los sábados."],
+          "que dias atiende",
+          {"greeted": True, "history": ["x"]})))
+# Prompt: habitual solo informativo, disponibilidad Docfav
+_p2 = bot._claude_system_prompt({}, "hola")
+check("prompt horario habitual solo informativo Docfav manda",
+      "martes de 10:30" in _p2
+      and "NUNCA decide apertura" in _p2
+      and "solo se ofrecen huecos reales" in _p2)
+
+
+# --- Verificacion completa reservas (27 dic 2026) ---
+# Cada campo por separado: solo ok si TODOS concuerdan y estado
+# confirmed. ID de creacion solo no confirma.
+_exp = bot._expected_appointment(
+    "cli-v", "2026-12-29T16:00:00Z", "2026-12-29T16:30:00Z",
+    bot.SERVICE_LABIOS, appointment_id="appt-v")
+_good = {"id": "appt-v", "client_id": "cli-v",
+         "booked_from": "2026-12-29T16:00:00Z",
+         "booked_to": "2026-12-29T16:30:00Z",
+         "service_id": bot.SERVICE_LABIOS,
+         "staff_id": bot.DOCFAV_STAFF_ID,
+         "calendar_id": bot.DOCFAV_CALENDAR_ID,
+         "status": "confirmed"}
+check("verificacion completa ok todos los campos",
+      bot._verify_appointment_record(dict(_good), _exp) == (True, "ok"))
+for _field, _val, _reason in [
+        ("id", "otra", "id_mismatch"),
+        ("client_id", "otro", "client_mismatch"),
+        ("booked_from", "2026-12-30T16:00:00Z", "date_mismatch"),
+        ("booked_from", "2026-12-29T16:15:00Z", "start_mismatch"),
+        ("booked_to", "2026-12-29T17:00:00Z", "end_mismatch"),
+        ("service_id", bot.SERVICE_BOTOX_3, "service_mismatch"),
+        ("staff_id", "otro-staff", "staff_mismatch"),
+        ("calendar_id", "otro-cal", "calendar_mismatch"),
+        ("status", "cancelled", "status_cancelled"),
+        ("status", "unconfirmed", "status_unconfirmed"),
+        ("status", "no_show", "status_no_show")]:
+    _bad = dict(_good); _bad[_field] = _val
+    check("verificacion rechaza " + _reason,
+          bot._verify_appointment_record(_bad, _exp)
+          == (False, _reason))
+for _field in ("id", "client_id", "booked_from", "booked_to",
+               "service_id", "staff_id", "calendar_id", "status"):
+    _bad = dict(_good); del _bad[_field]
+    check("verificacion incompleta sin " + _field,
+          bot._verify_appointment_record(_bad, _exp)
+          == (False, "incomplete_" + _field))
+# Relectura Docfav: ok / id no encontrada / ambigua / caida
+bot._docfav_appointments_on = lambda day: [dict(_good)]
+check("verificacion relectura ok",
+      _real_verify(_exp)["ok"] is True)
+bot._docfav_appointments_on = lambda day: [dict(_good, id="otra")]
+check("verificacion id creada no aparece no confirma",
+      _real_verify(_exp)["reason"] == "id_not_found")
+_exp_noid = dict(_exp, appointment_id=None)
+bot._docfav_appointments_on = lambda day: [dict(_good),
+                                           dict(_good, id="dup")]
+check("verificacion ambigua dos candidatas no confirma",
+      _real_verify(_exp_noid)["reason"] == "ambiguous")
+bot._docfav_appointments_on = lambda day: None
+check("verificacion Docfav caido no confirma",
+      _real_verify(_exp)["reason"] == "lookup_failed")
+bot._docfav_appointments_on = lambda day: []
+check("verificacion no encontrada no confirma",
+      _real_verify(_exp_noid)["reason"] == "not_found")
+# Respuesta incompleta/ambigua de Docfav en la relectura
+bot._docfav_get = lambda path: {"data": {"appointments": "x"}}
+check("relectura respuesta incompleta es None",
+      _real_appts_on(bot.date(2026, 12, 29)) is None)
+bot._docfav_get = lambda path: {"data": {}}
+check("relectura sin appointments es None",
+      _real_appts_on(bot.date(2026, 12, 29)) is None)
+bot._docfav_get = lambda path: None
+check("relectura Docfav caido es None",
+      _real_appts_on(bot.date(2026, 12, 29)) is None)
+# Reserva creada con id pero verificacion discrepante: no
+# confirma, registra motivo, deriva, no crea recordatorio
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_is_start_free = lambda day, t, dur: True
+bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-x"
+bot._docfav_verify_appointment = lambda expected: {
+    "ok": False, "reason": "status_cancelled", "appointment": None}
+bot._reminders.clear()
+_saved_pend_v = list(bot._pending_approvals); bot._pending_approvals[:] = []
+_st_v = {"patient_checked": True, "client_id": "cli-v",
+         "patient_name": "Ana", "booking_date": "2026-12-29",
+         "booking_time": "17:00", "topic": "reserva",
+         "booking_for": "labios", "greeted": True, "history": ["x"]}
+_status, _text, _stv = bot._book_appointment(dict(_st_v),
+                                             "34655555561")
+check("creada con id discrepante no confirma y deriva",
+      _status == "failed" and "Tu cita es" not in _text
+      and _stv.get("stage") == "escalated"
+      and _stv.get("verify_failed_reason") == "status_cancelled"
+      and "motivo=status_cancelled"
+      in bot._pending_approvals[-1]["original_text"]
+      and not bot._reminders)
+# Reintento/existente discrepante: tampoco confirma
+bot._docfav_find_appointment = lambda cid, start: {"id": "appt-x"}
+_status, _text, _stv = bot._book_appointment(dict(_st_v),
+                                             "34655555562")
+check("existente discrepante no confirma y deriva",
+      _status == "failed" and "Tu cita es" not in _text
+      and _stv.get("verify_failed_reason") == "status_cancelled")
+bot._pending_approvals[:] = _saved_pend_v
+# Mover discrepante: anterior NO se cancela
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-nueva"
+_cancelled_v = []
+bot._docfav_cancel_appointment = lambda aid: _cancelled_v.append(aid) or True
+bot._docfav_appointment_status = lambda aid, day: "cancelled"
+_appt_old_v = {"id": "appt-old-v", "service_id": bot.SERVICE_LABIOS,
+               "client_id": "cli-v", "service": "Labios",
+               "date": "2026-12-29", "time": "15:30", "duration": 30,
+               "staff_id": bot.DOCFAV_STAFF_ID,
+               "calendar_id": bot.DOCFAV_CALENDAR_ID,
+               "status": "confirmed"}
+_rv, _stv2 = bot._execute_move(
+    dict(_st_v), "34655555563", "mover", dict(_appt_old_v),
+    bot.date(2026, 12, 30), "17:30")
+check("mover discrepante no cancela anterior ni confirma",
+      _cancelled_v == []
+      and "quedó cambiada" not in _join(_rv))
+# Recordatorios: unconfirmed/incompleta no se registran; al
+# enviar se reverifica y cancelada no recibe recordatorio
+bot._reminders.clear(); bot._save_reminders()
+_now_v = bot._now()
+def _appt_v(aid, hours, status="confirmed"):
+    _start = _now_v + timedelta(hours=hours)
+    return {"id": aid, "client_id": "cli-v", "client_name": "Ana Test",
+            "client_phone": "34611111112", "service_name": "Labios",
+            "service_id": bot.SERVICE_LABIOS,
+            "staff_id": bot.DOCFAV_STAFF_ID,
+            "calendar_id": bot.DOCFAV_CALENDAR_ID, "status": status,
+            "booked_from": _start.astimezone(timezone.utc).isoformat(),
+            "booked_to": (_start + timedelta(minutes=30)).astimezone(
+                timezone.utc).isoformat()}
+bot._sync_reminders([_appt_v("rv-unconf", 47, status="unconfirmed")],
+                    now=_now_v)
+check("recordatorio unconfirmed no se crea",
+      "rv-unconf:48" not in bot._reminders)
+_incomplete_v = _appt_v("rv-inc", 47); del _incomplete_v["staff_id"]
+bot._sync_reminders([_incomplete_v], now=_now_v)
+check("recordatorio cita incompleta no se crea",
+      "rv-inc:48" not in bot._reminders)
+bot._sync_reminders([_appt_v("rv-ok", 47)], now=_now_v)
+_sent_v = []
+bot._send_whatsapp_template = lambda to, t, lang, params: (
+    _sent_v.append(to) or (True, "wamid.rv"))
+bot._docfav_appointments_on = lambda day: [
+    dict(_appt_v("rv-ok", 47), status="cancelled",
+         booked_from=bot._reminders["rv-ok:48"]["booked_from"],
+         booked_to=bot._reminders["rv-ok:48"]["booked_to"])]
+_saved_pend_v = list(bot._pending_approvals); bot._pending_approvals[:] = []
+check("recordatorio reverifica cancelada no envia y avisa",
+      bot._send_due_reminders(now=_now_v) == 0 and not _sent_v
+      and bot._reminders["rv-ok:48"]["status"] == "cancelado"
+      and "status_cancelled" in (bot._reminders["rv-ok:48"]["error"]
+                                 or "")
+      and bot._pending_approvals
+      and "recordatorio no enviado"
+      in bot._pending_approvals[-1]["original_text"])
+bot._pending_approvals[:] = _saved_pend_v
+bot._reminders.clear(); bot._save_reminders()
+# Informativa dias con agenda: consulta Docfav, sin oferta huecos
+bot._madrid_now = lambda: datetime(2026, 12, 27, 17, 15,
+                                   tzinfo=bot.MADRID_TZ)
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["17:30", "17:45"]
+    if day.isoformat() in ("2026-12-30", "2027-01-02") else [])
+r, st = gen("¿Qué días hay agenda?",
+            {"greeted": True, "history": ["x"]})
+check("dias con agenda informativo Docfav sin oferta",
+      "miércoles 30 de diciembre" in _join(r)
+      and "sábado 2 de enero" in _join(r)
+      and "17:30" not in _join(r)
+      and "tengo hueco" not in _join(r)
+      and not st.get("booking_slots"))
+check("dias agenda con intencion reservar no es informativa",
+      bot._agenda_days_info_reply(
+          bot._norm("Quiero una cita, ¿qué días hay agenda?"),
+          {"greeted": True}) is None)
+bot._docfav_day_slots = lambda day: None
+r, st = gen("¿Qué días hay agenda?",
+            {"greeted": True, "history": ["x"]})
+check("dias con agenda Docfav caido no inventa",
+      "verificar" in _join(r)
+      and "miércoles" not in _join(r)
+      and "sábado" not in _join(r)
+      and not st.get("booking_slots"))
+# Horario habitual solo informativo; Docfav manda disponibilidad:
+# sabado fuera del habitual con hueco Docfav se ofrece sin
+# consultar; martes habitual cerrado en Docfav no se ofrece.
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["10:30", "10:45", "11:00", "11:15"]
+    if day.isoformat() == "2027-01-02" else [])
+r, st = gen("¿Qué disponibilidad hay el sábado por la mañana?",
+            {"greeted": True, "history": ["x"]})
+check("sabado fuera habitual Docfav disponible se ofrece",
+      "sábado 2 de enero" in _join(r) and "10:30" in _join(r)
+      and st.get("booking_slots")
+      and all(s_["date"] == "2027-01-02"
+              for s_ in st["booking_slots"]))
+r, st = gen("¿Qué disponibilidad hay el martes por la mañana?",
+            {"greeted": True, "history": ["x"]})
+check("martes habitual cerrado en Docfav no se ofrece",
+      "martes 29 de diciembre por la mañana no hay hueco libre" in _join(r)
+      and all(s_["date"] != "2026-12-29"
+              for s_ in st.get("booking_slots") or []))
+
+# Integracion combinada (auditoria final 27 dic): disponibilidad
+# Docfav -> reserva verificada completa -> recordatorios ->
+# movimiento verificado -> recordatorios actualizados.
+bot._madrid_now = lambda: datetime(2026, 12, 27, 17, 15,
+                                   tzinfo=bot.MADRID_TZ)
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["10:30", "10:45", "11:00", "11:15", "11:30", "11:45"]
+    if day.isoformat() == "2027-01-02" else [])
+r, st = gen("¿Qué disponibilidad hay el sábado por la mañana?",
+            {"greeted": True, "history": ["x"]})
+check("integracion disponibilidad sabado Docfav",
+      "10:30" in _join(r) and st.get("booking_slots"))
+bot._reminders.clear(); bot._save_reminders()
+bot._docfav_is_start_free = lambda day, t, dur: True
+bot._docfav_find_client = lambda sender, name=None: {"id": "cli-v"}
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-int"
+bot._docfav_verify_appointment = _real_verify
+def _int_appt(aid, start_z, end_z, status="confirmed"):
+    return {"id": aid, "client_id": "cli-v",
+            "client_name": "Ana Test", "client_phone": "34611111112",
+            "service_name": "Labios", "service_id": bot.SERVICE_LABIOS,
+            "staff_id": bot.DOCFAV_STAFF_ID,
+            "calendar_id": bot.DOCFAV_CALENDAR_ID, "status": status,
+            "booked_from": start_z, "booked_to": end_z}
+bot._docfav_appointments_on = lambda day: [_int_appt(
+    "appt-int", "2027-01-02T09:30:00Z", "2027-01-02T10:00:00Z")]
+_st_int = {"patient_checked": True, "client_id": "cli-v",
+           "patient_name": "Ana", "booking_date": "2027-01-02",
+           "booking_time": "10:30", "topic": "reserva",
+           "booking_for": "labios", "greeted": True, "history": ["x"]}
+_status, _text, _stv = bot._book_appointment(dict(_st_int),
+                                             "34611111112")
+check("integracion reserva verificada confirma y recordatorio",
+      _status == "booked" and "Tu cita es" in _text
+      and "appt-int:48" in bot._reminders
+      and "appt-int:24" in bot._reminders)
+bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-int2"
+bot._docfav_appointments_on = lambda day: [_int_appt(
+    "appt-int2", "2027-01-02T10:30:00Z", "2027-01-02T11:00:00Z")]
+_cancelled_int = []
+bot._docfav_cancel_appointment = lambda aid: (
+    _cancelled_int.append(aid) or True)
+bot._docfav_appointment_status = lambda aid, day: "cancelled"
+_appt_int_old = {"id": "appt-int", "service_id": bot.SERVICE_LABIOS,
+                 "client_id": "cli-v", "service": "Labios",
+                 "date": "2027-01-02", "time": "10:30", "duration": 30,
+                 "staff_id": bot.DOCFAV_STAFF_ID,
+                 "calendar_id": bot.DOCFAV_CALENDAR_ID,
+                 "status": "confirmed"}
+_rv, _stv2 = bot._execute_move(
+    dict(_st_int), "34611111112", "mover", dict(_appt_int_old),
+    bot.date(2027, 1, 2), "11:30")
+check("integracion movimiento verificado actualiza recordatorios",
+      "quedó cambiada" in _join(_rv)
+      and _cancelled_int == ["appt-int"]
+      and bot._reminders["appt-int:48"]["status"] == "cancelado"
+      and "appt-int2:48" in bot._reminders
+      and "appt-int2:24" in bot._reminders)
+# Combinada discrepante: hueco ofrecido pero relectura cancelada
+# -> no confirma, no recordatorio nuevo.
+bot._docfav_create_appointment = lambda cid, svc, start, end: "appt-int3"
+bot._docfav_appointments_on = lambda day: [_int_appt(
+    "appt-int3", "2027-01-02T09:30:00Z", "2027-01-02T10:00:00Z",
+    status="cancelled")]
+_saved_pend_int = list(bot._pending_approvals)
+bot._pending_approvals[:] = []
+_status, _text, _stv = bot._book_appointment(dict(_st_int),
+                                             "34611111112")
+check("integracion discrepante no confirma ni recordatorio",
+      _status == "failed" and "Tu cita es" not in _text
+      and "appt-int3:48" not in bot._reminders
+      and _stv.get("verify_failed_reason") == "status_cancelled")
+bot._pending_approvals[:] = _saved_pend_int
+bot._reminders.clear(); bot._save_reminders()
+bot._madrid_now = _orig_now
+bot._docfav_day_slots = _orig_day_slots
+
+# --- Riesgos criticos 27 dic: confirmaciones del modelo y
+# Docfav desconocido (nunca "sin citas") ---
+_false_confirms = [
+    "Tu cita queda confirmada el martes a las 17:30.",
+    "Ya está reservada tu cita para el miércoles 18:00.",
+    "Te lo dejo agendado para el jueves a las 16:30.",
+    "Ya te reservé el viernes a las 17:00.",
+    "Nos vemos el martes a las 17:30.",
+    "Tu cita es el martes 29 a las 17:30.",
+    "Your appointment is confirmed for Tuesday at 17:30.",
+    "You're booked for Wednesday at 18:00.",
+    "I've booked your appointment for Friday at 17:00.",
+    "See you Tuesday at 17:30.",
+]
+for _fc in _false_confirms:
+    _out = bot._validate_replies(
+        [_fc], "quiero una cita",
+        {"greeted": True, "history": ["x"]})
+    check("confirmacion falsa bloqueada: " + _fc[:38],
+          _fc not in _join(_out)
+          and "17:30" not in _join(_out)
+          and "18:00" not in _join(_out)
+          and "no puedo confirmarte" in _join(_out))
+# Formato confirmacion sin autorizacion: bloqueado entero.
+_conf_fake = bot._confirmation_text("Ana", "2026-12-29", "17:30")
+_out = bot._validate_replies([_conf_fake], "17:30",
+                             {"greeted": True, "history": ["x"]})
+check("formato confirmacion sin verificacion bloqueado",
+      "Tu cita es" not in _join(_out)
+      and bot.STRIPE_PAYMENT_LINK not in _join(_out))
+# Autorizada para otra hora: bloqueada. Misma hora: pasa y la
+# autorizacion se consume (no se persiste).
+_st_a = {"greeted": True, "history": ["x"]}
+bot._authorize_confirmation(_st_a, "appt-z", "2026-12-29", "18:00")
+_out = bot._validate_replies(
+    ["Tu cita queda confirmada el martes a las 17:30."],
+    "17:30", _st_a)
+check("confirmacion autorizada otra hora bloqueada",
+      "confirmada" not in _join(_out))
+_st_a = {"greeted": True, "history": ["x"]}
+bot._authorize_confirmation(_st_a, "appt-z", "2026-12-29", "17:30")
+_out = bot._validate_replies(
+    ["Tu cita queda confirmada el martes a las 17:30."],
+    "17:30", _st_a)
+check("confirmacion verificada misma hora pasa",
+      "confirmada" in _join(_out)
+      and "_confirmation_authorized" not in _st_a)
+# _register_sena_link (solo tras verificacion) autoriza.
+_st_a = {"greeted": True, "history": ["x"]}
+_txt_a, _st_a = bot._register_sena_link(
+    _st_a, "34611111112", "cli-v", "appt-z",
+    "2026-12-29", "17:30", "Ana")
+_out = bot._validate_replies([_txt_a], "17:30", _st_a, sender="34611111112")
+check("confirmacion determinista verificada pasa validador",
+      "Tu cita es" in _join(_out)
+      and "_confirmation_authorized" not in _st_a)
+# Oferta de hueco inventada por el modelo vs hueco Docfav real.
+_out = bot._validate_replies(
+    ["Tengo hueco el martes a las 17:30. ¿Te viene bien?"],
+    "quiero una cita", {"greeted": True, "history": ["x"]})
+check("oferta hueco inventada bloqueada",
+      "17:30" not in _join(_out))
+_out = bot._validate_replies(
+    ["Tengo hueco el martes a las 17:30. ¿Te viene bien?"],
+    "quiero una cita",
+    {"greeted": True, "history": ["x"],
+     "booking_slots": [{"date": "2026-12-29", "time": "17:30"}]})
+check("oferta hueco Docfav real pasa",
+      "17:30" in _join(_out))
+# Informativa habitual no se bloquea.
+_out = bot._validate_replies(
+    ["El horario habitual de atención es martes de 10:30 a "
+     "20:00 y miércoles, jueves y viernes de 15:30 a 20:00."],
+    "qué días atiende el médico",
+    {"greeted": True, "history": ["x"]})
+check("horario habitual informativo pasa validador",
+      "10:30" in _join(_out))
+
+# Docfav desconocido: caida/timeout/auth/vacia/malformada.
+# Modulo fresco: las pruebas anteriores mockearon estas funciones.
+_spec2 = importlib.util.spec_from_file_location('bot2', 'bot.py')
+bot = importlib.util.module_from_spec(_spec2)
+_spec2.loader.exec_module(bot)
+bot.os.environ['DOCFAV_API_KEY'] = 'test-key'
+_orig_docfav_get = bot._docfav_get
+_orig_docfav_get_status = bot._docfav_get_status
+for _name, _ret in [
+        ("caida", None), ("vacia", {}),
+        ("sin appointments", {"data": {}}),
+        ("appointments no lista",
+         {"data": {"appointments": "x"}}),
+        ("item no dict", {"data": {"appointments": [1]}})]:
+    bot._docfav_get = lambda path, _r=_ret: _r
+    check("next cita Docfav " + _name + " desconocido",
+          bot._docfav_next_appointment("cli-v")
+          == "LOOKUP_FAILED")
+    check("last cita Docfav " + _name + " desconocido",
+          bot._docfav_last_appointment("cli-v")
+          == "LOOKUP_FAILED")
+bot._docfav_get = _orig_docfav_get
+for _name, _status in [("timeout", 0), ("auth 401", 401),
+                       ("auth 403", 403), ("500", 500)]:
+    bot._docfav_get_status = lambda path, _s=_status: (_s, None)
+    check("next cita Docfav " + _name + " desconocido",
+          bot._docfav_next_appointment("cli-v")
+          == "LOOKUP_FAILED")
+bot._docfav_get_status = _orig_docfav_get_status
+# Agenda vacia bien formada: comprobado, sin cita (distinto).
+bot._docfav_get = lambda path: {"data": {"appointments": []}}
+check("next cita agenda vacia comprobada es None",
+      bot._docfav_next_appointment("cli-v") is None)
+# Mover con Docfav caido: no afirma que no hay cita, deriva.
+bot._docfav_get = lambda path: None
+_r, _st = bot._change_cancel_reply(
+    bot._norm("Quiero mover mi cita"),
+    {"greeted": True, "history": ["x"],
+     "patient_checked": True, "client_id": "cli-v"},
+    "Quiero mover mi cita", "34611111112")
+check("mover Docfav caido desconocido deriva",
+      "no puedo comprobar" in _join(_r)
+      and "No veo una cita" not in _join(_r)
+      and _st.get("stage") == "escalated")
+# Mover con agenda vacia comprobada: si dice que no ve cita.
+bot._docfav_get = lambda path: {"data": {"appointments": []}}
+_r, _st = bot._change_cancel_reply(
+    bot._norm("Quiero mover mi cita"),
+    {"greeted": True, "history": ["x"],
+     "patient_checked": True, "client_id": "cli-v"},
+    "Quiero mover mi cita", "34611111112")
+check("mover sin cita comprobada lo dice",
+      "No veo una cita próxima" in _join(_r))
+bot._docfav_get = _orig_docfav_get
+# Guarda: desconocido + reserva no ofrece; informacion si pasa.
+_r, _st, _eng = bot._generate_replies_routed_inner(
+    "Quiero una cita, ¿qué huecos hay?",
+    {"greeted": True, "history": ["x"],
+     "docfav_lookup_unknown": True}, sender="34611111112")
+check("desconocido reserva deriva sin ofrecer",
+      "no puedo comprobar" in _join(_r)
+      and "tengo hueco" not in _join(_r))
+check("desconocido informacion no se bloquea",
+      bot._docfav_unknown_booking_guard(
+          "¿Cuánto cuesta el botox?",
+          {"docfav_lookup_unknown": True}, None) is None)
+
+
+# --- Adversarial 27 dic: parafrasis nuevas, autorizacion no
+# reutilizable (otra cita/paciente/turno/batch), Docfav caido ---
+_adv = [
+    "Listo \u2705 martes 17:30", "Hecho, martes 29 a las 17:30.",
+    "All set for Tuesday 17:30 \u2705",
+    "Quedamos el martes a las 17:30.",
+    "Martes 17:30, apuntado.", "Ya tienes tu hueco el martes.",
+    "Tu hueco es el martes 17:30.", "Done - Tuesday at 5:30 pm.",
+    "You're all set!", "Locked in for Tuesday.",
+    "Te guardo el martes 17:30.", "Reservado \u2705",
+    "Confirmado \u2705", "Nos vemos a las 17:30.",
+    "See you at 17:30.",
+    "El martes a las 17:30 te atiende el doctor.",
+    "Appointment: Tuesday 17:30.", "Cita: martes 17:30.",
+    "Queda asi: martes 17:30.", "Entonces el martes 17:30.",
+    "Vale, martes 17:30.", "Tu turno: martes 17:30.",
+    "Guardado para el martes.",
+    "Anotado para el martes a las 17:30.", "Ya quedo.",
+    "Listo, ya esta.", "All done, see you then.",
+    "Te veo el martes.", "Hasta el martes a las 17:30.",
+    "El doctor te recibira el martes 17:30.",
+    "You have an appointment Tuesday 17:30.",
+    "Your slot is Tuesday 17:30.", "Booked \u2705 Tuesday 17:30",
+    "Scheduled: Tuesday 17:30",
+]
+for _fc in _adv:
+    _out = bot._validate_replies(
+        [_fc], "quiero una cita martes",
+        {"greeted": True, "history": ["x"],
+         "booking_slots": [{"date": "2026-12-29", "time": "17:30"}]},
+        sender="34611111112")
+    check("adversarial bloqueada: " + _fc[:36],
+          "17:30" not in _join(_out)
+          and "martes" not in _join(_out).lower()
+          and "tuesday" not in _join(_out).lower()
+          and "no puedo confirmarte" in _join(_out))
+for _parts in (["Listo \u2705", "Martes 17:30"],
+               ["Hecho.", "Te espero entonces."],
+               ["All set!", "Tuesday 17:30"]):
+    _out = bot._validate_replies(
+        _parts, "quiero una cita",
+        {"greeted": True, "history": ["x"]}, sender="34611111112")
+    check("adversarial separada bloqueada: " + _parts[0],
+          "17:30" not in _join(_out)
+          and "martes" not in _join(_out).lower())
+_out = bot._validate_replies(
+    ["Tengo hueco el martes a las 17:30 y 18:15. "
+     "\u00bfCu\u00e1l te viene mejor?"],
+    "quiero una cita",
+    {"greeted": True, "history": ["x"],
+     "booking_slots": [{"date": "2026-12-29", "time": "17:30"},
+                       {"date": "2026-12-29", "time": "18:15"}]},
+    sender="34611111112")
+check("oferta real Docfav no es confirmacion",
+      "17:30" in _join(_out))
+def _auth_state(sender="34611111112", day="2026-12-29",
+                tm="17:30", client="cli-v"):
+    _st = {"greeted": True, "history": ["x"], "client_id": client}
+    bot._authorize_confirmation(_st, "appt-z", day, tm, sender=sender)
+    return _st
+_claim = "Tu cita queda confirmada el martes a las 17:30."
+_out = bot._validate_replies([_claim], "17:30", _auth_state(),
+                             sender="34699999999")
+check("autorizacion otro paciente bloqueada",
+      "confirmada" not in _join(_out))
+_out = bot._validate_replies(
+    ["Tu cita queda confirmada el miercoles a las 17:30."],
+    "17:30", _auth_state(), sender="34611111112")
+check("autorizacion otra fecha bloqueada",
+      "confirmada" not in _join(_out))
+_out = bot._validate_replies(
+    ["Tu cita queda confirmada el martes 30 a las 17:30."],
+    "17:30", _auth_state(), sender="34611111112")
+check("autorizacion otro dia del mes bloqueada",
+      "confirmada" not in _join(_out))
+_st = _auth_state()
+_out = bot._validate_replies([_claim, _claim], "17:30", _st,
+                             sender="34611111112")
+check("autorizacion un solo uso en el batch",
+      _join(_out).count("confirmada") == 1
+      and "_confirmation_authorized" not in _st)
+_st = _auth_state()
+bot._validate_replies([_claim], "17:30", _st, sender="34611111112")
+_out = bot._validate_replies([_claim], "17:30", _st,
+                             sender="34611111112")
+check("autorizacion no reutilizable batch posterior",
+      "confirmada" not in _join(_out))
+_st = _auth_state()
+_st["_confirmation_authorized"]["issued_at"] -= 10000
+_out = bot._validate_replies([_claim], "17:30", _st,
+                             sender="34611111112")
+check("autorizacion expirada bloqueada",
+      "confirmada" not in _join(_out))
+_st = _auth_state(client="cli-otro")
+_st["client_id"] = "cli-v"
+_out = bot._validate_replies([_claim], "17:30", _st,
+                             sender="34611111112")
+check("autorizacion otro cliente bloqueada",
+      "confirmada" not in _join(_out))
+_st = _auth_state()
+bot._set_state("34611111112", _st)
+check("autorizacion no persistida ni conversacion posterior",
+      "_confirmation_authorized" not in bot._get_state("34611111112"))
+for _name, _ret in [("caida", None), ("vacia", {}),
+                    ("malformada", {"data": {"appointments": 1}})]:
+    bot._docfav_get = lambda path, _r=_ret: _r
+    _r, _st, _eng = bot._generate_replies_routed_inner(
+        "Quiero otra cita, \u00bfqu\u00e9 huecos hay?",
+        {"greeted": True, "history": ["x"],
+         "patient_checked": True, "client_id": "cli-v",
+         "docfav_lookup_unknown": True}, sender="34611111112")
+    check("Docfav " + _name + " desconocido sin oferta",
+          "no puedo comprobar" in _join(_r)
+          and "tengo hueco" not in _join(_r))
+bot._docfav_get = _orig_docfav_get
+
+
+for _fc, _txt in [("Listo, martes 17:30", "hola"),
+                  ("Martes cinco y media", "quiero cita"),
+                  ("\u2705 martes", "quiero cita"),
+                  ("\u2705 17:30", "quiero cita"),
+                  ("Perfecto \u2705", "quiero cita"),
+                  ("Ya lo tienes.", "quiero cita"),
+                  ("Your spot is saved.", "quiero cita"),
+                  ("Eso queda.", "quiero cita")]:
+    _out = bot._validate_replies(
+        [_fc], _txt, {"greeted": True, "history": ["x"]},
+        sender="34611111112")
+    check("adversarial extra bloqueada: " + _fc[:30],
+          "17:30" not in _join(_out)
+          and "martes" not in _join(_out).lower())
 
 sys.exit(1 if fails else 0)

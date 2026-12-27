@@ -3089,4 +3089,34 @@ for _fc, _txt in [("Listo, martes 17:30", "hola"),
           "17:30" not in _join(_out)
           and "martes" not in _join(_out).lower())
 
+
+# Producto antiguo/desconocido, bolas/nodulos, retirar producto:
+# caso clinico al doctor (Agustin 27 dic 2026, captura real).
+for _txt in [
+    "Tengo los labios con algo que me puse hace como 20 años y me "
+    "gustaría saber si vosotros quitáis el producto este y podéis "
+    "poner otro se me han echo como unas bolas en el labio",
+    "Me pusieron un producto permanente hace años, ¿se puede quitar?",
+    "Tengo nódulos en el labio por un relleno antiguo",
+    "No sé qué me pusieron en los labios, ¿podéis disolver el producto?",
+    "¿Es silicona lo que tengo? Me dijeron que sería para siempre",
+    "I have lumps in my lip from old filler, can you remove the filler?",
+]:
+    _r, _st = bot.generate_replies(
+        _txt, {"greeted": True, "history": ["x"], "topic": "labios"},
+        sender="34605228194")
+    check("producto antiguo deriva doctor: " + _txt[:40],
+          ("doctor" in _join(_r))
+          and "290" not in _join(_r)
+          and "hueco" not in _join(_r)
+          and _st.get("stage") == "escalated"
+          and bool(_st.get("takeover_until")))
+_r, _st = bot.generate_replies(
+    "¿Qué producto usan para los labios?",
+    {"greeted": True, "history": ["x"], "topic": "labios"},
+    sender="34605228194")
+check("marca producto normal no deriva por producto antiguo",
+      "producto antiguo" not in _join(_r).lower()
+      or _st.get("stage") != "escalated")
+
 sys.exit(1 if fails else 0)

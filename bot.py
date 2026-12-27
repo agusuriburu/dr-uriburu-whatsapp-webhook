@@ -851,6 +851,76 @@ def _adverse_effect_reply(norm, state, sender, text):
         takeover_until=_takeover_until_iso())
 
 
+OLD_PRODUCT_REPLY = (
+    "Gracias por contármelo. Cuando hay un producto antiguo o no "
+    "sabemos exactamente qué te pusieron, tiene que valorarlo el "
+    "doctor en persona antes de decidir cualquier tratamiento. "
+    "Ya mismo le pasamos la conversación para que lo revise y te "
+    "confirme."
+)
+OLD_PRODUCT_REPLY_EN = (
+    "Thank you for telling me. When there is an old product or we "
+    "do not know exactly what was used, the doctor needs to assess "
+    "it in person before deciding on any treatment. I will pass "
+    "this conversation to the doctor now so he can review it and "
+    "confirm."
+)
+
+
+def _old_product_clinical_reply(norm, state, sender, text):
+    """Old/permanent/unknown filler, lumps or removal requests are
+    a clinical case for the doctor (Agustin, 27 Dec 2026, patient
+    with product from 20 years ago and lumps in the lip): never
+    answer as a normal Labios treatment, never diagnose, never
+    promise to remove or replace the product, no price or cita."""
+    import re as _re
+    lump = _contains_any(norm, (
+        "bolas en el labio", "bolas en los labios", "bola en el labio",
+        "bolitas en el labio", "nodulos", "nodulo", "bultos en el labio",
+        "bulto en el labio", "grumos en el labio", "lumps in my lip",
+        "lumps in my lips", "nodules", "bumps in my lip"))
+    removal = _contains_any(norm, (
+        "quitar el producto", "quitais el producto", "quitan el producto",
+        "quitarme el producto", "retirar el producto",
+        "retiráis el producto", "remover el producto",
+        "disolver el producto", "disolver el relleno",
+        "quitar el relleno", "retirar el relleno", "sacar el producto",
+        "remove the product", "remove the filler", "dissolve the filler",
+        "take out the product"))
+    permanent = _contains_any(norm, (
+        "producto permanente", "relleno permanente", "para siempre",
+        "silicona", "biopolimero", "biopolimeros", "permanent filler",
+        "silicone", "permanent product"))
+    unknown_old = (
+        _contains_any(norm, (
+            "no se que me pusieron", "no se lo que me pusieron",
+            "no recuerdo que me pusieron", "producto antiguo",
+            "relleno antiguo", "old filler", "old product",
+            "do not know what was injected",
+            "don't know what was injected"))
+        or bool(_re.search(
+            r"(producto|relleno|algo|filler).{0,40}hace (como )?\d+ anos",
+            norm))
+        or bool(_re.search(
+            r"hace (como )?\d+ anos.{0,40}(labio|producto|relleno|puse|pusieron)",
+            norm)))
+    if not (lump or removal or permanent or unknown_old):
+        return None
+    # Brand/product questions about what the clinic uses are normal.
+    if _contains_any(norm, ("que producto usan", "que producto utilizan",
+                            "what product do you use")) and not (
+            lump or removal or permanent):
+        return None
+    english = _contains_any(norm, (
+        "lumps", "nodules", "remove the", "dissolve", "permanent filler",
+        "silicone", "old filler", "my lip"))
+    if sender:
+        _queue_unknown(sender, "REVISAR clinico producto antiguo: " + text)
+    reply = OLD_PRODUCT_REPLY_EN if english else OLD_PRODUCT_REPLY
+    return [reply], dict(state, stage="escalated", greeted=True,
+                         takeover_until=_takeover_until_iso())
+
+
 # Agustin, 19 Dec 2026 (decision 3): mild swelling in the first
 # 1-2 days after treatment, with no pain and no alarm sign, is the
 # ONE exception to the Soledad one-message rule: it may be called
@@ -7947,6 +8017,9 @@ def generate_replies(text, state=None, sender=None):
     adverse = _adverse_effect_reply(norm, state, sender, text)
     if adverse:
         return adverse
+    old_product = _old_product_clinical_reply(norm, state, sender, text)
+    if old_product:
+        return old_product
     if _contains_any(norm, IDENTITY_KEYWORDS):
         return [IDENTITY_REPLY], dict(state, greeted=True)
     if _minor_age(norm):
@@ -8596,6 +8669,15 @@ def _claude_system_prompt(state, text):
         "48h antes es solo un mensaje para que abonen; internamente "
         "ninguna cita se cancela por falta de pago. No la ofrezcas "
         "en el primer mensaje.\n"
+        "- PRODUCTO ANTIGUO O DESCONOCIDO (Agustin, 27 de "
+        "diciembre de 2026): si la paciente cuenta que tiene un "
+        "producto puesto hace años, permanente, silicona o que no "
+        "sabe qué le pusieron, tiene bolas, nódulos o bultos, o "
+        "pregunta si quitamos, retiramos o disolvemos el producto "
+        "y ponemos otro, es un caso clínico para el doctor: no "
+        "respondas como un Labios normal, no diagnostiques, no "
+        "prometas retirar ni reponer el producto, no des precio "
+        "ni ofrezcas cita; deriva al doctor una sola vez.\n"
         "- DOCFAV ES LA ÚNICA FUENTE DE VERDAD DE LA AGENDA "
         "(Agustin, 27 de diciembre de 2026; REEMPLAZA cualquier "
         "regla anterior de días u horarios fijos, incluidas las "
@@ -9120,6 +9202,9 @@ def generate_replies_claude(text, state=None, sender=None):
     adverse = _adverse_effect_reply(norm, state, sender, text)
     if adverse:
         return adverse + ("script-escalation",)
+    old_product = _old_product_clinical_reply(norm, state, sender, text)
+    if old_product:
+        return old_product + ("script-escalation",)
     if _contains_any(norm, IDENTITY_KEYWORDS):
         return [IDENTITY_REPLY], dict(state, greeted=True), "script-escalation"
     if _minor_age(norm):

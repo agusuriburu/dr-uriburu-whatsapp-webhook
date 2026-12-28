@@ -3492,6 +3492,72 @@ check("form EN cheeks informa y orienta en ingles",
       "clear idea" not in _join(_r)
       and "mornings or afternoons" in _join(_r).lower())
 
+# Marian Miño Rolon +34677379758, 28 dic 2026: formulario zona
+# "Rostro completo", primera vez, en 1 mes. Alba reconocio
+# primera vez/plazo pero repregunto "¿Qué zona te gustaría
+# tratar?" porque "rostro completo" no mapeaba a ningun tema y
+# la zona del formulario se descartaba. Familia: zona amplia
+# (rostro/cara completo/a, todo el rostro, total/full face) es
+# armonizacion facial; y toda zona de formulario ya respondida,
+# aunque no mapee a un tema, se ecoa y nunca se repregunta.
+_FORM_MARIAN = (
+    "¡Hola! He completado el formulario y me gustaría recibir "
+    "más información sobre vuestro negocio.\n\n"
+    "Phone number: 677379758\nFull name: Marian Miño Rolon\n"
+    "Estamos en Barcelona ¿Vives cerca o puedes acercarte sin "
+    "problemas a nuestro centro?: Sí, estoy cerca\n"
+    "¿Te has realizado algún tratamiento de medicina estética "
+    "anteriormente?: No, jamás\n"
+    "¿Cuándo te gustaría hacerte el tratamiento?: En 1 mes\n"
+    "¿Que zona te gustaría tratar mas específicamente?: "
+    "Rostro completo")
+_r, _st = bot.generate_replies(_FORM_MARIAN, {},
+                               sender="34677379758")
+_r = bot._validate_replies(_r, _FORM_MARIAN, _st,
+                           sender="34677379758")
+check("formulario Marian rostro completo sin repreguntar zona",
+      "te interesa rostro completo" in _join(_r)
+      and "primera vez" in _join(_r)
+      and "en 1 mes" in _join(_r)
+      and "Qué zona te gustaría tratar" not in _join(_r)
+      and "armonización facial" in _join(_r)
+      and "mañanas o por las tardes" in _join(_r)
+      and "580" not in _join(_r)
+      and sum(x.count("?") for x in _r if "soy Alba" not in x) == 1)
+for _zone in ("Cara completa", "Todo el rostro", "Toda la cara",
+              "Rostro entero", "Total face", "Full face"):
+    _f = _FORM_MARIAN.replace("Rostro completo", _zone)
+    _r, _st = bot.generate_replies(_f, {}, sender="34600000004")
+    _r = bot._validate_replies(_r, _f, _st, sender="34600000004")
+    check("formulario zona amplia " + _zone + " no repregunta",
+          ("te interesa " + _zone[:1].lower() + _zone[1:])
+          in _join(_r)
+          and "Qué zona te gustaría tratar" not in _join(_r)
+          and "armonización facial" in _join(_r)
+          and "580" not in _join(_r))
+# Zona de formulario sin tema mapeado: eco propio + orienta a
+# mejorar, nunca repreguntar la zona ya respondida.
+_f = _FORM_MARIAN.replace("Rostro completo", "Piel en general")
+_r, _st = bot.generate_replies(_f, {}, sender="34600000004")
+_r = bot._validate_replies(_r, _f, _st, sender="34600000004")
+check("formulario zona no mapeada ecoa y no repregunta",
+      "te interesa piel en general" in _join(_r)
+      and "Qué zona te gustaría tratar" not in _join(_r)
+      and "más te gustaría mejorar" in _join(_r))
+# Chat (sin formulario): "total face" tambien es armonizacion.
+_r, _st = bot.generate_replies(
+    "La verdad hacerme un poco de todo, como un total face, "
+    "sin perder la expresión de mi cara",
+    {"greeted": True, "history": ["x"]}, sender="34600000004")
+_r = bot._validate_replies(
+    _r, "La verdad hacerme un poco de todo, como un total "
+    "face, sin perder la expresión de mi cara", _st,
+    sender="34600000004")
+check("chat total face armonizacion sin repreguntar zona",
+      "más te gustaría cambiar en tu rostro" in _join(_r)
+      and "Qué zona" not in _join(_r)
+      and "580" not in _join(_r))
+
 # Respuesta generica Agustin pomulos/mandibula (28 dic 2026,
 # captura Anabella, "junto con la correccion de este error"):
 # objetivo proyeccion/definicion sin rostro hinchado; precio por

@@ -624,7 +624,7 @@ SERVICES = [
     },
     {
         "name": "Armonización facial",
-        "keywords": ["armonizacion facial", "full face", "rejuvenecimiento completo", "tratamiento integral", "facial harmonization", "facial balancing"],
+        "keywords": ["armonizacion facial", "full face", "total face", "rostro completo", "cara completa", "todo el rostro", "toda la cara", "rostro entero", "cara entera", "entire face", "whole face", "rejuvenecimiento completo", "tratamiento integral", "facial harmonization", "facial balancing"],
         "ask": "¿Qué es lo que más te gustaría cambiar en tu rostro?",
         "info": (
             "La armonización facial es un conjunto de tratamientos en el "
@@ -2825,6 +2825,19 @@ def _form_context_reply(norm, state, text):
                       else " y ".join(names))
         clauses.append(("you are interested in " + joined)
                        if english else ("te interesa " + joined))
+    elif str(facts.get("zone_text")
+             or form.get("zone_text") or "").strip():
+        # Marian, 28 Dec 2026: form zone "Rostro completo" was
+        # not a mapped topic, so the zone was dropped from the
+        # ack and then re-asked ("¿Qué zona te gustaría
+        # tratar?"). A zone the form already answered is known
+        # data even when no topic matches it: echo her own
+        # wording, never re-ask it.
+        _zt = str(facts.get("zone_text")
+                  or form.get("zone_text")).strip()
+        _joined = _zt[:1].lower() + _zt[1:]
+        clauses.append(("you are interested in " + _joined)
+                       if english else ("te interesa " + _joined))
     if state.get("is_patient") or state.get("last_service"):
         clauses.append("you are already a patient" if english
                        else "ya eres paciente")
@@ -2866,9 +2879,18 @@ def _form_context_reply(norm, state, text):
                     if english else
                     "¿En qué zona te gustaría trabajar el Botox?")
     elif not topics:
-        question = ("Which area would you like to treat?"
-                    if english else
-                    "¿Qué zona te gustaría tratar?")
+        if str(facts.get("zone_text")
+               or form.get("zone_text") or "").strip():
+            # Zone already given in the form (unmapped wording):
+            # orient on what she wants to improve, never re-ask
+            # the zone she just answered.
+            question = ("What would you most like to improve?"
+                        if english else
+                        "¿Qué es lo que más te gustaría mejorar?")
+        else:
+            question = ("Which area would you like to treat?"
+                        if english else
+                        "¿Qué zona te gustaría tratar?")
     elif previous is None:
         question = ("Have you had any aesthetic treatment before?"
                     if english else

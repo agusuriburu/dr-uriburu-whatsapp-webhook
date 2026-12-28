@@ -3728,4 +3728,48 @@ check("Judit dos preguntas sustantivas sigue una",
       " ".join(_out).count("?") == 1)
 
 
+
+# Carol +34667802430, 28 dic 2026 13:03-13:06 Madrid (captura
+# Agustin): formulario labios, salientes MANUALES de Agustin (Alba
+# en human_takeover en cola), paciente: labios hechos 3 veces en
+# tres sitios, ano y medio entre tratamientos, la forma no acaba
+# de gustarle, pide valoracion. Agustin 13:08: "No modifiques,
+# sumalo a una posible respuesta como ejemplo" / "En caso similar".
+# Solo ejemplo aditivo en prompt/estilo, sin cambiar logica/reglas.
+_prompt_carol = bot._claude_system_prompt({}, "")
+check("ejemplo Carol labios previos en prompt",
+      "captura Carol +34667802430" in _prompt_carol
+      and "vemos tu caso y luego tomas la decisión" in _prompt_carol
+      and "NO plantilla ni regla nueva" in _prompt_carol
+      and "nunca textual ni copiada" in _prompt_carol)
+check("ejemplo Carol delimitado sin tocar derivaciones",
+      "No aplica como ejemplo si hay bolas" in _prompt_carol
+      and "retirar/disolver el producto" in _prompt_carol
+      and "sin modificar reglas ni flujos existentes" in _prompt_carol)
+# Flujos existentes intactos: bolas deriva clinica sin precio,
+# precio labios pedido 290 con revision, postergar sin empuje.
+_r, _s = bot.generate_replies(
+    "Me los he hecho 3 veces en otros sitios, tengo bolas en los "
+    "labios y la forma no me gusta, quiero una valoracion",
+    {"greeted": True, "topic": "labios", "history": ["x"]},
+    sender=None)
+check("Carol familia bolas sigue derivando sin precio",
+      _s.get("stage") == "escalated" and "290" not in " ".join(_r)
+      and "mañanas o por las tardes" not in " ".join(_r))
+_r, _s = bot.generate_replies(
+    "Quiero informacion de labios, me los hice una vez hace un "
+    "ano y medio y no me gusto el resultado. Cuanto cuesta?",
+    {"greeted": True, "history": ["x"]}, sender=None)
+check("Carol familia precio pedido 290 con revision",
+      "290" in " ".join(_r) and "15 o 20" in " ".join(_r)
+      and "30 euros de reserva" not in " ".join(_r))
+_r, _s = bot.generate_replies(
+    "Me hice los labios en otro sitio y no me gusta la forma, "
+    "lo pienso y te aviso",
+    {"greeted": True, "topic": "labios", "history": ["x"]},
+    sender=None)
+check("Carol familia postergar sin empuje",
+      "mañanas o por las tardes" not in " ".join(_r)
+      and "hueco" not in " ".join(_r))
+
 sys.exit(1 if fails else 0)

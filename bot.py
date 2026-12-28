@@ -1433,7 +1433,8 @@ def _general_hours_info_reply(norm, state):
             "appointment", "appointments", "book", "booking",
             "slot", "slots", "available", "availability",
             "hoy", "today", "antes de", "despues de",
-            "cuanto cuesta", "cuanto vale", "precio", "how much")):
+            "cuesta", "cuestan", "cuanto vale", "que vale",
+            "precio", "coste", "costo", "how much")):
         return None
     matched_en = any(re.search(pat, norm)
                      for pat in _GENERAL_HOURS_PATTERNS[8:])
@@ -2777,9 +2778,19 @@ def _form_context_reply(norm, state, text):
         state["topic"] = topics[0]
     # Explicit price question, single Labios topic: price first,
     # no extra question (multi-topic prices keep their handler).
+    # Paloma +34667703197, 28 Dec 2026: form (pomulos y
+    # mandibula) + "Pomulos que cuesta???" in the same batch;
+    # this narrow list only had "cuanto cuesta", so the form
+    # reply ignored the price and she had to repeat it ("Pero
+    # que precio teneis???"). Whole price family here, never
+    # bare "vale" (acknowledgement) and never the form's own
+    # "mas informacion" boilerplate.
     _price_explicit = _contains_any(norm, (
-        "precio", "cuanto cuesta", "cuanto vale", "cuanto sale",
-        "presupuesto", "price", "how much"))
+        "precio", "precios", "cuesta", "cuestan", "cuanto vale",
+        "que vale", "cuanto sale", "que sale", "cuanto es",
+        "cuanto seria", "presupuesto", "coste", "costo",
+        "cobran", "price", "how much", "what does it cost",
+        "how much does"))
     if _price_explicit and topics == ["labios"]:
         ack = ("Thank you for completing the form. I can see you "
                "are interested in lips." if english else
@@ -2796,6 +2807,20 @@ def _form_context_reply(norm, state, text):
         _zones = _facial_zones_in(_norm(str(
             facts.get("zone_text") or form.get("zone_text")
             or "")))
+        # Price asked for ONE named zone ("Pomulos que
+        # cuesta???") scopes the vial reference to that zone,
+        # even when the form named two.
+        _scoped = [k for k, words in _FACIAL_ZONE_KEYS
+                   if any((w + " que cuesta") in norm
+                          or (w + " cuanto") in norm
+                          or (w + " que vale") in norm
+                          or ("precio de " + w) in norm
+                          or ("precio del " + w) in norm
+                          or ("precio de los " + w) in norm
+                          or ("precio de la " + w) in norm
+                          for w in words)]
+        if len(_scoped) == 1:
+            _zones = _scoped
         ack = ("Thank you for completing the form."
                if english else
                "Gracias por completar el formulario.")
@@ -10305,8 +10330,10 @@ def _validate_replies(texts, text, state, sender=None):
     _facts_v = state.get("known_facts") or {}
     info_intent = _contains_any(norm, ("informacion", "precios",
                                        "precio", "promocion",
-                                       "cuanto cuesta", "cuanto vale",
-                                       "cuanto sale", "quiero saber")) and \
+                                       "cuesta", "cuestan",
+                                       "cuanto vale", "que vale",
+                                       "cuanto sale", "coste",
+                                       "costo", "quiero saber")) and \
         not _contains_any(norm, ("pedir cita", "pedir una cita",
                                  "quiero cita", "quiero una cita",
                                  "reservar", "agendar"))

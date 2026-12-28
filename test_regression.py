@@ -3220,6 +3220,59 @@ _r, _st = bot.generate_replies(
 check("formulario precio simultaneo responde precio",
       "290" in _join(_r)
       and sum(x.count("?") for x in _r if "soy Alba" not in x) == 0)
+# Paloma +34667703197, 28 dic 2026: formulario pomulos y
+# mandibula (previo alguna vez, en 1 mes) + "Pomulos que
+# cuesta???" en el mismo batch; la lista estrecha de precio
+# del formulario no tenia "que cuesta" y Alba respondio sin
+# precio preguntando mananas/tardes; ella repitio "Pero que
+# precio teneis???". Familia completa de precio en el mismo
+# batch, precio acotado a la zona nombrada, sin pregunta de
+# franja; "vale" solo sigue siendo acuse, no precio.
+_FORM_PALOMA = (
+    "\u00a1Hola! He completado el formulario y me gustar\u00eda "
+    "recibir m\u00e1s informaci\u00f3n sobre vuestro negocio.\n\n"
+    "Phone number: +34667703197\nFull name: Pal sanchez\n"
+    "Estamos en Barcelona \u00bfVives cerca o puedes acercarte "
+    "sin problemas a nuestro centro?: S\u00ed, estoy cerca\n"
+    "\u00bfTe has realizado alg\u00fan tratamiento de medicina "
+    "est\u00e9tica anteriormente?: Si, alguna vez\n"
+    "\u00bfCu\u00e1ndo te gustar\u00eda hacerte el "
+    "tratamiento?: En 1 mes\n"
+    "\u00bfQue zona te gustar\u00eda tratar mas "
+    "espec\u00edficamente?: P\u00f3mulos y mand\u00edbula")
+_r, _st = bot.generate_replies(
+    _FORM_PALOMA + "\nP\u00f3mulos que cuesta???", {},
+    sender="34667703197")
+_r = bot._validate_replies(
+    _r, _FORM_PALOMA + "\nP\u00f3mulos que cuesta???", _st,
+    sender="34667703197")
+check("formulario Paloma que cuesta responde precio pomulos",
+      "290 \u20ac" in _join(_r)
+      and "1 o 2 viales" in _join(_r)
+      and "ma\u00f1anas o por las tardes" not in _join(_r)
+      and "ment\u00f3n" not in _join(_r))
+for _q in ("\u00bfQu\u00e9 cuesta?", "\u00bfQu\u00e9 vale?",
+           "\u00bfCu\u00e1nto es?", "precio?",
+           "\u00bfCu\u00e1nto sale?", "que coste tiene?"):
+    _r, _st = bot.generate_replies(
+        _FORM_PALOMA + "\n" + _q, {}, sender="34667703197")
+    _r = bot._validate_replies(
+        _r, _FORM_PALOMA + "\n" + _q, _st, sender="34667703197")
+    check("formulario precio variante " + _q,
+          "290 \u20ac" in _join(_r)
+          and "ma\u00f1anas o por las tardes" not in _join(_r))
+_r, _st = bot.generate_replies(
+    _FORM_LABIOS + "\nLabios que cuesta???", {},
+    sender="34667703197")
+check("formulario labios que cuesta responde precio",
+      "290" in _join(_r)
+      and sum(x.count("?") for x in _r if "soy Alba" not in x) == 0)
+_r, _st = bot.generate_replies(
+    _FORM_PALOMA + "\nVale", {}, sender="34667703197")
+_r = bot._validate_replies(
+    _r, _FORM_PALOMA + "\nVale", _st, sender="34667703197")
+check("formulario vale acuse no dispara precio",
+      "290" not in _join(_r))
 # Postpone simultaneo: cierre sin empuje ni preguntas.
 _r, _st = bot.generate_replies(
     _FORM_LABIOS + "\nMe lo pienso y te confirmo", {},

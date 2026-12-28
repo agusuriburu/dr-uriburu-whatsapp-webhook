@@ -1215,25 +1215,17 @@ def _weekday_hours_reply(norm, state):
                  "mejor?" % (day_es, _join_es(
                      [o["time"] for o in offered])))
         return ([reply + suffix], state)
-    # Docfav shows no free slot that day: say so for that concrete
-    # date only (never a fixed weekly rule) and offer the nearest
-    # real alternatives Docfav returns.
-    offered = _docfav_offer_slots(day, state.get("part"), duration)
-    if offered is None:
-        return ([_team_booking_reply(state) + suffix], state)
-    if offered:
-        state["booking_slots"] = offered
-        state["booking_date"] = offered[0]["date"]
-        state["stage"] = "slots"
-        state["topic"] = "reserva"
-        reply = ("%s no queda hueco libre. Lo más cercano que "
-                 "hay es %s. ¿Te viene bien alguno?"
-                 % (day_es[:1].upper() + day_es[1:],
-                    _options(state, offered)))
-        return ([reply + suffix], state)
-    reply = ("%s no queda hueco libre en la agenda."
-             % (day_es[:1].upper() + day_es[1:]))
-    return ([reply + suffix], state)
+    # Docfav shows no free slot that day: say so for that
+    # concrete date and wait for instructions - never widen to
+    # another day on her own initiative (28 Dec 2026).
+    state["booking_slots"] = []
+    state["booking_date"] = day.isoformat()
+    state["stage"] = "day"
+    state["topic"] = "reserva"
+    tc = _temporal_constraints(state)
+    tc["period"] = {"start": day, "end": day, "label": day_es}
+    state = _store_temporal(state, tc)
+    return ([_no_temporal_slots_reply(state) + suffix], state)
 
 
 # Usual informative schedule (Agustin, 27 December 2026): ONLY
@@ -1391,33 +1383,17 @@ def _general_hours_info_reply(norm, state):
                          % (_format_day_es(day),
                             _join_es([o["time"] for o in offered])))
             return ([reply], state)
-        offered = _docfav_offer_slots(day, part, duration)
-        if offered is None:
-            return ([_team_booking_reply(state)], state)
-        if offered:
-            state["booking_slots"] = offered
-            state["booking_date"] = offered[0]["date"]
-            state["part"] = part
-            state["stage"] = "slots"
-            state["topic"] = "reserva"
-            if en:
-                reply = ("No slots left on %s. The closest I have "
-                         "is %s. Would any of those suit you?"
-                         % (_format_day_en(day),
-                            _options(state, offered)))
-            else:
-                day_es = _format_day_es(day)
-                reply = ("%s no queda hueco libre. Lo más cercano "
-                         "que hay es %s. ¿Te viene bien alguno?"
-                         % (day_es[:1].upper() + day_es[1:],
-                            _options(state, offered)))
-            return ([reply], state)
-        if en:
-            return (["No slots left in the agenda on %s."
-                     % _format_day_en(day)], state)
-        day_es = _format_day_es(day)
-        return (["%s no queda hueco libre en la agenda."
-                 % (day_es[:1].upper() + day_es[1:])], state)
+        state["booking_slots"] = []
+        state["booking_date"] = day.isoformat()
+        state["part"] = part
+        state["stage"] = "day"
+        state["topic"] = "reserva"
+        tc = _temporal_constraints(state)
+        tc["period"] = {"start": day, "end": day,
+                        "label": _format_day_es(day)}
+        tc["part"] = part
+        state = _store_temporal(state, tc)
+        return ([_no_temporal_slots_reply(state)], state)
     # A booking already in progress is never hijacked by a general
     # hours question, and explicit availability/booking, a named
     # day/date/period, price or a named treatment keep their
@@ -3923,28 +3899,17 @@ def _spaced_starts(starts):
 
 
 def _docfav_offer_slots(day, part, duration_min):
-    """Slots to offer the patient: a list of {"date": iso,
-    "time": "HH:MM"} (Madrid), at most BOOKING_OFFER_COUNT, or None
-    when Docfav could not be read. Order: the requested day and
-    part first, then the other part the same day, then the requested
-    part on the next days (up to BOOKING_LOOKAHEAD_DAYS), then the
-    other part on those days - the nearest free slots. [] means
-    nothing free in that window (not a Docfav failure)."""
-    other = "tarde" if part == "mañana" else "mañana"
-    parts = [part, other] if part in ("mañana", "tarde") else [None]
-    offered = []
-    for offset in range(BOOKING_LOOKAHEAD_DAYS + 1):
-        d = day + timedelta(days=offset)
-        slots = _docfav_day_slots(d)
-        if slots is None:
-            return None
-        for p in parts:
-            for t in _spaced_starts(
-                    _starts_from_slots(slots, d, duration_min, p)):
-                offered.append({"date": d.isoformat(), "time": t})
-                if len(offered) >= BOOKING_OFFER_COUNT:
-                    return offered
-    return offered
+    """Slots to offer: ONLY that day, ONLY that part (Agustin,
+    28 Dec 2026, general temporal constraints - never widen to
+    the other part or following days). [] = nothing free inside
+    the restriction; None = Docfav could not be read."""
+    slots = _docfav_day_slots(day)
+    if slots is None:
+        return None
+    starts = _spaced_starts(_starts_from_slots(
+        slots, day, duration_min, part))
+    return [{"date": day.isoformat(), "time": t}
+            for t in starts[:BOOKING_OFFER_COUNT]]
 
 
 def _docfav_is_start_free(day, time_str, duration_min):
@@ -3976,12 +3941,41 @@ def _resolve_day(text, norm):
     stripped = re.sub(r"\ba las \d{1,2}( \d{2})?\b", "", stripped)
     stripped = re.sub(r"\blas \d{1,2}( \d{2})?\b", "", stripped)
     stripped = re.sub(r"\b\d{1,2} \d{2}\b", "", stripped)
-    if "pasado manana" in stripped:
+    if "pasado manana" in stripped or "day after tomorrow" in stripped:
         return today + timedelta(days=2)
-    if re.search(r"\bmanana\b", stripped):
+    if re.search(r"\bmanana\b", stripped) or \
+            re.search(r"\btomorrow\b", stripped):
         return today + timedelta(days=1)
-    if re.search(r"\bhoy\b", stripped):
+    if re.search(r"\bhoy\b", stripped) or \
+            re.search(r"\btoday\b", stripped):
         return today
+    # "el próximo martes" / "next Tuesday": the next occurrence
+    # strictly after today (today being Tuesday means +7).
+    _wd_en = ("monday", "tuesday", "wednesday", "thursday",
+              "friday", "saturday", "sunday")
+    m = re.search(r"\b(?:proximo|proxima|siguiente|next)\s+"
+                  r"(lunes|martes|miercoles|jueves|viernes|sabado|"
+                  r"domingo|monday|tuesday|wednesday|thursday|"
+                  r"friday|saturday|sunday)\b", stripped)
+    if m:
+        name = m.group(1)
+        wd = (_WEEKDAYS_ES.index(name) if name in _WEEKDAYS_ES
+              else _wd_en.index(name))
+        delta = (wd - today.weekday()) % 7
+        return today + timedelta(days=delta or 7)
+    # English concrete dates: "12 January", "January 12".
+    m = re.search(r"\b(\d{1,2})\s+([a-z]+)\b", stripped)
+    if m and m.group(2) in _MONTHS_EN_LOWER:
+        month = _MONTHS_EN_LOWER.index(m.group(2)) + 1
+        cand = _annual_anchor(month, int(m.group(1)), today)
+        if cand is not None:
+            return cand
+    m = re.search(r"\b([a-z]+)\s+(\d{1,2})\b", stripped)
+    if m and m.group(1) in _MONTHS_EN_LOWER:
+        month = _MONTHS_EN_LOWER.index(m.group(1)) + 1
+        cand = _annual_anchor(month, int(m.group(2)), today)
+        if cand is not None:
+            return cand
     # A day number beats a weekday name ("el jueves 17" is the 17th,
     # not the nearest Thursday).
     m = re.search(r"\b(\d{1,2})\s+de\s+([a-z]+)", stripped)
@@ -4005,6 +3999,9 @@ def _resolve_day(text, norm):
             if cand.day == want:
                 return cand
     for i, name in enumerate(_WEEKDAYS_ES):
+        if re.search(r"\b" + name + r"\b", stripped):
+            return today + timedelta(days=(i - today.weekday()) % 7)
+    for i, name in enumerate(_wd_en):
         if re.search(r"\b" + name + r"\b", stripped):
             return today + timedelta(days=(i - today.weekday()) % 7)
     return None
@@ -4167,6 +4164,119 @@ def _period_constraint(norm):
             return {"start": today, "end": anchor, "label": label_word}
         return {"start": anchor, "end": None, "label": label_word}
 
+    # Open range to a weekday: "de aquí al miércoles", "desde
+    # hoy hasta el viernes", "until Wednesday".
+    m = re.search(
+        r"\b(?:de aqui|desde hoy|de hoy|entre hoy y)\s+"
+        r"(?:al|a el|hasta el|y el)\s+"
+        r"(lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b",
+        norm) or re.search(
+        r"\b(?:hasta el|until)\s+"
+        r"(lunes|martes|miercoles|jueves|viernes|sabado|domingo|"
+        r"monday|tuesday|wednesday|thursday|friday|saturday|"
+        r"sunday)\b", norm)
+    if m:
+        name = m.group(1)
+        _wd_en = ("monday", "tuesday", "wednesday", "thursday",
+                  "friday", "saturday", "sunday")
+        wd = (_WEEKDAYS_ES.index(name) if name in _WEEKDAYS_ES
+              else _wd_en.index(name))
+        end = today + timedelta(days=(wd - today.weekday()) % 7)
+        en = name in _wd_en
+        return {"start": today, "end": end,
+                "label": ("until " + _WEEKDAYS_EN[wd] if en
+                          else "de aquí al "
+                          + _WEEKDAYS_ES_ACCENTED[wd])}
+    # Date ranges (Agustin, 28 Dec 2026, general temporal
+    # constraints): "del 5 al 12 de enero", "entre el 5 y el 12 de
+    # enero", "del 5 de enero al 12 de febrero", "from 5 to 12
+    # January", "January 5 to January 12". The range is a hard
+    # constraint: nothing outside it is ever offered.
+    _months_all = {name: i + 1 for i, name in enumerate(_MONTHS_ES)}
+    _months_all.update({name: i + 1 for i, name in
+                        enumerate(_MONTHS_EN_LOWER)})
+    m = re.search(
+        r"\b(?:del|desde el|entre el|from|between)\s+"
+        r"(\d{1,2})(?:\s+(?:de\s+)?([a-z]+))?\s+"
+        r"(?:al|a el|y el|hasta el|to|and|until)\s+"
+        r"(\d{1,2})(?:\s+(?:de\s+)?([a-z]+))?\b", norm)
+    if m and (m.group(2) in _months_all or m.group(4) in _months_all):
+        mon2 = _months_all.get(m.group(4))
+        mon1 = _months_all.get(m.group(2)) or mon2
+        if mon1 and mon2:
+            start = _annual_anchor(mon1, int(m.group(1)), today)
+            end = _annual_anchor(mon2, int(m.group(3)), today)
+            if start is not None and end is not None:
+                if end < start:
+                    try:
+                        end = date(end.year + 1, end.month, end.day)
+                    except ValueError:
+                        end = None
+                if end is not None:
+                    en = bool(m.group(4) in _MONTHS_EN_LOWER)
+                    label = ("from %s %d to %s %d" % (
+                        _MONTHS_EN[mon1 - 1], int(m.group(1)),
+                        _MONTHS_EN[mon2 - 1], int(m.group(3)))
+                        if en else
+                        "del %d de %s al %d de %s" % (
+                            int(m.group(1)), _MONTHS_ES[mon1 - 1],
+                            int(m.group(3)), _MONTHS_ES[mon2 - 1]))
+                    return {"start": max(today, start), "end": end,
+                            "label": label}
+    m = re.search(
+        r"\b([a-z]+)\s+(\d{1,2})\s+(?:to|until|and)\s+"
+        r"([a-z]+)\s+(\d{1,2})\b", norm)
+    if m and m.group(1) in _MONTHS_EN_LOWER and \
+            m.group(3) in _MONTHS_EN_LOWER:
+        start = _annual_anchor(
+            _MONTHS_EN_LOWER.index(m.group(1)) + 1,
+            int(m.group(2)), today)
+        end = _annual_anchor(
+            _MONTHS_EN_LOWER.index(m.group(3)) + 1,
+            int(m.group(4)), today)
+        if start is not None and end is not None:
+            if end < start:
+                end = date(end.year + 1, end.month, end.day)
+            return {"start": max(today, start), "end": end,
+                    "label": "from %s %d to %s %d" % (
+                        _MONTHS_EN[_MONTHS_EN_LOWER.index(
+                            m.group(1))], int(m.group(2)),
+                        _MONTHS_EN[_MONTHS_EN_LOWER.index(
+                            m.group(3))], int(m.group(4)))}
+    # Antes/después/a partir de/hasta + month or week:
+    # "antes de febrero", "a partir de enero", "después de la
+    # próxima semana", "before February", "from January".
+    m = re.search(
+        r"\b(antes|despues|a partir|desde|hasta|before|after|"
+        r"from|until)\s+(?:de\s+|del\s+|el\s+|la\s+|the\s+)?"
+        r"(?:mes\s+de\s+|month\s+of\s+)?([a-z]+)\b", norm)
+    if m and (m.group(2) in _MONTHS_ES
+              or m.group(2) in _MONTHS_EN_LOWER):
+        en = m.group(2) in _MONTHS_EN_LOWER
+        month = (_MONTHS_EN_LOWER.index(m.group(2)) + 1 if en
+                 else _MONTHS_ES.index(m.group(2)) + 1)
+        first = _annual_anchor(month, 1, today)
+        if first is not None:
+            prefix = m.group(1)
+            name = (_MONTHS_EN[month - 1] if en
+                    else _MONTHS_ES[month - 1])
+            if prefix in ("antes", "before"):
+                return {"start": today,
+                        "end": first - timedelta(days=1),
+                        "label": ("before " if en else "antes de ")
+                        + name}
+            if prefix in ("despues", "after"):
+                return {"start": _month_end(first)
+                        + timedelta(days=1), "end": None,
+                        "label": ("after " if en else "después de ")
+                        + name}
+            if prefix in ("hasta", "until"):
+                return {"start": today, "end": _month_end(first),
+                        "label": ("until " if en else "hasta ")
+                        + name}
+            return {"start": first, "end": None,
+                    "label": ("from " if en else "a partir de ")
+                    + name}
     _en_festivos = (("christmas", 12, 25, "Christmas"),
                     ("new year", 1, 1, "New Year"),
                     ("reyes", 1, 6, "Reyes"))
@@ -4237,6 +4347,20 @@ def _period_constraint(norm):
             if m.group(3):
                 word += " de " + m.group(3)
             return _bounded(anchor, word)
+    # Before/after + English weekday.
+    m = re.search(r"\b(before|after)\s+"
+                  r"(monday|tuesday|wednesday|thursday|friday|"
+                  r"saturday|sunday)\b", norm)
+    if m:
+        _wd_en = ("monday", "tuesday", "wednesday", "thursday",
+                  "friday", "saturday", "sunday")
+        wd = _wd_en.index(m.group(2))
+        delta = (wd - today.weekday()) % 7
+        anchor = today + timedelta(days=delta)
+        if m.group(1) == "before" and delta == 0:
+            anchor = today + timedelta(days=7)
+        word = m.group(1) + " " + _WEEKDAYS_EN[wd]
+        return _bounded(anchor, word)
     # Antes/después del <weekday>.
     m = re.search(r"\b(antes|despues)\s+(?:de\s+|del\s+)?"
                   r"(lunes|martes|miercoles|jueves|viernes|sabado|"
@@ -4265,22 +4389,29 @@ def _period_constraint(norm):
         return {"start": today, "end": date(today.year, 12, 31),
                 "label": "antes de fin de año"}
     if _contains_any(norm, ("la proxima semana", "la semana que viene",
-                            "la semana proxima")):
+                            "la semana proxima", "la semana siguiente",
+                            "semana siguiente", "next week",
+                            "the following week")):
         start = today + timedelta(days=7 - today.weekday())
+        en = _contains_any(norm, ("next week",
+                                  "the following week"))
         return {"start": start, "end": start + timedelta(days=6),
-                "label": "la próxima semana"}
-    if _contains_any(norm, ("esta semana", "esta misma semana")):
+                "label": "next week" if en else "la próxima semana"}
+    if _contains_any(norm, ("esta semana", "esta misma semana",
+                            "this week")):
         return {"start": today,
                 "end": today + timedelta(days=6 - today.weekday()),
-                "label": "esta semana"}
+                "label": "this week" if "this week" in norm
+                else "esta semana"}
     if _contains_any(norm, ("en 1 o 2 semanas", "en una o dos semanas",
                             "dentro de dos semanas",
                             "en las proximas dos semanas")):
         return {"start": today, "end": today + timedelta(days=14),
                 "label": "en las próximas dos semanas"}
-    if _contains_any(norm, ("este mes",)):
+    if _contains_any(norm, ("este mes", "this month")):
         return {"start": today, "end": _month_end(today),
-                "label": "este mes"}
+                "label": "this month" if "this month" in norm
+                else "este mes"}
     if _contains_any(norm, ("el proximo mes", "el mes que viene",
                             "mes que viene", "proximo mes",
                             "siguiente mes",
@@ -4334,6 +4465,388 @@ def _parse_time_in_text(norm):
         h = _TIME_WORDS_ES[m.group(1)]
         return "%02d:00" % (h + 12 if 1 <= h <= 8 else h)
     return None
+
+
+
+# --- General temporal constraints (Agustin, 28 Dec 2026) ----------
+# ANY temporal determinant the patient states - concrete day or
+# date, month, week, date range, before/after/from a date, next
+# week/month, tomorrow/day after tomorrow, weekday, part of day,
+# exact time or time window - is kept for the WHOLE booking or
+# move flow. Later answers ACCUMULATE conditions, never replace
+# earlier ones ("el próximo martes" + "por la tarde" = only that
+# Tuesday afternoon). An explicit change updates only that one
+# dimension. No availability inside ALL the stated constraints:
+# say there are no slots and wait for instructions - never widen,
+# shift or substitute dates/periods/parts on her own initiative
+# (this replaces the earlier labelled-alternative behaviour).
+_WEEKDAYS_EN_LOWER = ("monday", "tuesday", "wednesday", "thursday",
+                      "friday", "saturday", "sunday")
+
+
+def _temporal_period_dict(period):
+    if not period:
+        return None
+    start = period.get("start")
+    end = period.get("end")
+    return {"start": start.isoformat() if hasattr(start, "isoformat")
+            else start,
+            "end": (end.isoformat() if hasattr(end, "isoformat")
+                    else end) if end else None,
+            "label": period.get("label")}
+
+
+def _temporal_constraints(state):
+    """Stored temporal constraints, dates parsed. Legacy fields
+    (booking_period/change_period/booking_weekdays/part) are read
+    too, so conversations started before this state existed keep
+    their restrictions."""
+    state = state or {}
+    raw = dict(state.get("temporal_constraints") or {})
+    period = raw.get("period")
+    if not period:
+        period = state.get("booking_period") or \
+            state.get("change_period")
+    parsed_period = None
+    if period:
+        try:
+            start = date.fromisoformat(period["start"])
+            end = (date.fromisoformat(period["end"])
+                   if period.get("end") else None)
+            parsed_period = {"start": start, "end": end,
+                             "label": period.get("label")}
+        except (KeyError, TypeError, ValueError):
+            parsed_period = None
+    weekdays = raw.get("weekdays")
+    if weekdays is None:
+        weekdays = state.get("booking_weekdays") or []
+    return {
+        "period": parsed_period,
+        "weekdays": sorted({int(w) for w in weekdays
+                            if isinstance(w, int)
+                            or str(w).isdigit()}),
+        "part": raw.get("part") or state.get("part"),
+        "time": raw.get("time"),
+        "time_min": raw.get("time_min"),
+        "time_max": raw.get("time_max"),
+    }
+
+
+def _store_temporal(state, tc):
+    """Persist constraints and mirror the legacy fields every
+    existing route reads, so no route can lose a restriction."""
+    state = dict(state)
+    period = _temporal_period_dict(tc.get("period"))
+    state["temporal_constraints"] = {
+        "period": period,
+        "weekdays": list(tc.get("weekdays") or []),
+        "part": tc.get("part"),
+        "time": tc.get("time"),
+        "time_min": tc.get("time_min"),
+        "time_max": tc.get("time_max"),
+    }
+    state["booking_period"] = period
+    state["change_period"] = period
+    state["booking_weekdays"] = list(tc.get("weekdays") or [])
+    if tc.get("part"):
+        state["part"] = tc["part"]
+        state["availability_depends_on_day"] = False
+    else:
+        state.pop("part", None)
+    return state
+
+
+def _parse_time_window(norm):
+    """Time window ("entre las 16 y las 18", "de 16 a 18",
+    "después de las 16", "antes de las 18", "between 4 and 6",
+    "after 16:00") as (time_min, time_max) HH:MM or (None, None).
+    Date bounds ("antes de Reyes") never match: a clock hour is
+    required."""
+    def _hh(h, m="00"):
+        h = int(h)
+        if 1 <= h <= 8:
+            h += 12
+        return "%02d:%s" % (h, m)
+    m = re.search(
+        r"\b(?:entre las|between)\s+(\d{1,2})(?:\s+(\d{2}))?\s+"
+        r"(?:y las|and)\s+(\d{1,2})(?:\s+(\d{2}))?\b", norm)
+    if m:
+        return (_hh(m.group(1), m.group(2) or "00"),
+                _hh(m.group(3), m.group(4) or "00"))
+    m = re.search(
+        r"\b(?:despues de las|a partir de las|desde las|after|"
+        r"from)\s+(\d{1,2})(?:\s+(\d{2}))?\b", norm)
+    if m and int(m.group(1)) <= 23:
+        return (_hh(m.group(1), m.group(2) or "00"), None)
+    m = re.search(
+        r"\b(?:antes de las|hasta las|before|until)\s+"
+        r"(\d{1,2})(?:\s+(\d{2}))?\b", norm)
+    if m and int(m.group(1)) <= 23:
+        return (None, _hh(m.group(1), m.group(2) or "00"))
+    return (None, None)
+
+
+def _explicit_day_mention(norm):
+    """True when the message itself names a concrete day/date -
+    a bare number ("1 vial", "30 euros") never counts."""
+    if _contains_any(norm, ("pasado manana", "day after tomorrow",
+                            "tomorrow", "hoy", "today")):
+        return True
+    if re.search(r"\bmanana\b", norm) and \
+            "por la manana" not in norm and \
+            "por las mananas" not in norm:
+        return True
+    if re.search(r"\bel\s+\d{1,2}\b", norm):
+        return True
+    if re.search(r"\b\d{1,2}\s+de\s+([a-z]+)\b", norm):
+        return True
+    if re.search(r"\b\d{1,2}\s+([a-z]+)\b", norm) and \
+            re.search(r"\b\d{1,2}\s+([a-z]+)\b", norm).group(1) \
+            in _MONTHS_EN_LOWER:
+        return True
+    if re.search(r"\b([a-z]+)\s+\d{1,2}\b", norm) and \
+            re.search(r"\b([a-z]+)\s+\d{1,2}\b", norm).group(1) \
+            in _MONTHS_EN_LOWER:
+        return True
+    words = set(norm.split())
+    return bool(words & (set(_WEEKDAYS_ES)
+                         | set(_WEEKDAYS_EN_LOWER)))
+
+
+def _update_temporal_constraints(norm, text, state):
+    """Merge this message's temporal determinants into the stored
+    constraints. Accumulate, never substitute: only the dimension
+    the patient explicitly changes is updated."""
+    state = dict(state)
+    tc = _temporal_constraints(state)
+    today = _madrid_now().date()
+    # Explicit release of the date dimension only.
+    if _contains_any(norm, ("cualquier dia", "cuando sea",
+                            "el dia que sea", "any day",
+                            "whenever")) and not _contains_any(
+            norm, ("dependiendo", "depende", "depending",
+                   "depends")):
+        tc["period"] = None
+        tc["weekdays"] = []
+    if _depends_on_day(norm):
+        tc["part"] = None
+        state["availability_depends_on_day"] = True
+    part_msg = _part_of_day(norm)
+    if part_msg and not _depends_on_day(norm):
+        tc["part"] = part_msg
+    time_min, time_max = _parse_time_window(norm)
+    if time_min or time_max:
+        tc["time_min"], tc["time_max"] = time_min, time_max
+        tc["time"] = None
+    else:
+        time_msg = _parse_time_in_text(norm)
+        # "a las 17" inside a range/bound was handled above; a
+        # plain exact time replaces only the time dimension.
+        if time_msg:
+            tc["time"] = time_msg
+            tc["time_min"] = tc["time_max"] = None
+    period_new = _period_constraint(norm)
+    if not period_new:
+        _bare_month = None
+        for _w in norm.split():
+            if _w in _MONTHS_ES:
+                _bare_month = (_MONTHS_ES.index(_w) + 1, _w, False)
+            elif _w in _MONTHS_EN_LOWER:
+                _bare_month = (_MONTHS_EN_LOWER.index(_w) + 1,
+                               _w, True)
+        # Only as a correction/short answer in an ongoing flow,
+        # never from a treatment mention in passing.
+        if _bare_month and not re.search(
+                r"\b\d{1,2}\s+(?:de\s+)?[a-z]+\b|"
+                r"\b[a-z]+\s+\d{1,2}\b", norm) and (
+                tc.get("period") or tc.get("part")
+                            or state.get("stage") in (
+                                "part", "day", "slots",
+                                "change_part", "change_slots",
+                                "motive_part", "motive_day")
+                            or state.get("topic") == "reserva"
+                            or _contains_any(norm, (
+                                "mejor", "instead", "rather",
+                                "cambio", "change"))):
+            _mon, _name, _en = _bare_month
+            _first = _annual_anchor(_mon, 1, today)
+            if _first is not None:
+                period_new = {
+                    "start": max(today, _first),
+                    "end": _month_end(_first),
+                    "label": ("in " + _MONTHS_EN[_mon - 1] if _en
+                              else "en " + _name)}
+    stated_wd = sorted({_WEEKDAYS_ES.index(w) for w in norm.split()
+                        if w in _WEEKDAYS_ES} |
+                       {_WEEKDAYS_EN_LOWER.index(w)
+                        for w in norm.split()
+                        if w in _WEEKDAYS_EN_LOWER})
+    pattern = None
+    try:
+        pattern = _availability_pattern(norm)
+    except Exception:
+        pattern = None
+    if period_new:
+        # New period replaces the date dimension only; part, time
+        # and weekday filters already stated are kept.
+        tc["period"] = period_new
+        if pattern:
+            tc["weekdays"] = sorted(pattern.keys())
+        elif len(stated_wd) >= 2:
+            tc["weekdays"] = stated_wd
+    elif pattern or len(stated_wd) >= 2:
+        # Weekday pattern accumulates with a stored period
+        # ("en enero" + "martes y jueves" = those weekdays in
+        # January); it replaces an exact-date period, which is
+        # the same date dimension.
+        tc["weekdays"] = sorted(pattern.keys()) if pattern \
+            else stated_wd
+        if tc["period"] and tc["period"].get("end") and \
+                tc["period"]["start"] == tc["period"]["end"]:
+            tc["period"] = None
+    elif _explicit_day_mention(norm):
+        day = _resolve_day(text, norm)
+        # "el 12" inside a stored period means the 12th OF that
+        # period, not the next 12th outside it.
+        m = re.search(r"\bel\s+(\d{1,2})\b", norm)
+        if m and tc["period"] and not re.search(
+                r"\b\d{1,2}\s+de\s+[a-z]+\b", norm):
+            want = int(m.group(1))
+            start = tc["period"]["start"]
+            end = tc["period"]["end"] or start + timedelta(
+                days=62)
+            cand = start
+            found = None
+            while cand <= end:
+                if cand.day == want:
+                    found = cand
+                    break
+                cand += timedelta(days=1)
+            if found is not None:
+                day = found
+        # A lone weekday after a stored period narrows inside it
+        # ("en enero" -> "martes": Tuesdays in January), unless
+        # she named a concrete occurrence ("el próximo martes",
+        # "el martes 5").
+        lone_wd = (len(stated_wd) == 1 and tc["period"]
+                   and not re.search(
+                       r"\b(?:proximo|proxima|siguiente|next)\b",
+                       norm)
+                   and not re.search(r"\bel\s+\d{1,2}\b", norm)
+                   and not re.search(
+                       r"\b(?:lunes|martes|miercoles|jueves|"
+                       r"viernes|sabado|domingo|monday|tuesday|"
+                       r"wednesday|thursday|friday|saturday|"
+                       r"sunday)\s+\d{1,2}\b", norm))
+        if lone_wd:
+            tc["weekdays"] = stated_wd
+        elif day is not None and day >= today:
+            tc["period"] = {
+                "start": day, "end": day,
+                "label": (_format_day_en(day)
+                          if _is_english(norm)
+                          or state.get("lang") == "en"
+                          else _format_day_es(day))}
+            tc["weekdays"] = []
+    return _store_temporal(state, tc)
+
+
+def _temporal_label(state):
+    """Patient-facing summary of every stored restriction."""
+    tc = _temporal_constraints(state)
+    bits = []
+    period = tc.get("period")
+    if period and period.get("label"):
+        bits.append(period["label"])
+    elif period:
+        bits.append(_format_day_es(period["start"]))
+    if tc.get("weekdays"):
+        if _lang_en(state):
+            bits.append("on " + _join_en(
+                [_WEEKDAYS_EN[w] + "s" for w in tc["weekdays"]]))
+        else:
+            bits.append("los " + _join_es(
+                [_WEEKDAYS_ES_ACCENTED[w]
+                 for w in tc["weekdays"]]))
+    if tc.get("part"):
+        bits.append(("in the " + _part_en(tc["part"]))
+                    if _lang_en(state)
+                    else "por la " + tc["part"])
+    if tc.get("time"):
+        bits.append(("at " if _lang_en(state) else "a las ")
+                    + tc["time"])
+    elif tc.get("time_min") or tc.get("time_max"):
+        if tc.get("time_min") and tc.get("time_max"):
+            bits.append(("between %s and %s" if _lang_en(state)
+                         else "entre las %s y las %s")
+                        % (tc["time_min"], tc["time_max"]))
+        elif tc.get("time_min"):
+            bits.append(("after " if _lang_en(state)
+                         else "después de las ") + tc["time_min"])
+        else:
+            bits.append(("before " if _lang_en(state)
+                         else "antes de las ") + tc["time_max"])
+    return " ".join(bits)
+
+
+def _slot_matches_temporal(slot, state):
+    tc = _temporal_constraints(state)
+    try:
+        day = date.fromisoformat(slot["date"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    period = tc.get("period")
+    if period:
+        if day < period["start"]:
+            return False
+        if period.get("end") and day > period["end"]:
+            return False
+    if tc.get("weekdays") and day.weekday() not in tc["weekdays"]:
+        return False
+    time_str = slot.get("time") or ""
+    if tc.get("part") == "mañana" and time_str >= "14:00":
+        return False
+    if tc.get("part") == "tarde" and time_str < "14:00":
+        return False
+    if tc.get("time") and time_str != tc["time"]:
+        return False
+    if tc.get("time_min") and time_str < tc["time_min"]:
+        return False
+    if tc.get("time_max") and time_str > tc["time_max"]:
+        return False
+    return True
+
+
+def _filter_temporal_slots(offered, state):
+    return [s for s in (offered or [])
+            if _slot_matches_temporal(s, state)]
+
+
+def _clear_temporal(state):
+    return _store_temporal(dict(state), {
+        "period": None, "weekdays": [], "part": None,
+        "time": None, "time_min": None, "time_max": None})
+
+
+def _no_temporal_slots_reply(state, change=False):
+    """No availability inside ALL the stated restrictions: say
+    so and wait for instructions. Never offer outside them."""
+    label = _temporal_label(state)
+    if _lang_en(state):
+        where = (" " + label) if label else ""
+        msg = ("Sorry, I don't have any free slots%s. "
+               "Let me know if you'd like me to look at another "
+               "date or time." % where)
+        if change:
+            msg += (" Your appointment stays as it is for now.")
+        return msg
+    where = (" " + label) if label else ""
+    msg = ("Perdona, no hay huecos libres%s. "
+           "Dime si quieres que mire otra fecha u horario."
+           % where)
+    if change:
+        msg += " Tu cita sigue como estaba por ahora."
+    return msg
 
 
 def _join_es(items):
@@ -4683,32 +5196,15 @@ def _book_appointment(state, sender):
                 state["topic"] = None
                 state["booking_for"] = None
                 return ("booked", confirm, state)
-        offered = _docfav_offer_slots(day, state.get("part"), duration)
-        if offered is None:
-            return ("failed", _team_booking_reply(state), state)
-        if not offered:
-            state["stage"] = "done"
-            state["topic"] = None
-            return ("failed",
-                    "Sorry, that slot has just been taken and "
-                    "there are no free slots in the next few "
-                    "days. I'll pass this conversation to the "
-                    "doctor so he can check and confirm with you."
-                    if _lang_en(state) else
-                    "Perdona, ese hueco se acaba de ocupar y no queda "
-                    "ninguno libre en los próximos días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
-        state["booking_slots"] = offered
-        state["stage"] = "slots"
-        if _lang_en(state):
-            return ("taken",
-                    "Sorry, that slot has just been taken. The "
-                    "closest availability is on %s. Would any of "
-                    "those suit you?"
-                    % _options(state, offered), state)
+        state["booking_slots"] = []
+        state["stage"] = "day"
+        state["topic"] = "reserva"
         return ("taken",
-                "Perdona, ese hueco se acaba de ocupar. Lo más "
-                "cercano que hay es %s. ¿Te viene bien alguno?"
-                % _options(state, offered), state)
+                "Sorry, that slot has just been taken. Let me "
+                "know if you'd like me to look at another date "
+                "or time." if _lang_en(state) else
+                "Perdona, ese hueco se acaba de ocupar. Dime si "
+                "quieres que mire otra fecha u horario.", state)
     # Client: the known Docfav client, or the one just created.
     client_id = state.get("booking_client_id") or state.get("client_id")
     if not client_id:
@@ -5947,147 +6443,68 @@ def _prefers_last(norm):
 
 
 def _offer_day_slots(state, day, sender, prefer_last=False):
-    """Check Docfav for the day (+part) and offer real free slots.
-    Returns (reply, state). Docfav failure or no free slots: the
-    booking is passed to the team, stage done. prefer_last ("a
-    última hora") offers the latest free slots of the day and part,
-    not the earliest."""
+    """Real Docfav slots for THAT day inside every stored
+    temporal restriction (part, exact time/window, weekday).
+    No slot: say so and wait for instructions - never offer the
+    other part or another day (Agustin, 28 Dec 2026). Docfav
+    failure: team reply, nothing invented."""
     state = dict(state)
     service_id, service_name, duration = _booking_service_for(state)
     state["booking_service_id"] = service_id
     state["booking_service_name"] = service_name
     state["booking_duration"] = duration
     state["booking_date"] = day.isoformat()
-    # Día concreto + franja sin hueco (Agustin, 27 Dec 2026): say
-    # so in the same message and offer real alternatives - same
-    # day in the other part and/or next days in her part. Never
-    # derive as unknown, never promise slots without giving them.
-    _part0 = state.get("part")
-    if _part0 in ("mañana", "tarde"):
-        _day_slots = _docfav_day_slots(day)
-        if _day_slots is not None:
-            _mine = _spaced_starts(_starts_from_slots(
-                _day_slots, day, duration, _part0))
-            if not _mine:
-                _other = "tarde" if _part0 == "mañana" else "mañana"
-                _same = _spaced_starts(_starts_from_slots(
-                    _day_slots, day, duration, _other))
-                _next = _collect_period_slots(
-                    day + timedelta(days=1), None, duration, _part0)
-                if _next is None:
-                    _next = []
-                _offered2 = [{"date": day.isoformat(), "time": t}
-                             for t in _same[:2]]
-                for _sl in _next:
-                    if len(_offered2) >= 3:
-                        break
-                    if _sl not in _offered2:
-                        _offered2.append(_sl)
-                if _offered2:
-                    state["booking_slots"] = _offered2
-                    state["slots_clarify_count"] = 0
-                    state.pop("pending_slot_time", None)
-                    state["stage"] = "slots"
-                    state["topic"] = "reserva"
-                    if _lang_en(state):
-                        _msg = ("On %s I don't have any free %s "
-                                "slots." % (_format_day_en(day),
-                                            _part_en(_part0)))
-                        if _same:
-                            _msg += (" That same day in the %s I "
-                                     "have %s." % (
-                                         _part_en(_other),
-                                         _join_en(_same[:2])))
-                        if _next:
-                            _msg += (" In the %s, the next "
-                                     "availability is on %s." % (
-                                         _part_en(_part0),
-                                         _options(state, _next[:1])))
-                        return (_msg + " Would any of those suit "
-                                "you?", state)
-                    _day_es = _format_day_es(day)
-                    _msg = ("%s por la %s no hay hueco libre."
-                            % (_day_es[:1].upper() + _day_es[1:],
-                               _part0))
-                    if _same:
-                        _msg += (" Ese mismo día por la %s tengo "
-                                 "hueco a las %s."
-                                 % (_other, _join_es(_same[:2])))
-                    if _next:
-                        _msg += (" Por la %s, lo próximo que hay "
-                                 "es %s." % (_part0, _options(
-                                     state, _next[:1])))
-                    return (_msg + " ¿Te viene bien alguno?", state)
-    offered = _docfav_offer_slots(day, state.get("part"), duration)
-    if offered is None:
+    tc = _temporal_constraints(state)
+    # The named day is the date dimension; keep part/time/weekday
+    # restrictions already stated, and record the exact day so
+    # later answers accumulate on it.
+    tc["period"] = {"start": day, "end": day,
+                    "label": _format_day_es(day)}
+    if state.get("part") and not tc.get("part"):
+        tc["part"] = state["part"]
+    state = _store_temporal(state, tc)
+    slots = _docfav_day_slots(day)
+    if slots is None:
         state["stage"] = "done"
         state["topic"] = None
         state["takeover_until"] = _takeover_until_iso()
         if sender:
-            _queue_unknown(sender, "REVISAR: Docfav no responde al ofrecer huecos")
+            _queue_unknown(sender, "REVISAR: Docfav no responde "
+                           "al ofrecer huecos")
         return (_team_booking_reply(state), state)
+    starts = _starts_from_slots(slots, day, duration,
+                                tc.get("part"))
+    starts = [t for t in starts
+              if (not tc.get("time") or t == tc["time"])
+              and (not tc.get("time_min") or t >= tc["time_min"])
+              and (not tc.get("time_max") or t <= tc["time_max"])]
+    if tc.get("weekdays") and day.weekday() not in tc["weekdays"]:
+        starts = []
+    if not tc.get("time"):
+        starts = _spaced_starts(starts)
     if prefer_last:
-        slots = _docfav_day_slots(day)
-        if slots is None:
-            state["stage"] = "done"
-            state["topic"] = None
-            return (_team_booking_reply(state), state)
-        starts = _spaced_starts(_starts_from_slots(
-            slots, day, duration, state.get("part")))
-        last = starts[-BOOKING_OFFER_COUNT:]
-        if last:
-            offered = [{"date": day.isoformat(), "time": t}
-                       for t in last]
+        starts = starts[-BOOKING_OFFER_COUNT:]
+    else:
+        starts = starts[:BOOKING_OFFER_COUNT]
+    offered = [{"date": day.isoformat(), "time": t}
+               for t in starts]
+    offered = _filter_temporal_slots(offered, state)
     if not offered:
-        state["stage"] = "done"
-        state["topic"] = None
-        state["takeover_until"] = _takeover_until_iso()
-        if sender:
-            _queue_unknown(sender, "REVISAR: sin huecos libres para "
-                           "ofrecer, conversación derivada al doctor")
-        if _lang_en(state):
-            return ("Sorry, there are no free slots in the next "
-                    "few days. I'll pass this conversation to the "
-                    "doctor so he can check and confirm with you.",
-                    state)
-        return ("Perdona, no queda ningún hueco libre en los próximos "
-                "días. Le paso la conversación al doctor para que lo revise y te confirme.", state)
+        state["booking_slots"] = []
+        state["stage"] = "day"
+        state["topic"] = "reserva"
+        return (_no_temporal_slots_reply(state), state)
     state["booking_slots"] = offered
     state["slots_clarify_count"] = 0
     state.pop("pending_slot_time", None)
     state["stage"] = "slots"
-    if offered[0]["date"] == day.isoformat():
-        # The offer may have fallen back to the other part of the
-        # day (no morning slots, so an afternoon one): say so, never
-        # present an afternoon slot as if it were a morning one.
-        part = state.get("part")
-        first_hour = int(offered[0]["time"].split(":")[0])
-        first_part = ("mañana" if first_hour < BOOKING_PART_SPLIT_HOUR
-                      else "tarde")
-        if part in ("mañana", "tarde") and first_part != part:
-            if _lang_en(state):
-                return ("I don't have any free %s slots. The "
-                        "closest availability is on %s. Would any "
-                        "of those suit you?"
-                        % (_part_en(part),
-                           _options(state, offered)), state)
-            return ("Por la %s no queda hueco libre. Lo más cercano "
-                    "que hay es %s. ¿Te viene bien alguno?"
-                    % (part, _options(state, offered)), state)
-        if _lang_en(state):
-            return ("Perfect, I have availability on %s. Which "
-                    "one suits you best?"
-                    % _options(state, offered), state)
-        return ("Perfecto, tienes hueco %s. ¿Cuál te viene mejor?"
-                % _options(state, offered), state)
+    state["topic"] = "reserva"
     if _lang_en(state):
-        return ("I don't have any free slots on %s. The closest "
-                "availability is on %s. Would any of those suit "
-                "you?" % (_format_day_en(day),
-                           _options(state, offered)), state)
-    return ("Para %s no queda hueco libre. Lo más cercano que hay es "
-            "%s. ¿Te viene bien alguno?"
-            % (_format_day_es(day), _options(state, offered)), state)
+        return ("Perfect, I have availability on %s. Which one "
+                "suits you best?" % _options(state, offered),
+                state)
+    return ("Perfecto, tienes hueco %s. ¿Cuál te viene mejor?"
+            % _options(state, offered), state)
 
 
 def _availability_pattern(norm):
@@ -6179,20 +6596,46 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
     state["availability_pattern"] = {
         str(k): v for k, v in constraints.items()}
     today = _madrid_now().date()
+    # Stored temporal restrictions intersect the pattern: a
+    # period named earlier ("en enero") bounds the search, and
+    # an exact time/window filters every start.
+    tc = _temporal_constraints(state)
+    tc["weekdays"] = sorted(constraints.keys())
+    if state.get("part") and not tc.get("part"):
+        tc["part"] = state["part"]
+    state = _store_temporal(state, tc)
+    stored = tc.get("period")
     # Only when the patient herself specifies next week (Agustin,
     # 16 December 2026: "solamente en el caso que la paciente lo
     # elija, no en todos los casos"): search that week only, the
     # named weekdays/dayparts, morning and afternoon hours.
     next_week = ("proxima semana" in norm or
                  "semana que viene" in norm or
+                 "semana siguiente" in norm or
+                 "next week" in norm or
                  state.get("booking_next_week"))
-    if next_week:
+    if stored and stored.get("end") is not None and \
+            stored["start"] != stored["end"]:
+        search_days = []
+        _d = max(today, stored["start"])
+        while _d <= stored["end"]:
+            search_days.append(_d)
+            _d += timedelta(days=1)
+    elif next_week:
         start = today + timedelta(days=7 - today.weekday())
         search_days = [start + timedelta(days=i) for i in range(7)]
-    elif "esta semana" in norm:
+    elif "esta semana" in norm or "this week" in norm:
         end = today + timedelta(days=6 - today.weekday())
         search_days = [today + timedelta(days=i)
                        for i in range((end - today).days + 1)]
+    elif stored:
+        _end = stored.get("end") or stored["start"] + timedelta(
+            days=45)
+        search_days = []
+        _d = max(today, stored["start"])
+        while _d <= _end and len(search_days) < 46:
+            search_days.append(_d)
+            _d += timedelta(days=1)
     else:
         search_days = [today + timedelta(days=i) for i in range(14)]
     offered = []
@@ -6215,8 +6658,18 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
             return (_team_booking_reply(state), state)
         day_offered = []
         for part in parts:
-            for t in _spaced_starts(_starts_from_slots(
-                    slots, day, duration, part)):
+            if tc.get("part") and part != tc["part"]:
+                continue
+            _raw = _starts_from_slots(slots, day, duration, part)
+            _starts = _raw if tc.get("time") else \
+                _spaced_starts(_raw)
+            for t in _starts:
+                if tc.get("time") and t != tc["time"]:
+                    continue
+                if tc.get("time_min") and t < tc["time_min"]:
+                    continue
+                if tc.get("time_max") and t > tc["time_max"]:
+                    continue
                 if t not in [o["time"] for o in day_offered]:
                     day_offered.append(
                         {"date": day.isoformat(), "time": t})
@@ -6224,11 +6677,12 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
         if day_offered:
             offered.extend(day_offered[:3])
             days_with += 1
+    offered = _filter_temporal_slots(offered, state)
     if not offered:
+        state["booking_slots"] = []
         state["stage"] = "day"
-        return ("Según tu disponibilidad no me queda hueco en los "
-                "próximos días. ¿Podrías algún otro día u horario?",
-                state)
+        state["topic"] = "reserva"
+        return (_no_temporal_slots_reply(state), state)
     state["booking_slots"] = offered
     state["booking_date"] = offered[0]["date"]
     state["stage"] = "slots"
@@ -6247,7 +6701,8 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
 
 
 def _collect_period_slots(start, end, duration, part, exclude=None,
-                          limit=3):
+                          limit=3, weekdays=None, exact_time=None,
+                          time_min=None, time_max=None):
     """Real Docfav starts inside [start, end] (end None = search up
     to 45 days), preferably two or three alternatives grouped by
     day. Returns a list of {"date", "time"} (possibly empty), or
@@ -6263,12 +6718,19 @@ def _collect_period_slots(start, end, duration, part, exclude=None,
     per_day = []
     day = start
     while day <= end and len(per_day) < 6:
+        if weekdays and day.weekday() not in weekdays:
+            day += timedelta(days=1)
+            continue
         slots = _docfav_day_slots(day)
         if slots is None:
             return None
-        starts = [t for t in _spaced_starts(
-            _starts_from_slots(slots, day, duration, part))
-            if (day.isoformat(), t) not in exclude]
+        _raw_starts = _starts_from_slots(slots, day, duration, part)
+        starts = [t for t in (_raw_starts if exact_time
+                              else _spaced_starts(_raw_starts))
+            if (day.isoformat(), t) not in exclude
+            and (not exact_time or t == exact_time)
+            and (not time_min or t >= time_min)
+            and (not time_max or t <= time_max)]
         if starts:
             per_day.append((day, starts))
         day += timedelta(days=1)
@@ -6301,37 +6763,52 @@ def _collect_period_slots(start, end, duration, part, exclude=None,
 
 def _offer_period_slots(state, sender, period, part=None,
                         depends=False, exclude=None):
-    """Answer a period/depends-on-the-day availability question with
-    concrete real options (Agustin, 25 December 2026, Maritza case).
-    period: {"start": date, "end": date|None, "label": str|None}.
-    No hueco inside the period: say so plainly and offer the first
-    real options after it, clearly outside the period. Docfav down:
-    derive once to the doctor and notify, invent nothing."""
+    """Answer availability with concrete real Docfav options
+    INSIDE every temporal restriction the patient stated
+    (Agustin, 28 Dec 2026, general rule). No hueco inside all of
+    them: say so and wait for instructions - never offer the
+    other part, a later date or any widened period. Docfav
+    down: derive once, invent nothing."""
     state = dict(state)
     service_id, service_name, duration = _booking_service_for(state)
     state["booking_service_id"] = service_id
     state["booking_service_name"] = service_name
     state["booking_duration"] = duration
     state["topic"] = "reserva"
+    tc = _temporal_constraints(state)
     if depends:
-        # No fixed mañana/tarde preference: remember that, so no
-        # later step asks it again or filters by a stale part.
+        tc["part"] = None
         state["availability_depends_on_day"] = True
-        state.pop("part", None)
         part = None
     elif part:
-        state["part"] = part
-        state["availability_depends_on_day"] = False
+        tc["part"] = part
+    else:
+        part = tc.get("part")
+    # Intersect the caller's period with the stored restriction:
+    # a route can narrow the search, never widen it.
     start = period.get("start") or _madrid_now().date()
     end = period.get("end")
     label = period.get("label")
-    state["booking_period"] = {
-        "start": start.isoformat(),
-        "end": end.isoformat() if end else None,
-        "label": label}
+    stored = tc.get("period")
+    if stored:
+        if stored["start"] > start:
+            start = stored["start"]
+        if stored.get("end") and (end is None
+                                  or stored["end"] < end):
+            end = stored["end"]
+        label = stored.get("label") or label
+        tc["period"] = {"start": start, "end": end,
+                        "label": label}
+    else:
+        tc["period"] = {"start": start, "end": end,
+                        "label": label} if label else None
+    state = _store_temporal(state, tc)
     _limit = 4 if (label or "").startswith("de aquí") else 3
-    offered = _collect_period_slots(start, end, duration, part,
-                                    exclude=exclude, limit=_limit)
+    offered = _collect_period_slots(
+        start, end, duration, part, exclude=exclude, limit=_limit,
+        weekdays=tc.get("weekdays") or None,
+        exact_time=tc.get("time"), time_min=tc.get("time_min"),
+        time_max=tc.get("time_max"))
     if offered is None:
         state["stage"] = "done"
         state["topic"] = None
@@ -6340,6 +6817,7 @@ def _offer_period_slots(state, sender, period, part=None,
             _queue_unknown(sender, "REVISAR: Docfav no responde al "
                            "ofrecer huecos por periodo")
         return (_team_booking_reply(state), state)
+    offered = _filter_temporal_slots(offered, state)
     if offered:
         state["booking_slots"] = offered
         state["booking_date"] = offered[0]["date"]
@@ -6373,83 +6851,12 @@ def _offer_period_slots(state, sender, period, part=None,
                     "¿Cuál te viene mejor?" % (part, options), state)
         return ("Perfecto, tengo hueco %s. ¿Cuál te viene mejor?"
                 % options, state)
-    # Nothing in the preferred part: explain and offer a real
-    # alternative in the other part inside the same period/horizon,
-    # clearly labelled - never invent, never just re-ask the day.
-    if part in ("mañana", "tarde"):
-        other = "tarde" if part == "mañana" else "mañana"
-        alt = _collect_period_slots(start, end, duration, other,
-                                    exclude=exclude)
-        if alt is None:
-            state["stage"] = "done"
-            state["topic"] = None
-            state["takeover_until"] = _takeover_until_iso()
-            if sender:
-                _queue_unknown(sender, "REVISAR: Docfav no responde al "
-                               "ofrecer huecos por periodo")
-            return (_team_booking_reply(state), state)
-        if alt:
-            state["booking_slots"] = alt
-            state["booking_date"] = alt[0]["date"]
-            state["slots_clarify_count"] = 0
-            state.pop("pending_slot_time", None)
-            state["stage"] = "slots"
-            where = (" %s" % label) if label else ""
-            if _lang_en(state):
-                return ("Sorry, I don't have any %s slots%s. "
-                        "In the %s I have availability on %s. "
-                        "Would any of those suit you?"
-                        % (_part_en(part), where, _part_en(other),
-                           _options(state, alt)), state)
-            return ("Perdona, por la %s%s no me queda hueco. Por la "
-                    "%s tengo hueco %s. ¿Te viene bien alguno?"
-                    % (part, where, other,
-                       _options(state, alt)), state)
-    # Nothing inside the period: first real options after it.
-    if end is not None:
-        after = _collect_period_slots(
-            end + timedelta(days=1), end + timedelta(days=21),
-            duration, part, exclude=exclude)
-        if after is None:
-            state["stage"] = "done"
-            state["topic"] = None
-            state["takeover_until"] = _takeover_until_iso()
-            if sender:
-                _queue_unknown(sender, "REVISAR: Docfav no responde "
-                               "al ofrecer huecos por periodo")
-            return (_team_booking_reply(state), state)
-        if after:
-            state["booking_slots"] = after
-            state["booking_date"] = after[0]["date"]
-            state["slots_clarify_count"] = 0
-            state.pop("pending_slot_time", None)
-            state["stage"] = "slots"
-            where = (" %s" % label) if label else " en ese periodo"
-            if _lang_en(state):
-                where_en = (" %s" % label) if label else \
-                    " in that period"
-                return ("Sorry, I don't have any slots%s. The "
-                        "first availability after that is on %s. "
-                        "Would any of those suit you?"
-                        % (where_en, _options(state, after)), state)
-            return ("Perdona,%s no me queda hueco. Lo primero que "
-                    "tengo después es %s. ¿Te viene bien alguno?"
-                    % (where, _options(state, after)), state)
-    state["stage"] = "done"
-    state["topic"] = None
-    state["takeover_until"] = _takeover_until_iso()
-    if sender:
-        _queue_unknown(sender, "REVISAR: sin huecos libres en el "
-                       "periodo pedido, conversación derivada al doctor")
-    where = (" %s" % label) if label else ""
-    if _lang_en(state):
-        return ("Sorry, I don't have any slots%s in the next few "
-                "days. I'll pass this conversation to the doctor "
-                "so he can check and confirm with you." % where,
-                state)
-    return ("Perdona, no me queda hueco%s en los próximos días. "
-            "Le paso la conversación al doctor para que lo revise "
-            "y te confirme." % where, state)
+    # Nothing inside ALL the stated restrictions: inform and
+    # wait for instructions, keeping the flow (and every
+    # restriction) alive for her next message.
+    state["booking_slots"] = []
+    state["stage"] = "day"
+    return (_no_temporal_slots_reply(state), state)
 
 
 def _stored_period(state):
@@ -6512,7 +6919,8 @@ def _finish_booking(state, sender):
             state.get("patient_name")
             or state.get("booking_fullname") or ""))
     elif status == "taken":
-        state["stage"] = "slots"
+        state["stage"] = "day"
+        state["topic"] = "reserva"
     else:
         state["stage"] = "done"
         state["topic"] = None
@@ -6642,6 +7050,20 @@ def _slots_reply(norm, state, text, sender):
     # 3. A different day named: re-offer for that day. A bare number
     # was already handled above, so it never reaches day parsing.
     day = None if bare else _resolve_day(text, norm)
+    _tc_slots = _temporal_constraints(state)
+    _stored_range = (_tc_slots.get("period")
+                     and _tc_slots["period"].get("end")
+                     and _tc_slots["period"]["start"]
+                     != _tc_slots["period"]["end"])
+    if _stored_range and _tc_slots.get("weekdays") and \
+            not _parse_time_in_text(norm) and not re.search(
+                r"\b(?:proximo|proxima|siguiente|next)\b|"
+                r"\bel\s+\d{1,2}\b", norm):
+        # "en enero" -> "martes": Tuesdays inside January, never
+        # the nearest Tuesday outside the stored period.
+        return _offer_period_slots(
+            state, sender, _tc_slots["period"],
+            part=_tc_slots.get("part"))
     if day is not None and not _parse_time_in_text(norm) and \
             day.isoformat() != state.get("booking_date"):
         part = _part_of_day(norm) or state.get("part")
@@ -6677,6 +7099,13 @@ def _slots_reply(norm, state, text, sender):
                     "las %s tengo hueco %s. ¿Cuál te viene mejor?"
                     % (want, days), state)
     if want:
+        if day is None and _stored_range:
+            # New exact time, no day picked: re-offer inside the
+            # stored period at that time, never silently pick
+            # the first offered day.
+            return _offer_period_slots(
+                state, sender, _tc_slots["period"],
+                part=_tc_slots.get("part"))
         if day is None:
             try:
                 day = date.fromisoformat(state.get("booking_date"))
@@ -6690,33 +7119,15 @@ def _slots_reply(norm, state, text, sender):
                 return _after_slot_chosen(
                     state, {"date": day.isoformat(), "time": want},
                     sender)
-            offered = _docfav_offer_slots(day, state.get("part"),
-                                          duration)
-            if offered is None:
-                return (_team_booking_reply(state), state)
-            if not offered:
-                state["stage"] = "done"
-                state["topic"] = None
-                if _lang_en(state):
-                    return ("Sorry, that time is taken and there "
-                            "are no free slots in the next few "
-                            "days. I'll pass this conversation to "
-                            "the doctor so he can check and "
-                            "confirm with you.", state)
-                return ("Perdona, a esa hora no hay hueco y no queda "
-                        "ninguno libre en los próximos días. Le paso la "
-                        "conversación al doctor para que lo revise y te confirme.",
-                        state)
-            state["booking_slots"] = offered
-            state["stage"] = "slots"
+            state["booking_slots"] = []
+            state["stage"] = "day"
+            state["topic"] = "reserva"
             if _lang_en(state):
-                return ("At %s there is no availability. The "
-                        "closest I have is on %s. Would any of "
-                        "those suit you?"
-                        % (want, _options(state, offered)), state)
-            return ("A las %s no queda hueco. Lo más cercano que hay "
-                    "es %s. ¿Te viene bien alguno?"
-                    % (want, _options(state, offered)), state)
+                return ("At %s there is no availability. Let me "
+                        "know if you'd like me to look at "
+                        "another date or time." % want, state)
+            return ("A las %s no queda hueco. Dime si quieres "
+                    "que mire otra fecha u horario." % want, state)
     # "la primera" / "la segunda" / yes to a single offered slot.
     for word, idx in (("primera", 0), ("primero", 0),
                       ("segunda", 1), ("segundo", 1),
@@ -7088,18 +7499,29 @@ def _multi_intent_price_messages(norm, state):
 
 def _offer_preferred_part_slots(state, sender, part):
     """Stated mañana/tarde preference in a booking context
-    (Agustin, 26 Dec 2026): register it and offer up to three real
-    Docfav options in that part automatically - never ask which
-    day when the agenda can already be checked. A stored period
-    (antes de Reyes etc.) and stated weekdays are respected."""
+    (Agustin, 26 Dec 2026): register it and offer up to three
+    real Docfav options in that part automatically - never ask
+    which day when the agenda can already be checked. Every
+    temporal restriction already stated (period, exact day,
+    weekdays, exact time/window) is kept and intersected; the
+    part answer only ADDS to them (28 Dec 2026)."""
     state = dict(state)
-    state["part"] = part
+    tc = _temporal_constraints(state)
+    tc["part"] = part
+    state = _store_temporal(state, tc)
     state["availability_depends_on_day"] = False
     state["topic"] = "reserva"
-    # Concrete day already named (27 Dec 2026): the part answer is
-    # for THAT day, never mornings of other days.
+    stored = tc.get("period")
+    if stored:
+        return _offer_period_slots(state, sender, stored,
+                                   part=part, depends=False)
+    weekdays = tc.get("weekdays") or []
+    if weekdays:
+        return _offer_pattern_slots(
+            state, sender, {wd: [part] for wd in weekdays})
+    # Concrete day named before temporal state existed.
     _saved_day = state.get("booking_date")
-    if _saved_day and not _stored_period(state):
+    if _saved_day:
         try:
             _d = date.fromisoformat(_saved_day)
         except (TypeError, ValueError):
@@ -7107,14 +7529,10 @@ def _offer_preferred_part_slots(state, sender, part):
         if _d is not None and _d >= _madrid_now().date() and \
                 not state.get("booking_slots"):
             return _offer_day_slots(state, _d, sender)
-    weekdays = state.get("booking_weekdays") or []
-    if weekdays and not _stored_period(state):
-        return _offer_pattern_slots(
-            state, sender, {wd: [part] for wd in weekdays})
     return _offer_period_slots(
         state, sender,
-        _stored_period(state) or {"start": _madrid_now().date(),
-                                  "end": None, "label": None},
+        {"start": _madrid_now().date(), "end": None,
+         "label": None},
         part=part, depends=False)
 
 
@@ -7131,6 +7549,10 @@ def _reserva_reply(norm, state, text, sender=None):
     _pc = _postpone_or_comparing_reply(norm, state)
     if _pc:
         return _pc
+    # General temporal constraints: every determinant in this
+    # message accumulates onto the stored ones.
+    _part_before_temporal = state.get("part")
+    state = _update_temporal_constraints(norm, text, state)
     # Intención/contexto (Agustin, 25 December 2026, Maritza case):
     # a new question or condition redefines what must be solved now.
     # "Dependiendo del día" + "¿Tenéis citas antes de Reyes?" is a
@@ -7146,7 +7568,10 @@ def _reserva_reply(norm, state, text, sender=None):
         _depends = _depends_on_day(norm) and not (
             _price_words and not _contains_any(norm, (
                 "dia", "horario", "reyes", "semana", "mes")))
-        _period = _period_constraint(norm)
+        _period = _temporal_constraints(state).get("period") \
+            if any(w in _MONTHS_ES or w in _MONTHS_EN_LOWER
+                   for w in norm.split()) else \
+            _period_constraint(norm)
         _avail_q = _availability_question(norm)
         _resume = _contains_any(norm, (
             "volviendo a la cita", "retomando la cita",
@@ -7187,7 +7612,7 @@ def _reserva_reply(norm, state, text, sender=None):
         # period when there is one - never keep filtering by the old
         # preference and never re-ask the day.
         if stage == "slots" and _new_part and not _depends and (
-                _new_part != state.get("part")
+                _new_part != _part_before_temporal
                 or state.get("availability_depends_on_day")) and \
                 _contains_any(norm, ("mejor", "prefiero", "cambio",
                                      "en vez", "en lugar", "tarde",
@@ -7341,7 +7766,7 @@ def _reserva_reply(norm, state, text, sender=None):
         # varies, then hands off - never repeats verbatim.
         if stage == "slots" and state.get("booking_slots"):
             new_part = _part_of_day(norm)
-            if new_part and new_part != state.get("part") and \
+            if new_part and new_part != _part_before_temporal and \
                     len(weekdays) >= 2:
                 state["part"] = new_part
                 return _offer_pattern_slots(
@@ -7462,6 +7887,7 @@ def _motive_reply(norm, state, text, sender=None):
     other appointment: mornings/afternoons first, then the day,
     then real Docfav availability - never claiming a slot exists."""
     state = dict(state)
+    state = _update_temporal_constraints(norm, text, state)
     stage = state.get("stage")
     service = state.get("last_service") or "el tratamiento"
     name = state.get("patient_name") or ""
@@ -8069,6 +8495,17 @@ def _booking_intent(norm, state, text, topics, sender=None):
     _period = _period_constraint(norm)
     _depends = _depends_on_day(norm)
     _avail_q = _availability_question(norm)
+    if _avail_q or _depends or _mentions_availability(norm) or \
+            _contains_any(norm, (
+                "cita", "citas", "hueco", "reservar", "agendar",
+                "turno", "appointment", "book", "available",
+                "availability")) or (
+                _explicit_day_mention(norm)
+                and (_part_of_day(norm)
+                     or _parse_time_in_text(norm))):
+        state = _update_temporal_constraints(norm, text, state)
+        _period = _temporal_constraints(state).get("period") \
+            or _period
     # Franja/periodo abierto (Agustin, 27 Dec 2026): "de aquí al
     # miércoles" puede preguntar mañana/tarde una vez y luego dar
     # 3-4 opciones reales dentro del periodo. Periodo con límite
@@ -8464,6 +8901,8 @@ def _execute_cancel(state, sender, text, appt):
                                       appt.get("service") or "cita"))
     state = dict(state, stage="done", topic=None,
                  change_appointment=None, change_period=None,
+                 temporal_constraints=None, booking_period=None,
+                 booking_weekdays=[], part=None,
                  next_appointment=None,
                  next_date=None, next_time=None, next_service=None,
                  takeover_until=_takeover_until_iso())
@@ -8510,33 +8949,26 @@ def _execute_move(state, sender, text, appt, day, time_str):
             return _change_fail(state, sender, text,
                                 "Docfav no responde al mover la cita")
         if not free:
-            offered = _docfav_offer_slots(day, state.get("part"),
-                                          duration)
-            if offered is None:
-                return _change_fail(state, sender, text,
-                                    "Docfav no responde al mover la cita")
-            if not offered:
-                _authorize_confirmation(state, appt.get("id"),
-                                        appt.get("date"),
-                                        appt.get("time"),
-                                        kind="existing", sender=sender)
-                return _wrap([
-                    "Ese hueco está ocupado y no queda ninguno libre "
-                    "en los próximos días. Tu cita sigue como estaba, "
-                    "para el %s." % _appt_when_es(appt)],
-                    dict(state, stage="done", change_appointment=None))
-            state = dict(state, stage="change_slots",
-                         change_appointment=appt,
-                         booking_slots=offered)
+            # Occupied inside her stated restrictions: inform
+            # and wait for instructions, never offer a widened
+            # alternative. Her cita stays untouched.
             _authorize_confirmation(state, appt.get("id"),
                                     appt.get("date"),
                                     appt.get("time"),
                                     kind="existing", sender=sender)
+            state = dict(state, stage="change_slots",
+                         change_appointment=appt,
+                         booking_slots=[])
+            if _lang_en(state):
+                return _wrap([
+                    "That slot is taken. Let me know if you'd "
+                    "like me to look at another date or time. "
+                    "Your appointment stays as it is for now."],
+                    state)
             return _wrap([
-                "Ese hueco está ocupado. Lo más cercano que hay es "
-                "%s. ¿Te viene bien alguno? Tu cita actual sigue "
-                "reservada mientras tanto."
-                % _format_slot_options(offered)], state)
+                "Ese hueco está ocupado. Dime si quieres que "
+                "mire otra fecha u horario. Tu cita sigue como "
+                "estaba por ahora."], state)
         new_id = _docfav_create_appointment(client_id, service_id,
                                             start_iso, end_iso)
         if not new_id:
@@ -8592,6 +9024,8 @@ def _execute_move(state, sender, text, appt, day, time_str):
                 appt.get("service") or "cita"))
     state = dict(state, stage="done", topic=None,
                  change_appointment=None, change_period=None,
+                 temporal_constraints=None, booking_period=None,
+                 booking_weekdays=[], part=None,
                  booking_slots=[],
                  next_date=day.isoformat(), next_time=time_str,
                  next_service=appt.get("service"),
@@ -8607,27 +9041,45 @@ def _execute_move(state, sender, text, appt, day, time_str):
 
 
 def _offer_change_slots(state, sender, text, appt, day, part):
+    """Real Docfav slots for THAT day inside every stored
+    temporal restriction. No slot: inform and wait, cita
+    untouched, never another day/part."""
     duration = int(appt.get("duration") or 30)
-    offered = _docfav_offer_slots(day, part, duration)
-    if offered is None:
+    tc = _temporal_constraints(state)
+    tc["period"] = {"start": day, "end": day,
+                    "label": _format_day_es(day)}
+    if part:
+        tc["part"] = part
+    state = _store_temporal(state, tc)
+    slots = _docfav_day_slots(day)
+    if slots is None:
         return _change_fail(state, sender, text,
                             "Docfav no responde al mover la cita")
-    if not offered:
-        _authorize_confirmation(state, appt.get("id"),
-                                appt.get("date"), appt.get("time"),
-                                kind="existing", sender=sender)
-        return _wrap([
-            "No queda ningún hueco libre en los próximos días. "
-            "Tu cita sigue como estaba, para el %s."
-            % _appt_when_es(appt)],
-            dict(state, stage="done", change_appointment=None))
-    state = dict(state, stage="change_slots", change_appointment=appt,
-                 booking_slots=offered, part=part)
+    starts = _starts_from_slots(slots, day, duration,
+                                tc.get("part"))
+    starts = [t for t in starts
+              if (not tc.get("time") or t == tc["time"])
+              and (not tc.get("time_min") or t >= tc["time_min"])
+              and (not tc.get("time_max") or t <= tc["time_max"])
+              and not (appt.get("date") == day.isoformat()
+                       and appt.get("time") == t)]
+    if tc.get("weekdays") and day.weekday() not in tc["weekdays"]:
+        starts = []
+    if not tc.get("time"):
+        starts = _spaced_starts(starts)
+    offered = [{"date": day.isoformat(), "time": t}
+               for t in starts[:BOOKING_OFFER_COUNT]]
+    offered = _filter_temporal_slots(offered, state)
     _authorize_confirmation(state, appt.get("id"),
                             appt.get("date"), appt.get("time"),
                             kind="existing", sender=sender)
-    # The current cita is named once, when the move starts - never
-    # repeated in every offer (Vanessa, 28 Dec 2026).
+    state = dict(state, stage="change_slots",
+                 change_appointment=appt,
+                 booking_slots=offered, part=tc.get("part"))
+    if not offered:
+        return _wrap([_no_temporal_slots_reply(state,
+                                               change=True)],
+                     state)
     if _lang_en(state):
         return _wrap([
             "I have availability on %s. %s"
@@ -8659,95 +9111,59 @@ def _stored_change_period(state):
 
 def _offer_change_period_slots(state, sender, text, appt, period,
                                part):
-    """Move offers INSIDE the period the patient named (Vanessa,
-    28 Dec 2026: she asked to move to January, afternoons, and was
-    offered 29 December). Real Docfav starts for the cita's own
-    duration, the current slot excluded. No hueco in that part:
-    the other part inside the period, labelled; none in the
-    period: the first real options after it, labelled outside.
-    Docfav down: derive, invent nothing, cita untouched."""
+    """Move offers INSIDE every temporal restriction stated
+    (period, weekdays, part, exact time/window). No hueco:
+    inform and wait for instructions, cita untouched - never
+    the other part, never after the period. Docfav down:
+    derive, invent nothing."""
     duration = int(appt.get("duration") or 30)
     exclude = [{"date": appt.get("date"), "time": appt.get("time")}]
+    tc = _temporal_constraints(state)
+    if part:
+        tc["part"] = part
+    elif part is None and state.get(
+            "availability_depends_on_day"):
+        tc["part"] = None
+    start = period["start"]
+    end = period.get("end")
     label = period.get("label")
+    stored = tc.get("period")
+    if stored:
+        if stored["start"] > start:
+            start = stored["start"]
+        if stored.get("end") and (end is None
+                                  or stored["end"] < end):
+            end = stored["end"]
+        label = stored.get("label") or label
+    tc["period"] = {"start": start, "end": end, "label": label}
+    state = _store_temporal(state, tc)
     offered = _collect_period_slots(
-        period["start"], period.get("end"), duration, part,
-        exclude=exclude)
+        start, end, duration, tc.get("part"), exclude=exclude,
+        weekdays=tc.get("weekdays") or None,
+        exact_time=tc.get("time"), time_min=tc.get("time_min"),
+        time_max=tc.get("time_max"))
     if offered is None:
         return _change_fail(state, sender, text,
                             "Docfav no responde al mover la cita "
                             "al periodo pedido")
-    note = None
-    if not offered and part in ("mañana", "tarde"):
-        other = "tarde" if part == "mañana" else "mañana"
-        alt = _collect_period_slots(
-            period["start"], period.get("end"), duration, other,
-            exclude=exclude)
-        if alt is None:
-            return _change_fail(state, sender, text,
-                                "Docfav no responde al mover la "
-                                "cita al periodo pedido")
-        if alt:
-            offered, note = alt, ("other_part", other)
-    if not offered and period.get("end") is not None:
-        after = _collect_period_slots(
-            period["end"] + timedelta(days=1),
-            period["end"] + timedelta(days=21), duration, part,
-            exclude=exclude)
-        if after is None:
-            return _change_fail(state, sender, text,
-                                "Docfav no responde al mover la "
-                                "cita al periodo pedido")
-        if after:
-            offered, note = after, ("after", None)
-    state = dict(state, stage="change_slots",
-                 change_appointment=appt, part=part,
-                 change_period={
-                     "start": period["start"].isoformat(),
-                     "end": (period["end"].isoformat()
-                             if period.get("end") else None),
-                     "label": label})
+    offered = _filter_temporal_slots(offered, state)
     _authorize_confirmation(state, appt.get("id"),
                             appt.get("date"), appt.get("time"),
                             kind="existing", sender=sender)
+    state = dict(state, stage="change_slots",
+                 change_appointment=appt, part=tc.get("part"),
+                 booking_slots=offered)
     if not offered:
-        if sender:
-            _queue_unknown(
-                sender,
-                "REVISAR: pidió mover su cita %s y no hay hueco "
-                "libre en ese periodo: %s" % (label or "", text))
-        if _lang_en(state):
-            return _wrap([
-                "Sorry, I don't have any slots %s. Your "
-                "appointment stays as it is for now and I'll "
-                "pass this to the doctor to check."
-                % (label or "in that period")],
-                dict(state, stage="escalated",
-                     takeover_until=_takeover_until_iso()))
-        return _wrap([
-            "Perdona, %s no me queda hueco libre. Tu cita sigue "
-            "como estaba por ahora y se lo paso al doctor para "
-            "que lo revise."
-            % (label or "en ese periodo")],
-            dict(state, stage="escalated",
-                 takeover_until=_takeover_until_iso()))
-    state["booking_slots"] = offered
+        return _wrap([_no_temporal_slots_reply(state,
+                                               change=True)],
+                     state)
     question = ("¿Te viene bien?" if len(offered) == 1
                 else "¿Cuál te viene mejor?")
     if _lang_en(state):
         question = ("Would that suit you?" if len(offered) == 1
                     else "Which one suits you best?")
         options = _format_slot_options_en(offered)
-        if note and note[0] == "other_part":
-            msg = ("Sorry, I don't have any %s slots %s. In the "
-                   "%s I have availability on %s. %s"
-                   % (_part_en(part), label or "",
-                      _part_en(note[1]), options, question))
-        elif note and note[0] == "after":
-            msg = ("Sorry, I don't have any slots %s. The first "
-                   "availability after that is on %s. %s"
-                   % (label or "in that period", options,
-                      question))
-        elif label:
+        if label:
             msg = ("Yes, %s I have availability on %s. %s"
                    % (label, options, question))
         else:
@@ -8755,15 +9171,7 @@ def _offer_change_period_slots(state, sender, text, appt, period,
                    % (options, question))
         return _wrap([msg], state)
     options = _format_slot_options(offered)
-    if note and note[0] == "other_part":
-        msg = ("Perdona, por la %s %s no me queda hueco. Por la "
-               "%s tengo hueco %s. %s"
-               % (part, label or "", note[1], options, question))
-    elif note and note[0] == "after":
-        msg = ("Perdona, %s no me queda hueco. Lo primero que "
-               "tengo después es %s. %s"
-               % (label or "en ese periodo", options, question))
-    elif label:
+    if label:
         msg = ("Claro, %s tengo hueco %s. %s"
                % (label, options, question))
     else:
@@ -8822,8 +9230,11 @@ def _change_cancel_reply(norm, state, text, sender):
         return _execute_cancel(state, sender, text, appt)
     if _is_english(norm):
         state = dict(state, lang="en")
-    # Move: explicit day/time in this message closes it.
-    day = _resolve_day(text, norm)
+    state = _update_temporal_constraints(norm, text, state)
+    # Move: explicit day/time in this message closes it. A bare
+    # number is a slot pick, never a new date restriction.
+    day = _resolve_day(text, norm) if _explicit_day_mention(norm) \
+        else None
     time_str = _parse_time_in_text(norm)
     offered = state.get("booking_slots") or []
     # Period + part are move state, remembered between messages
@@ -8831,6 +9242,10 @@ def _change_cancel_reply(norm, state, text, sender):
     # offered 29 December - the period was never read, never
     # stored, and the search restarted from the cita's own day).
     period_new = _period_constraint(norm)
+    if not period_new and any(
+            w in _MONTHS_ES or w in _MONTHS_EN_LOWER
+            for w in norm.split()):
+        period_new = _temporal_constraints(state).get("period")
     part_msg = _part_of_day(norm)
     depends = _depends_on_day(norm)
     stored_period = _stored_change_period(state)
@@ -8853,7 +9268,10 @@ def _change_cancel_reply(norm, state, text, sender):
                 "Of course, no rush. Your appointment stays as "
                 "it is for now; just write to us when you know."],
                 dict(state, stage="done", change_appointment=None,
-                     change_period=None, booking_slots=[]))
+                     change_period=None, booking_slots=[],
+                     temporal_constraints=None,
+                     booking_period=None, booking_weekdays=[],
+                     part=None))
         return _wrap([
             "Claro, sin prisa. Tu cita sigue como estaba por "
             "ahora; cuando lo sepas nos escribes y lo vemos."],
@@ -8865,18 +9283,15 @@ def _change_cancel_reply(norm, state, text, sender):
         # it at once; without one, acknowledge the period and ask
         # the part ONCE - never re-ask it as if she had said
         # nothing, and never offer outside the period.
-        part = None if depends else (part_msg
-                                     or state.get("part"))
-        state = dict(state, change_appointment=appt, part=part,
-                     change_period={
-                         "start": period_new["start"].isoformat(),
-                         "end": (period_new["end"].isoformat()
-                                 if period_new.get("end")
-                                 else None),
-                         "label": period_new.get("label")})
-        if part or depends:
+        tc = _temporal_constraints(state)
+        part = None if depends else tc.get("part")
+        state = dict(state, change_appointment=appt, part=part)
+        if part or depends or tc.get("time") or \
+                tc.get("time_min") or tc.get("time_max") or \
+                tc.get("weekdays"):
             return _offer_change_period_slots(
-                state, sender, text, appt, period_new, part)
+                state, sender, text, appt,
+                tc.get("period") or period_new, part)
         _authorize_confirmation(state, appt.get("id"),
                                 appt.get("date"), appt.get("time"),
                                 kind="existing", sender=sender)
@@ -8890,12 +9305,24 @@ def _change_cancel_reply(norm, state, text, sender):
             "Claro, %s. ¿Prefieres por las mañanas o por las "
             "tardes?" % label],
             dict(state, stage="change_part"))
-    if in_change and stored_period and not time_str and \
-            (part_msg or depends):
-        part = None if depends else part_msg
-        return _offer_change_period_slots(
-            dict(state, part=part), sender, text, appt,
-            stored_period, part)
+    if in_change and stored_period and (
+            part_msg or depends or time_str
+            or _parse_time_window(norm)[0]
+            or _parse_time_window(norm)[1]
+            or _explicit_day_mention(norm)):
+        # A time matching an offered slot is a pick, handled
+        # below; every other determinant accumulates onto the
+        # stored period and re-searches inside ALL of them.
+        _matches = [o for o in offered
+                    if time_str and o["time"] == time_str
+                    and (day is None
+                         or o["date"] == day.isoformat())]
+        if not (time_str and _matches and not part_msg):
+            tc = _temporal_constraints(state)
+            part = None if depends else tc.get("part")
+            return _offer_change_period_slots(
+                dict(state, part=part), sender, text, appt,
+                tc.get("period") or stored_period, part)
     if in_change and offered:
         # Bare number matching an offered hour closes that slot.
         bare = re.fullmatch(r"(\d{1,2})(?:\s*(?:hs|h))?", norm.strip())
@@ -8940,9 +9367,11 @@ def _change_cancel_reply(norm, state, text, sender):
                                        day, state.get("part"))
         part = _part_of_day(norm)
         if part:
-            return _offer_change_slots(
+            return _offer_change_period_slots(
                 state, sender, text, appt,
-                date.fromisoformat(appt["date"]), part)
+                _temporal_constraints(state).get("period") or {
+                    "start": _madrid_now().date(), "end": None,
+                    "label": None}, part)
         if _lang_en(state):
             return _wrap([
                 "Which of those slots suits you best?"], state)
@@ -8951,21 +9380,38 @@ def _change_cancel_reply(norm, state, text, sender):
     if day is not None and time_str:
         return _execute_move(state, sender, text, appt, day, time_str)
     if time_str and not in_change:
-        # "moverlo a las 17" - same day as the cita unless that
-        # time already passed today for a today cita.
+        tc = _temporal_constraints(state)
+        stored = tc.get("period")
+        if stored and stored.get("end") and \
+                stored["start"] == stored["end"]:
+            return _execute_move(state, sender, text, appt,
+                                 stored["start"], time_str)
+        if stored:
+            return _offer_change_period_slots(
+                state, sender, text, appt, stored,
+                tc.get("part"))
+        # "moverlo a las 17" - same day as the cita.
         return _execute_move(state, sender, text, appt,
                              date.fromisoformat(appt["date"]), time_str)
     part = _part_of_day(norm)
     if day is not None:
-        # An explicit day is the newest condition: it replaces
-        # any period stored earlier.
-        return _offer_change_slots(
-            dict(state, change_period=None), sender, text, appt,
-            day, part or state.get("part"))
-    if part:
+        # An explicit day updates only the date dimension; part
+        # and time already stated are kept.
         return _offer_change_slots(
             state, sender, text, appt,
-            date.fromisoformat(appt["date"]), part)
+            day, part or state.get("part"))
+    if part or _temporal_constraints(state).get("weekdays") or \
+            _temporal_constraints(state).get("time") or \
+            _temporal_constraints(state).get("time_min") or \
+            _temporal_constraints(state).get("time_max"):
+        # Part/time/weekday only: search upcoming slots inside
+        # those restrictions, never just the cita's own day.
+        return _offer_change_period_slots(
+            state, sender, text, appt,
+            _temporal_constraints(state).get("period") or {
+                "start": _madrid_now().date(), "end": None,
+                "label": None},
+            part or state.get("part"))
     if stage == "change_part":
         # She has not answered the part yet. If a period is
         # stored, acknowledge it instead of repeating the bare
@@ -8990,14 +9436,16 @@ def _change_cancel_reply(norm, state, text, sender):
                             kind="existing", sender=sender)
     if _lang_en(state):
         return _wrap([
-            "Of course, I can move it. Your appointment is on "
+            "Of course, let's look for another slot. Your "
+            "appointment is on "
             "%s. Would mornings or afternoons suit you better?"
             % _appt_when_es(appt)],
             dict(state, stage="change_part",
                  change_appointment=appt))
     return _wrap([
-        "Claro, te la muevo. Tu cita es el %s. ¿Prefieres por las "
-        "mañanas o por las tardes?" % _appt_when_es(appt)],
+        "Claro, miramos otro hueco. Tu cita es el %s. "
+        "¿Prefieres por las mañanas o por las tardes?"
+        % _appt_when_es(appt)],
         dict(state, stage="change_part", change_appointment=appt))
 
 
@@ -9911,12 +10359,13 @@ def _claude_system_prompt(state, text):
         "- Financiación: si preguntan si se puede financiar, responde como el doctor: actualmente no cuenta con empresa de financiación porque todas piden un porcentaje muy elevado a los pacientes, pero con tarjeta de crédito pueden fraccionar el pago, o fraccionarlo con su banco con débito.\n"
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
-        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real del 27 dic: ese miércoles Docfav solo devolvía tarde, libres 17:30 y 18:15, y ella eligió mañana; no es una regla fija de los miércoles), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
+        "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real del 27 dic: ese miércoles Docfav solo devolvía tarde, libres 17:30 y 18:15, y ella eligió mañana; no es una regla fija de los miércoles), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y espera sus instrucciones, sin ofrecer otra franja ni otros días por iniciativa propia. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
-        "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco en el periodo, dilo claramente y ofrece la primera opción real posterior dejándolo claro. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
-        "- MOVER UNA CITA A UN PERIODO (Agustin, 28 de diciembre de 2026, caso Vanessa: respondió «Movercita.» al recordatorio, Alba se re-presentó, ella dijo «puede ser para enero por favor», Alba repreguntó mañanas/tardes sin reconocer enero y al decir «Tardes» le ofreció el 29 de diciembre; se SUMA a todo lo anterior): responder a un recordatorio es conversación abierta, nunca re-presentarse. Si al mover nombra un periodo («para enero», «en febrero», «el mes que viene», «después de Reyes»), ese periodo manda y se recuerda entre mensajes: reconoce el periodo y, si ya sabes mañana/tarde, ofrece directamente dos o tres huecos reales de Docfav dentro de ese periodo y esa franja, con fecha y hora y la duración de su cita; si no sabes la franja, pregúntala una vez reconociendo el periodo («Claro, en enero. ¿Prefieres por las mañanas o por las tardes?»). Nunca ofrezcas un hueco fuera del periodo pedido como si estuviera dentro; si no hay hueco en el periodo/franja, dilo y ofrece la primera opción real posterior dejándolo claro. La cita actual se nombra una vez al empezar el cambio, no en cada mensaje. Si posterga el cambio, cierre breve sin huecos y su cita sigue como estaba.\n"
+        "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco dentro de todas las restricciones temporales que pidió, dilo claramente y espera sus instrucciones: nunca amplíes, desplaces ni sustituyas fechas, periodos ni franjas por iniciativa propia. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
+        "- RESTRICCIONES TEMPORALES GENERALES (Agustin, 28 de diciembre de 2026; se SUMA a todo lo anterior): cualquier determinante temporal que exprese la paciente se conserva durante todo el flujo de reserva o modificación: día o fecha concretos, mes, semana, rango de fechas, antes/después/a partir de una fecha, próxima semana, semana siguiente, mes que viene, mañana, pasado mañana, día de la semana, franja horaria y hora concreta. Las respuestas posteriores ACUMULAN condiciones, nunca las sustituyen: «el próximo martes» + «por la tarde» significa buscar únicamente el próximo martes por la tarde, y «para enero» + «tardes» únicamente enero por la tarde. Si cambia explícitamente una condición, se actualiza solo esa condición y se conservan las demás. Si no hay disponibilidad dentro de TODAS las restricciones solicitadas, informa de que no hay huecos y espera instrucciones: no amplíes, desplaces ni sustituyas fechas, periodos, franjas ni horas por iniciativa propia, ni siquiera etiquetando la alternativa como fuera de lo pedido. Aplica en reserva y en modificación, en español e inglés, también con mensajes cortos.\n"
+        "- MOVER UNA CITA A UN PERIODO (Agustin, 28 de diciembre de 2026, caso Vanessa: respondió «Movercita.» al recordatorio, Alba se re-presentó, ella dijo «puede ser para enero por favor», Alba repreguntó mañanas/tardes sin reconocer enero y al decir «Tardes» le ofreció el 29 de diciembre; se SUMA a todo lo anterior): responder a un recordatorio es conversación abierta, nunca re-presentarse. Si al mover nombra un periodo («para enero», «en febrero», «el mes que viene», «después de Reyes»), ese periodo manda y se recuerda entre mensajes: reconoce el periodo y, si ya sabes mañana/tarde, ofrece directamente dos o tres huecos reales de Docfav dentro de ese periodo y esa franja, con fecha y hora y la duración de su cita; si no sabes la franja, pregúntala una vez reconociendo el periodo («Claro, en enero. ¿Prefieres por las mañanas o por las tardes?»). Nunca ofrezcas un hueco fuera de lo pedido; si no hay hueco dentro de todas sus restricciones, dilo y espera sus instrucciones, sin ampliar ni desplazar nada. La cita actual se nombra una vez al empezar el cambio, no en cada mensaje. Si posterga el cambio, cierre breve sin huecos y su cita sigue como estaba.\n"
 
-        "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si en esa franja no hay hueco explícalo y ofrece una alternativa real aclarando que es de otra franja o posterior. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
+        "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si dentro de todas sus restricciones no hay hueco, explícalo y espera sus instrucciones, sin ofrecer otra franja ni otra fecha por iniciativa propia. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
         "- FLUJO DE PAGOS (Agustin, 26 de diciembre de 2026; se SUMA a todo lo anterior): si pregunta precio y formas de pago, explica el precio total del tratamiento en contexto, la seña de 30 € que se descuenta del tratamiento (se devuelve si acude y no se realiza nada) y que se puede pagar con tarjeta o por Bizum. NUNCA envíes el enlace de Stripe en ese momento ni lo pegues en una respuesta de precio/pago: el enlace se envía solo cuando la paciente ya eligió cita y se formaliza la reserva (confirmación tras crear y verificar la cita en Docfav), una sola vez por cita; solo se reenvía si lo pide explícitamente otra vez. Enviar el enlace no significa que la seña esté pagada: queda pendiente hasta verificación fiable de Stripe, nunca des por pagada una seña por haber enviado el enlace ni por un comprobante sin verificar. Bizum sigue como hasta ahora. Precios y condiciones comerciales no cambian.\n"
         "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación.\n"
         "- Pedir información no es pedir cita (Agustin, 16 de diciembre de 2026, caso Claudia Solé): si pide información y precios de rinomodelación y vitaminas faciales, responde la información primero, un mensaje por tratamiento, con el precio incluido porque lo pidió (rinomodelación 320 €, mesoterapia/vitaminas faciales 150 € por sesión). Nunca saltes a mañanas o tardes. Promociones: no inventes ninguna; si no hay en la base, dilo así.\n"

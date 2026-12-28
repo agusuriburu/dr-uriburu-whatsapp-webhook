@@ -1354,7 +1354,8 @@ r, st = gen("Volviendo a la cita", st)
 check("retoma reserva sin repreguntar",
       "30 de diciembre" in r[0] and "5 de enero" in r[0]
       and "mañanas o por las tardes" not in r[0])
-# Sin hueco antes de Reyes: primera real después, aclarado
+# Sin hueco antes de Reyes: informa y espera instrucciones,
+# nunca ofrece después por iniciativa propia (28 dic 2026).
 bot._docfav_day_slots = lambda day: (
     [] if day <= _date(2027, 1, 5) else _mock_clinic_slots(day))
 st = {"stage": "part", "topic": "reserva", "part_asked": True}
@@ -1362,11 +1363,9 @@ r, st = bot._reserva_reply(
     bot._norm("Dependiendo el día, ¿tenéis citas antes de Reyes?"),
     st, "Dependiendo el día, ¿tenéis citas antes de Reyes?",
     "34600000000")
-check("sin hueco antes de Reyes ofrece despues aclarado",
-      "no me queda hueco" in r and "después" in r
-      and st.get("booking_slots")
-      and all(s["date"] > "2027-01-05"
-              for s in st["booking_slots"]))
+check("sin hueco antes de Reyes informa y espera",
+      "no hay huecos libres" in r and "antes de Reyes" in r
+      and "otra fecha" in r and not st.get("booking_slots"))
 # Docfav caído: deriva una vez, nada inventado
 bot._docfav_day_slots = lambda day: None
 st = {"stage": "part", "topic": "reserva", "part_asked": True}
@@ -1560,7 +1559,8 @@ r, st = gen("Quiero botox, ¿cuánto cuesta?")
 check("botox precio sin zona zona primero",
       "¿En qué zona" in _join(r)
       and "30 euros de reserva" not in _join(r))
-# Sin huecos en franja: alternativa real otra franja aclarada
+# Sin huecos en la franja pedida: informa y espera, nunca
+# ofrece la otra franja (28 dic 2026).
 bot._docfav_day_slots = lambda day: [
     x for x in _mock_clinic_slots(day)
     if x["from_utc"][11:16] >= "13:00"]  # 14:00 Madrid
@@ -1568,10 +1568,9 @@ st = {"topic": "reserva", "stage": "part", "booking_for": "labios",
       "part_asked": True}
 r, st = bot._reserva_reply(bot._norm("Por la mañana"), st,
                            "Por la mañana", "34600000000")
-check("sin huecos manana ofrece tarde aclarado",
-      "por la mañana" in r and "no me queda hueco" in r
-      and st.get("booking_slots")
-      and all(x["time"] >= "14:00" for x in st["booking_slots"]))
+check("sin huecos manana informa y espera",
+      "no hay huecos libres" in r and "por la mañana" in r
+      and "otra fecha" in r and not st.get("booking_slots"))
 bot._docfav_day_slots = _mock_clinic_slots
 # Docfav caído con franja: deriva sin inventar
 bot._docfav_day_slots = lambda day: None
@@ -2141,20 +2140,21 @@ check("typo disponibilidad dia puntual ofrece ese dia directo",
       and st.get("booking_date") == "2026-12-30"
       and "doctor" not in _join(r))
 r, st = gen("Por la mañana", st)
-check("miercoles manana sin hueco ofrece tarde y proxima manana",
-      "miércoles 30 de diciembre por la mañana no hay hueco" in _join(r)
-      and "17:30" in _join(r) and "18:15" in _join(r)
-      and "Por la mañana, lo próximo" in _join(r)
+check("miercoles manana sin hueco informa y espera",
+      "no hay huecos libres" in _join(r)
+      and "miércoles 30 de diciembre" in _join(r)
+      and "por la mañana" in _join(r)
+      and "17:30" not in _join(r) and "18:15" not in _join(r)
       and "doctor" not in _join(r)
-      and st.get("stage") == "slots"
-      and {"date": "2026-12-30", "time": "17:30"}
-      in (st.get("booking_slots") or []))
+      and not st.get("booking_slots"))
 # Día+franja en un solo mensaje, franja llena/sin agenda
 r, st = gen("¿Qué disponibilidad hay para el miércoles por la mañana?",
             {"greeted": True, "history": ["x"]})
-check("dia franja un mensaje sin hueco alternativas reales",
-      "por la mañana no hay hueco" in _join(r)
-      and "17:30" in _join(r) and "doctor" not in _join(r))
+check("dia franja un mensaje sin hueco informa y espera",
+      "no hay huecos libres" in _join(r)
+      and "por la mañana" in _join(r)
+      and "17:30" not in _join(r) and "doctor" not in _join(r)
+      and not st.get("booking_slots"))
 # Franja con hueco ese día: ofrece ese día, sin derivar
 r, st = gen("¿Tenéis hueco el miércoles por la tarde?",
             {"greeted": True, "history": ["x"]})
@@ -2175,8 +2175,9 @@ st = {"greeted": True, "topic": "reserva", "stage": "part",
                    "Apuntado, el miércoles por la mañana. Ahora te "
                    "paso los huecos libres de esa franja."}]}
 r, st = gen("Vale", st)
-check("vale tras promesa entrega huecos reales",
-      "17:30" in _join(r) and "doctor" not in _join(r)
+check("vale tras promesa cumple sin ampliar franja",
+      "no hay huecos libres" in _join(r)
+      and "17:30" not in _join(r) and "doctor" not in _join(r)
       and "mañanas o por las tardes" not in _join(r))
 # Validador: promesa sin opciones y holding con día/franja
 check("validador promesa huecos sin opciones bloqueada",
@@ -2229,13 +2230,16 @@ for _aff in ("Vale", "Perfecto", "Sí, dime", "De acuerdo"):
                         "Ahora te paso los huecos libres."}]}
     r, _st = gen(_aff, _st)
     check("A-J afirmativa breve continua: " + _aff,
-          "17:30" in _join(r) and "doctor" not in _join(r))
+          "no hay huecos libres" in _join(r)
+          and "17:30" not in _join(r)
+          and "doctor" not in _join(r))
 # D varios mensajes seguidos en un batch
 r, st = gen("¿Tienes algo el miércoles?\nPor la mañana, si puede ser.\nGracias.",
             {"greeted": True, "history": ["x"]})
 check("A-J D varios mensajes reune dia franja",
-      "por la mañana no hay hueco" in _join(r) and "17:30" in _join(r)
-      and "doctor" not in _join(r))
+      "no hay huecos libres" in _join(r)
+      and "por la mañana" in _join(r)
+      and "17:30" not in _join(r) and "doctor" not in _join(r))
 # E cambio de franja: actualiza y consulta tarde
 st = {"greeted": True, "topic": "reserva", "stage": "part",
       "part": "mañana", "booking_date": "2026-12-30", "history": ["x"]}
@@ -2272,7 +2276,9 @@ st = {"greeted": True, "topic": "reserva", "stage": "part",
       "booking_date": "2026-12-30", "history": ["x"]}
 r, st = gen("Vale, por la mañana", st)
 check("A-J J retomada vale por la manana contexto miercoles",
-      "17:30" in _join(r) and "doctor" not in _join(r))
+      "no hay huecos libres" in _join(r)
+      and "miércoles" in _join(r) and "por la mañana" in _join(r)
+      and "17:30" not in _join(r) and "doctor" not in _join(r))
 
 
 # Auditoria conversaciones 21-27 dic: cierre Paula no abre reserva
@@ -2309,7 +2315,8 @@ check("docfav verdad sabado abierto se ofrece",
       and st.get("booking_slots")
       and all(s["date"] == "2027-01-02"
               for s in st["booking_slots"]))
-# Miercoles cerrado en Docfav: no se ofrece miercoles, alternativa real
+# Miercoles cerrado en Docfav: no se ofrece miercoles ni otro
+# día por iniciativa propia; informa y espera.
 bot._docfav_day_slots = lambda day: _slots_at(
     day, ["16:00", "16:15", "16:30", "16:45"]
     if day.isoformat() == "2026-12-31" else [])
@@ -2317,9 +2324,9 @@ r, st = gen("¿Qué disponibilidad hay para el miércoles?",
             {"greeted": True, "history": ["x"]})
 check("docfav verdad miercoles cerrado no se ofrece",
       "30 de diciembre" in _join(r)
-      and "no queda hueco" in _join(r)
-      and all(s["date"] != "2026-12-30"
-              for s in st.get("booking_slots") or [])
+      and "no hay huecos libres" in _join(r)
+      and not st.get("booking_slots")
+      and "31 de diciembre" not in _join(r)
       and "martes a viernes" not in _join(r))
 # Lunes desde 15:30 en Docfav: se ofrece
 bot._docfav_day_slots = lambda day: _slots_at(
@@ -2468,16 +2475,19 @@ check("horario general EN luego Wednesday ofrece Docfav",
       "Wednesday 30 December" in _join(r)
       and "17:30" in _join(r)
       and st.get("booking_slots"))
-# Dia concreto sin hueco tras info: alternativa real, no horario fijo
+# Dia concreto sin hueco tras info: informa y espera, no
+# horario fijo ni otro día por iniciativa propia.
 bot._docfav_day_slots = lambda day: _slots_at(
     day, ["10:30", "10:45", "11:00", "11:15"]
     if day.isoformat() == "2026-12-31" else [])
 r, st = gen("¿A qué hora lo encuentro?",
             {"greeted": True, "history": ["x"]})
 r, st = gen("El miércoles", st)
-check("horario general luego dia sin hueco alternativa real",
-      "no queda hueco" in _join(r) and "31 de diciembre" in _join(r)
-      and "10:30" in _join(r))
+check("horario general luego dia sin hueco informa y espera",
+      "no hay huecos libres" in _join(r)
+      and "31 de diciembre" not in _join(r)
+      and "10:30" not in _join(r)
+      and not st.get("booking_slots"))
 # Disponibilidad explicita intacta: Docfav, no horario habitual
 bot._docfav_day_slots = lambda day: _slots_at(
     day, ["17:30", "17:45", "18:15", "18:30"]
@@ -2499,9 +2509,9 @@ check("disponibilidad explicita EN Docfav sin horario habitual",
 r, st = gen("¿Qué disponibilidad hay el martes por la mañana?",
             {"greeted": True, "history": ["x"]})
 check("horario habitual no decide oferta martes manana",
-      "martes 29 de diciembre no queda hueco" in _join(r)
-      and all(s_["date"] != "2026-12-29"
-              for s_ in st.get("booking_slots") or []))
+      "no hay huecos libres" in _join(r)
+      and "martes 29 de diciembre" in _join(r)
+      and not st.get("booking_slots"))
 # Validador: texto informativo exacto pasa; otros fijos no
 check("validador horario habitual exacto ES pasa",
       bot._validate_replies([bot.GENERAL_HOURS_REPLY_ES],
@@ -2729,9 +2739,10 @@ check("sabado fuera habitual Docfav disponible se ofrece",
 r, st = gen("¿Qué disponibilidad hay el martes por la mañana?",
             {"greeted": True, "history": ["x"]})
 check("martes habitual cerrado en Docfav no se ofrece",
-      "martes 29 de diciembre por la mañana no hay hueco libre" in _join(r)
-      and all(s_["date"] != "2026-12-29"
-              for s_ in st.get("booking_slots") or []))
+      "no hay huecos libres" in _join(r)
+      and "martes 29 de diciembre" in _join(r)
+      and "por la mañana" in _join(r)
+      and not st.get("booking_slots"))
 
 # Integracion combinada (auditoria final 27 dic): disponibilidad
 # Docfav -> reserva verificada completa -> recordatorios ->
@@ -4020,17 +4031,19 @@ check("mover enero dependiendo del dia",
       and all(s["date"].startswith("2027-01")
               for s in st["booking_slots"])
       and "mañanas o por las tardes" not in " ".join(r))
-# Sin hueco en el periodo: decirlo y ofrecer posterior etiquetado.
+# Sin hueco en el periodo: decirlo y esperar instrucciones,
+# nunca ofrecer febrero por iniciativa propia.
 bot._docfav_day_slots = (
     lambda day: [] if day.month == 1 else _mock_slots_v(day))
 r, st = bot.generate_replies(
     "Quiero mover mi cita para enero por las tardes",
     dict(_st_v, greeted=True), sender="34613853007")
-check("mover enero sin hueco ofrece febrero etiquetado",
-      "no me queda hueco" in " ".join(r)
-      and "después" in " ".join(r)
-      and all(s["date"].startswith("2027-02")
-              for s in st.get("booking_slots") or []))
+check("mover enero sin hueco informa y espera",
+      "no hay huecos libres" in " ".join(r)
+      and "en enero" in " ".join(r)
+      and "febrero" not in " ".join(r)
+      and "Tu cita sigue como estaba" in " ".join(r)
+      and not st.get("booking_slots"))
 bot._docfav_day_slots = _mock_slots_v
 # English move to a period.
 r, st = bot.generate_replies(
@@ -4052,9 +4065,348 @@ check("mover postergar cierre breve",
       st.get("stage") == "done"
       and "hueco" not in " ".join(r)
       and "mañanas o por las tardes" not in " ".join(r))
+# Variantes del mismo error (Agustin, 28 dic 2026): febrero,
+# marzo, semana siguiente y fecha concreta conservan la
+# restriccion temporal; la franja se suma, nunca la sustituye.
+for _txt, _pref, _part in (
+        ("Quiero mover mi cita para febrero por las tardes",
+         "2027-02", "tarde"),
+        ("Quiero mover mi cita para marzo por las mañanas",
+         "2027-03", "manana"),
+        ("Quiero mover mi cita a la semana siguiente por las tardes",
+         "2027-01", "tarde")):
+    r, st = bot.generate_replies(
+        _txt, dict(_st_v, greeted=True), sender="34613853010")
+    check("mover variante periodo " + _pref + " " + _part,
+          st.get("booking_slots")
+          and all(s["date"].startswith(_pref)
+                  and (s["time"] >= "14:00" if _part == "tarde"
+                       else s["time"] < "14:00")
+                  for s in st["booking_slots"])
+          and "diciembre" not in " ".join(r))
+r, st = bot.generate_replies(
+    "Quiero mover mi cita al 12 de enero por las tardes",
+    dict(_st_v, greeted=True), sender="34613853011")
+check("mover fecha concreta 12 enero tardes",
+      st.get("booking_slots")
+      and all(s["date"] == "2027-01-12"
+              and s["time"] >= "14:00"
+              for s in st["booking_slots"]))
+# Cambiar de franja no borra el mes: enero -> tardes -> mananas
+# sigue ofreciendo enero, nunca diciembre.
+r, st = bot.generate_replies("Movercita.",
+                             dict(_st_v, greeted=True),
+                             sender="34613853012")
+check("mover sin decir te la muevo antes de verificar",
+      "te la muevo" not in " ".join(r))
+r, st = bot.generate_replies(
+    "Holaaa puede ser para enero por favor", st,
+    sender="34613853012")
+r, st = bot.generate_replies("Tardes", st, sender="34613853012")
+r, st = bot.generate_replies("Mejor por las mañanas", st,
+                             sender="34613853012")
+check("mover enero cambio franja conserva enero",
+      st.get("booking_slots")
+      and all(s["date"].startswith("2027-01")
+              and s["time"] < "14:00"
+              for s in st["booking_slots"])
+      and "diciembre" not in " ".join(r))
+
 check("prompt mover a un periodo Vanessa",
       "MOVER UNA CITA A UN PERIODO" in bot._claude_system_prompt(
           {}, "hola"))
+
+# --- Restricciones temporales GENERALES (Agustin, 28 dic 2026):
+# cualquier determinante se conserva todo el flujo, las
+# respuestas acumulan, un cambio explícito actualiza solo esa
+# dimensión y sin hueco dentro de TODO lo pedido se informa y
+# se espera, nunca se amplía. Mock: mar 10:30-20, mié-vie
+# 15:30-20 Madrid; hoy lunes 28 dic 2026 18:10.
+def _gen_t(m, st=None):
+    st = st or {"greeted": True, "history": ["x"]}
+    return bot.generate_replies(m, st, sender="34613853020")
+def _slots_ok(st, pred):
+    return bool(st.get("booking_slots")) and all(
+        pred(x) for x in st["booking_slots"])
+# Parser: rangos, cotas de mes, relativos, próximo día, EN.
+_pc = bot._period_constraint(bot._norm("del 5 al 12 de enero"))
+check("temporal rango del 5 al 12 enero",
+      str(_pc["start"]) == "2027-01-05"
+      and str(_pc["end"]) == "2027-01-12")
+_pc = bot._period_constraint(bot._norm("entre el 5 y el 12 de enero"))
+check("temporal rango entre el 5 y el 12",
+      str(_pc["start"]) == "2027-01-05"
+      and str(_pc["end"]) == "2027-01-12")
+_pc = bot._period_constraint(bot._norm("from January 5 to January 12"))
+check("temporal range EN",
+      str(_pc["start"]) == "2027-01-05"
+      and str(_pc["end"]) == "2027-01-12")
+_pc = bot._period_constraint(bot._norm("antes de febrero"))
+check("temporal antes de febrero",
+      str(_pc["end"]) == "2027-01-31")
+_pc = bot._period_constraint(bot._norm("a partir de enero"))
+check("temporal a partir de enero",
+      str(_pc["start"]) == "2027-01-01" and _pc["end"] is None)
+_pc = bot._period_constraint(bot._norm("después de enero"))
+check("temporal despues de enero desde febrero",
+      str(_pc["start"]) == "2027-02-01")
+_pc = bot._period_constraint(bot._norm("before February"))
+check("temporal before February", str(_pc["end"]) == "2027-01-31")
+check("temporal proximo martes",
+      str(bot._resolve_day("el próximo martes",
+                           bot._norm("el próximo martes")))
+      == "2026-12-29")
+check("temporal next Tuesday",
+      str(bot._resolve_day("next Tuesday",
+                           bot._norm("next Tuesday")))
+      == "2026-12-29")
+check("temporal manana y pasado manana",
+      str(bot._resolve_day("mañana", bot._norm("mañana")))
+      == "2026-12-29"
+      and str(bot._resolve_day("pasado mañana",
+                               bot._norm("pasado mañana")))
+      == "2026-12-30")
+check("prompt restricciones temporales generales",
+      "RESTRICCIONES TEMPORALES GENERALES"
+      in bot._claude_system_prompt({}, "hola"))
+# Reserva: próximo martes + tarde (mensajes cortos acumulando).
+r, st = _gen_t("Quiero una cita el próximo martes")
+r, st = _gen_t("Por la tarde", st)
+check("reserva proximo martes mas tarde solo ese martes tarde",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-29"
+                and x["time"] >= "14:00"))
+# Reserva: mes + día de semana + franja.
+r, st = _gen_t("Quiero una cita en enero")
+r, st = _gen_t("Martes", st)
+check("reserva enero mas martes dentro de enero",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and _date.fromisoformat(x["date"]).weekday() == 1))
+r, st = _gen_t("Tardes", st)
+check("reserva enero martes tardes acumula todo",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and _date.fromisoformat(x["date"]).weekday() == 1
+                and x["time"] >= "14:00"))
+# Reserva: rango, antes de, a partir de, relativos.
+r, st = _gen_t("Quiero una cita del 5 al 12 de enero por las mañanas")
+check("reserva rango 5 a 12 enero mananas",
+      _slots_ok(st, lambda x: "2027-01-05" <= x["date"]
+                <= "2027-01-12" and x["time"] < "14:00"))
+r, st = _gen_t("Quiero una cita antes de febrero por las tardes")
+check("reserva antes de febrero tardes sin febrero",
+      _slots_ok(st, lambda x: x["date"] < "2027-02-01"
+                and x["time"] >= "14:00"))
+r, st = _gen_t("Quiero una cita a partir del 12 de enero "
+               "por las mañanas")
+check("reserva a partir del 12 enero mananas",
+      _slots_ok(st, lambda x: x["date"] >= "2027-01-12"
+                and x["time"] < "14:00"))
+r, st = _gen_t("Quiero una cita mañana por la tarde")
+check("reserva manana tarde",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-29"
+                and x["time"] >= "14:00"))
+r, st = _gen_t("Quiero una cita pasado mañana por la tarde")
+check("reserva pasado manana tarde",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-30"
+                and x["time"] >= "14:00"))
+# Reserva: hora exacta y ventana; corrección de hora conserva mes.
+r, st = _gen_t("Quiero una cita en enero a las 17:00")
+check("reserva enero hora exacta 17",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] == "17:00"))
+r, st = _gen_t("Mejor a las 16:00", st)
+check("reserva correccion hora conserva enero",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] == "16:00"))
+r, st = _gen_t("Quiero una cita en enero entre las 16 y las 18")
+check("reserva enero ventana 16 a 18",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and "16:00" <= x["time"] <= "18:00"))
+# Reserva: corrección de mes conserva franja; corrección de
+# franja conserva mes.
+r, st = _gen_t("Quiero una cita en enero por las tardes")
+r, st = _gen_t("Mejor febrero", st)
+check("reserva correccion mes conserva tardes",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-02")
+                and x["time"] >= "14:00"))
+r, st = _gen_t("Mejor por las mañanas", st)
+check("reserva correccion franja conserva febrero",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-02")
+                and x["time"] < "14:00"))
+# Reserva: sin hueco dentro de todo lo pedido -> informa y
+# espera; la instrucción siguiente actualiza solo la franja.
+r, st = _gen_t("¿Qué disponibilidad hay el miércoles "
+               "por la mañana?")
+check("reserva miercoles manana sin hueco espera",
+      "no hay huecos libres" in " ".join(r)
+      and "17:30" not in " ".join(r)
+      and not st.get("booking_slots"))
+r, st = _gen_t("Mejor por la tarde", st)
+check("reserva tras espera cambio franja mismo miercoles",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-30"
+                and x["time"] >= "14:00"))
+# Reserva: semana siguiente + día + franja; mes que viene.
+r, st = _gen_t("Quiero una cita la semana siguiente")
+r, st = _gen_t("Jueves", st)
+r, st = _gen_t("Tardes", st)
+check("reserva semana siguiente jueves tardes",
+      _slots_ok(st, lambda x: x["date"] == "2027-01-07"
+                and x["time"] >= "14:00"))
+r, st = _gen_t("Quiero una cita el mes que viene por las mañanas")
+check("reserva mes que viene mananas",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] < "14:00"))
+# Reserva EN: next Tuesday afternoon; range mornings.
+r, st = _gen_t("I would like to book next Tuesday afternoon")
+check("booking next Tuesday afternoon EN",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-29"
+                and x["time"] >= "14:00"))
+r, st = _gen_t("I would like to book from January 5 to "
+               "January 12 in the mornings")
+check("booking range mornings EN",
+      _slots_ok(st, lambda x: "2027-01-05" <= x["date"]
+                <= "2027-01-12" and x["time"] < "14:00"))
+# Modificación: próximo martes tarde; cortos mes+día+franja.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita al próximo martes por la tarde",
+    dict(_st_v, greeted=True), sender="34613853021")
+check("mover proximo martes tarde solo ese martes",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-29"
+                and x["time"] >= "14:00"))
+r, st = bot.generate_replies("Movercita.",
+                             dict(_st_v, greeted=True),
+                             sender="34613853022")
+r, st = bot.generate_replies("Enero", st, sender="34613853022")
+check("mover enero corto reconocido",
+      "en enero" in " ".join(r)
+      and "mañanas o por las tardes" in " ".join(r))
+r, st = bot.generate_replies("Martes", st, sender="34613853022")
+r, st = bot.generate_replies("Tardes", st, sender="34613853022")
+check("mover enero martes tardes acumula todo",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and _date.fromisoformat(x["date"]).weekday() == 1
+                and x["time"] >= "14:00")
+      and "diciembre" not in " ".join(r))
+# Modificación: rango, antes de, a partir de, relativos.
+for _txt, _pred, _name in (
+        ("Quiero mover mi cita del 5 al 12 de enero "
+         "por las mañanas",
+         lambda x: "2027-01-05" <= x["date"] <= "2027-01-12"
+         and x["time"] < "14:00", "rango"),
+        ("Quiero mover mi cita antes de febrero por las tardes",
+         lambda x: x["date"] < "2027-02-01"
+         and x["time"] >= "14:00", "antes de febrero"),
+        ("Quiero mover mi cita a partir del 12 de enero "
+         "por las mañanas",
+         lambda x: x["date"] >= "2027-01-12"
+         and x["time"] < "14:00", "a partir del 12"),
+        ("Quiero mover mi cita para mañana por la tarde",
+         lambda x: x["date"] == "2026-12-29"
+         and x["time"] >= "14:00", "manana"),
+        ("Quiero mover mi cita para pasado mañana por la tarde",
+         lambda x: x["date"] == "2026-12-30"
+         and x["time"] >= "14:00", "pasado manana"),
+        ("Quiero mover mi cita el mes que viene por las mañanas",
+         lambda x: x["date"].startswith("2027-01")
+         and x["time"] < "14:00", "mes que viene"),
+        ("Quiero mover mi cita entre las 16 y las 18 en enero",
+         lambda x: x["date"].startswith("2027-01")
+         and "16:00" <= x["time"] <= "18:00", "ventana")):
+    r, st = bot.generate_replies(
+        _txt, dict(_st_v, greeted=True), sender="34613853023")
+    check("mover temporal " + _name, _slots_ok(st, _pred))
+# Modificación: hora exacta y corrección conservando mes.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita en enero a las 17:00",
+    dict(_st_v, greeted=True), sender="34613853024")
+check("mover enero hora exacta 17",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] == "17:00"))
+r, st = bot.generate_replies("Mejor a las 16:00", st,
+                             sender="34613853024")
+check("mover correccion hora conserva enero",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] == "16:00"))
+# Modificación: corrección de mes conserva franja.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita en enero por las tardes",
+    dict(_st_v, greeted=True), sender="34613853025")
+r, st = bot.generate_replies("Mejor febrero", st,
+                             sender="34613853025")
+check("mover correccion mes conserva tardes",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-02")
+                and x["time"] >= "14:00"))
+# Modificación semana siguiente + día + franja; EN.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita a la semana siguiente",
+    dict(_st_v, greeted=True), sender="34613853026")
+r, st = bot.generate_replies("Jueves", st, sender="34613853026")
+r, st = bot.generate_replies("Tardes", st, sender="34613853026")
+check("mover semana siguiente jueves tardes",
+      _slots_ok(st, lambda x: x["date"] == "2027-01-07"
+                and x["time"] >= "14:00"))
+r, st = bot.generate_replies(
+    "I need to move my appointment to next Tuesday afternoon",
+    dict(_st_v, greeted=True), sender="34613853027")
+check("move next Tuesday afternoon EN",
+      _slots_ok(st, lambda x: x["date"] == "2026-12-29"
+                and x["time"] >= "14:00"))
+# Modificación sin hueco: espera; instrucción explícita luego.
+bot._docfav_day_slots = (
+    lambda day: [] if day.month == 1 else _mock_slots_v(day))
+r, st = bot.generate_replies(
+    "Quiero mover mi cita para enero por las tardes",
+    dict(_st_v, greeted=True), sender="34613853028")
+check("mover sin hueco espera sin ampliar",
+      "no hay huecos libres" in " ".join(r)
+      and "febrero" not in " ".join(r)
+      and not st.get("booking_slots")
+      and st.get("stage") == "change_slots")
+r, st = bot.generate_replies("Mejor febrero", st,
+                             sender="34613853028")
+check("mover tras espera correccion mes explicita",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-02")
+                and x["time"] >= "14:00"))
+bot._docfav_day_slots = _mock_slots_v
+# Auditoría 28 dic: reinicio/recuperación (estado serializado a
+# JSON como conversations.json y recargado), dos pacientes sin
+# contaminación, corto ambiguo que no borra restricciones y
+# Docfav caído en modificación conservando la cita original.
+import json as _json
+r, st = bot.generate_replies("Movercita.",
+                             dict(_st_v, greeted=True),
+                             sender="34613853029")
+r, st = bot.generate_replies("Enero", st, sender="34613853029")
+st = _json.loads(_json.dumps(st))
+r, st = bot.generate_replies("Tardes", st, sender="34613853029")
+check("temporal reinicio estado enero tardes",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] >= "14:00"))
+r_a, st_a = _gen_t("Quiero una cita en enero por las tardes")
+r_b, st_b = bot.generate_replies(
+    "Quiero una cita en febrero por las mañanas",
+    {"greeted": True, "history": ["x"]}, sender="34613853030")
+r_a, st_a = _gen_t("Martes", st_a)
+check("temporal dos pacientes sin contaminacion",
+      _slots_ok(st_a, lambda x: x["date"].startswith("2027-01")
+                and x["time"] >= "14:00")
+      and _slots_ok(st_b, lambda x: x["date"].startswith("2027-02")
+                    and x["time"] < "14:00"))
+r, st = _gen_t("Quiero una cita en enero por las tardes")
+r, st = _gen_t("Vale", st)
+check("temporal corto ambiguo vale conserva enero tardes",
+      _slots_ok(st, lambda x: x["date"].startswith("2027-01")
+                and x["time"] >= "14:00"))
+bot._docfav_day_slots = lambda day: None
+r, st = bot.generate_replies(
+    "Quiero mover mi cita para enero por las tardes",
+    dict(_st_v, greeted=True), sender="34613853031")
+check("mover docfav caido sin huecos cita original intacta",
+      not st.get("booking_slots")
+      and "diciembre" not in " ".join(r)
+      and st.get("change_appointment", {}).get("date")
+      == "2026-12-29")
+bot._docfav_day_slots = _mock_slots_v
+
 bot._madrid_now = _orig_now_v
 
 sys.exit(1 if fails else 0)

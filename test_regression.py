@@ -3666,5 +3666,66 @@ check("No podra bajo takeover avisa sin actuar",
       == "NO PODRA ASISTIR / CANCELAR"
       and bot._pending_approvals[-1]["notify"] is True)
 
+# Judit +34603510031, 28 Dec 2026 11:56 Madrid: "Hello!!" got
+# "Hola Judit, ¿qué tal? ... Así te busco un hueco libre." Root
+# causes: "hello" was not a greeting (fell to the model, which
+# pushed mornings/afternoons), and the named greeting question
+# consumed the validator's one-question budget, stripping the real
+# question and leaving the dangling slot promise.
+_st = bot._fresh_state()
+_st.update(is_patient=True, patient_name="Judit Valls",
+           patient_checked=True)
+_txt, _st2 = bot._wrap(
+    ["¿Prefieres por las mañanas o por las tardes? "
+     "Así te busco un hueco libre."], _st)
+_out = " ".join(bot._validate_replies(_txt, "Hello!!", _st2))
+check("Judit saludo con nombre no quita pregunta franja",
+      "mañanas o por las tardes" in _out
+      and "busco un hueco libre" in _out)
+_out = " ".join(bot._validate_replies(
+    ["Hola Judit, ¿qué tal? Buenos días. Un gusto, soy Alba, "
+     "la asistente del doctor. ¿En qué te puedo ayudar hoy?"],
+    "Hola", bot._fresh_state()))
+check("Judit saludo con nombre conserva en que ayudar",
+      "En qué te puedo ayudar" in _out)
+_out = " ".join(bot._validate_replies(
+    ["Hello Judit, how are you? Good morning. Nice to meet you, "
+     "I'm Alba, the doctor's assistant. Do you prefer mornings "
+     "or afternoons? That way I can look for a free slot for you."],
+    "Hello", {}))
+check("Judit saludo EN con nombre conserva pregunta",
+      "mornings or afternoons" in _out
+      and "free slot for you" in _out)
+check("Judit promesa hueco sola bloqueada",
+      bot._validate_replies(["Así te busco un hueco libre."],
+                            "hola", {}) == [])
+check("Judit promesa hueco EN sola bloqueada",
+      bot._validate_replies(
+          ["That way I can look for a free slot for you."],
+          "hello", {}) == [])
+for _g, _en in (("Hello!!", True), ("Hi", True), ("Hey", True),
+                ("Good morning", True), ("Hola!!", False),
+                ("Buenas tardes", False)):
+    _r, _s, _e = bot.generate_replies_claude(_g, bot._fresh_state())
+    _j = " ".join(_r)
+    check("Judit saludo puro claude " + _g,
+          "hueco" not in _j and "tratamiento preguntas" not in _j
+          and ("How can I help you" in _j) == _en
+          and ("En qué te puedo ayudar" in _j) == (not _en))
+    _r2 = bot.generate_replies(_g, bot._fresh_state())[0]
+    _j2 = " ".join(_r2)
+    check("Judit saludo puro script " + _g,
+          "hueco" not in _j2
+          and ("How can I help you" in _j2) == _en)
+_r, _s, _e = bot.generate_replies_claude(
+    "Hola, quiero una cita", bot._fresh_state())
+check("Judit saludo con cita si entra a reserva",
+      "mañanas o por las tardes" in " ".join(_r))
+_out = bot._validate_replies(
+    ["¿Qué zona te gustaría tratar? ¿Cuándo tenías planeado "
+     "realizarte el tratamiento?"], "quiero informacion", {})
+check("Judit dos preguntas sustantivas sigue una",
+      " ".join(_out).count("?") == 1)
+
 
 sys.exit(1 if fails else 0)

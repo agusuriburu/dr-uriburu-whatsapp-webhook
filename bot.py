@@ -5295,12 +5295,34 @@ def _mentions_day(norm):
 def _is_greeting(norm):
     if "que tal" in norm:
         return True
+    # Judit, 28 Dec 2026: "Hello!!" was not a greeting at all, so it
+    # fell through to the model and came back as a booking push.
+    if _contains_any(norm, ("good morning", "good afternoon",
+                            "good evening", "bon dia", "bona tarda",
+                            "bona nit", "how are you")):
+        return True
     # Tolerant matching: patients write "holaaa", "buenass", ...
     for word in norm.split():
-        if word.startswith(("hola", "buena", "bueno")) or word in (
-                "tardes", "dias"):
+        if word.startswith(("hola", "buena", "bueno", "hello")) or word in (
+                "tardes", "dias", "hi", "hii", "hey"):
             return True
     return False
+
+
+def _pure_greeting(norm):
+    """A bare greeting with nothing else in it (Hola / Hello!! /
+    Buenas tardes): answer the greeting, never push a cita."""
+    words = [w for w in norm.split() if w]
+    if not words or len(words) > 5:
+        return False
+    greet_words = {
+        "hola", "buenas", "buenos", "buena", "bueno", "dias", "dia",
+        "tardes", "tarde", "noches", "noche", "que", "tal", "como",
+        "estas", "hello", "hi", "hii", "hey", "good", "morning",
+        "afternoon", "evening", "how", "are", "you", "bon", "bona",
+        "nit", "doctor", "alba", "gracias"}
+    return all(w in greet_words or w.startswith(("hola", "hello"))
+               for w in words)
 
 
 def _asks_about_treatment(norm):
@@ -9085,8 +9107,14 @@ def generate_replies(text, state=None, sender=None):
 
     # 10. Pure greeting.
     if _is_greeting(norm) and not _asks_about_treatment(norm) and not _is_vague_interest(norm) and not _wants_valoracion(norm) and not _contains_any(norm, ("valoracion", "consultar", "informacion")):
+        # Judit, 28 Dec 2026: "Hello!!" greets back in English.
+        if set(norm.split()) & {"hello", "hi", "hii", "hey"} or \
+                _contains_any(norm, ("good morning", "good afternoon",
+                                     "good evening", "how are you")):
+            state["lang"] = "en"
         if state.get("greeted"):
-            return _wrap(["¿En qué te puedo ayudar?"], state)
+            return _wrap(["How can I help you?" if _lang_en(state)
+                          else "¿En qué te puedo ayudar?"], state)
         return _wrap([_greeting_text(state)], dict(state, stage="greeted"))
 
     # 10b. The patient wants a valoración but has not decided on a
@@ -10071,6 +10099,28 @@ def generate_replies_claude(text, state=None, sender=None):
     if _form:
         return _wrap(_form[0], _form[1]) + ("script-learned",)
     topics = _detect_topics(norm)
+    # Judit, 28 Dec 2026: a bare greeting ("Hello!!" / "Hola") is
+    # answered as a greeting, deterministically, in both engines.
+    # It never reaches the model (which pushed mornings/afternoons)
+    # and never starts a booking. A booking already in progress
+    # still resumes through the state machine below.
+    if _pure_greeting(norm) and not topics \
+            and state.get("topic") != "reserva" \
+            and state.get("stage") not in (
+                "part", "day", "slots", "name", "change_slots",
+                "change_part", "motive", "motive_part", "motive_day") \
+            and not state.get("booking_slots") \
+            and not state.get("booking_date"):
+        if _contains_any(norm, ("hello", "hi", "hey", "good morning",
+                                "good afternoon", "good evening",
+                                "how are you")):
+            state["lang"] = "en"
+        if state.get("greeted"):
+            help_q = ("How can I help you?" if _lang_en(state)
+                      else "¿En qué te puedo ayudar?")
+            return _wrap([help_q], state) + ("script-learned",)
+        return _wrap([_greeting_text(state)],
+                     dict(state, stage="greeted")) + ("script-learned",)
     reply, state = _booking_in_progress(norm, state, text, sender,
                                         topics)
     if reply is not None:
@@ -10323,6 +10373,7 @@ def _validate_replies(texts, text, state, sender=None):
     _blocked_confirmation = False
     _auth_consumed = [False]
     _questions_kept = [0]
+    _part_q_kept = [False]
     _known_reask_blocked = [False]
     _ctx_asked_before = max(
         int(state.get("context_questions_asked") or 0),
@@ -10445,8 +10496,22 @@ def _validate_replies(texts, text, state, sender=None):
             # re-asked form/history fact is stripped, and any
             # second question in the batch is stripped, keeping
             # the first useful one.
-            if "?" in part and pn.strip() not in (
-                    "hola que tal", "que tal", "hola como estas"):
+            # Judit, 28 Dec 2026: the greeting question WITH the
+            # patient's name ("Hola Judit, ¿qué tal?") was not in the
+            # exempt list, so it consumed the one-question budget and
+            # the real question ("¿Prefieres por las mañanas o por
+            # las tardes?") was stripped, leaving only the dangling
+            # promise "Así te busco un hueco libre." A greeting
+            # question never counts, with or without a name, ES/EN.
+            _greet_q = bool(re.match(
+                r"^(?:hola|hello|hi|hey|buenas|buenos dias|"
+                r"buenas tardes|buenas noches|good morning|"
+                r"good afternoon|good evening)"
+                r"(?: [a-z]+)? (?:que tal|como estas|how are you)$",
+                pn.strip())) or pn.strip() in (
+                    "hola que tal", "que tal", "hola como estas",
+                    "hello how are you", "hi how are you")
+            if "?" in part and not _greet_q:
                 if _is_known_reask(pn):
                     _known_reask_blocked[0] = True
                     continue
@@ -10465,6 +10530,9 @@ def _validate_replies(texts, text, state, sender=None):
                 if _questions_kept[0] >= 1:
                     continue
                 _questions_kept[0] += 1
+                if ("mananas o por las tardes" in pn
+                        or "mornings or afternoons" in pn):
+                    _part_q_kept[0] = True
                 if _is_context_question(pn):
                     _ctx_kept[0] += 1
                 if _is_orientation_question(pn):
@@ -10713,6 +10781,19 @@ def _validate_replies(texts, text, state, sender=None):
             part = re.sub(r"\bmiercoles\b", "miércoles", part,
                           flags=re.I)
             part = _fix_daypart(part)
+            # Judit, 28 Dec 2026: "Así te busco un hueco libre."
+            # (and its EN twin) is only the tail of the
+            # mornings/afternoons question. If that question was
+            # stripped or never asked, the promise must not go out
+            # alone: promising a slot search with no question and
+            # no real options is exactly the reported error.
+            if _contains_any(pn, ("asi te busco un hueco",
+                                  "te busco un hueco libre",
+                                  "that way i can look for a free slot",
+                                  "look for a free slot for you")) \
+                    and not _part_q_kept[0] \
+                    and not re.search(r"\b\d{1,2}[: ]\d{2}\b", part):
+                continue
             # Max one emoji per message.
             seen_emoji = [0]
             def _one_emoji(m):

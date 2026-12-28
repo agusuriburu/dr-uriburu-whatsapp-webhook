@@ -3891,4 +3891,170 @@ check("Carol familia postergar sin empuje",
       "mañanas o por las tardes" not in " ".join(_r)
       and "hueco" not in " ".join(_r))
 
+# --- Vanessa soledad, 28 Dec 2026: Movercita -> "para enero" ->
+# "Tardes" offered 29 December and Alba re-introduced herself.
+# Root causes: "para enero" was not a recognised period, the move
+# flow never stored/used a period, and answering the part
+# restarted the search from the cita's own day. Simulated Docfav:
+# Tue 10:30-20:00, Wed-Fri 15:30-20:00 Madrid, other days closed.
+from datetime import datetime as _dt_v, timedelta as _td_v, timezone as _tz_v
+_orig_now_v = bot._madrid_now
+bot._madrid_now = lambda: _dt_v(2026, 12, 28, 18, 10,
+                                tzinfo=bot.MADRID_TZ)
+_appt_v = {"id": "appt-vanessa", "service_id": "svc-revision",
+           "client_id": "cli-vanessa", "service": "revisión",
+           "date": "2026-12-29", "time": "11:30", "duration": 20,
+           "status": "confirmed"}
+bot._docfav_next_appointment = lambda cid: dict(_appt_v)
+def _mock_slots_v(day):
+    if day.weekday() in (0, 5, 6):
+        return []
+    start_h = 10.5 if day.weekday() == 1 else 15.5
+    base = _dt_v(day.year, day.month, day.day, tzinfo=_tz_v.utc)
+    out = []
+    t = start_h
+    while t < 20.0:
+        utc = base + _td_v(hours=t - 1)
+        out.append({"from_utc": utc.isoformat(), "available": True})
+        t += 0.25
+    return out
+bot._docfav_day_slots = _mock_slots_v
+bot._docfav_find_appointment = lambda cid, start: None
+bot._docfav_is_start_free = lambda day, t, dur: True
+_calls_v = {"create": 0, "cancel": []}
+bot._docfav_create_appointment = (
+    lambda cid, svc, a, b: _calls_v.__setitem__(
+        "create", _calls_v["create"] + 1) or "appt-new-v")
+bot._docfav_verify_appointment = _verified_result
+bot._docfav_cancel_appointment = (
+    lambda aid: _calls_v["cancel"].append(aid) or True)
+bot._docfav_appointment_status = lambda aid, day: "cancelled"
+_st_v = {"patient_checked": True, "is_patient": True,
+         "patient_name": "Vanessa", "client_id": "cli-vanessa",
+         "history": ["x"]}
+check("periodo para enero reconocido",
+      str(bot._period_constraint(
+          bot._norm("puede ser para enero por favor"))["start"])
+      == "2027-01-01")
+check("periodo para el mes de enero",
+      bot._period_constraint(
+          bot._norm("para el mes de enero"))["label"]
+      == "en enero")
+check("periodo in January",
+      bot._period_constraint(
+          bot._norm("in January please"))["label"]
+      == "in January")
+check("periodo next month",
+      str(bot._period_constraint(
+          bot._norm("next month"))["start"]) == "2027-01-01")
+r, st = bot.generate_replies("Movercita.", dict(_st_v),
+                             sender="34613853002")
+check("Vanessa Movercita sin re-presentacion",
+      "soy Alba" not in " ".join(r)
+      and "mañanas o por las tardes" in " ".join(r)
+      and st.get("stage") == "change_part")
+r, st = bot.generate_replies(
+    "Holaaa puede ser para enero por favor", st,
+    sender="34613853002")
+check("Vanessa para enero reconocido y franja una vez",
+      "enero" in " ".join(r)
+      and "mañanas o por las tardes" in " ".join(r)
+      and "diciembre" not in " ".join(r)
+      and st.get("change_period", {}).get("label") == "en enero")
+r, st = bot.generate_replies("Tardes", st, sender="34613853002")
+check("Vanessa tardes ofrece enero tarde real",
+      st.get("stage") == "change_slots"
+      and st.get("booking_slots")
+      and all(s["date"].startswith("2027-01")
+              and s["time"] >= "14:00"
+              for s in st["booking_slots"])
+      and "diciembre" not in " ".join(r)
+      and "Tu cita es" not in " ".join(r))
+_slot_v = st["booking_slots"][0]
+r, st = bot.generate_replies(
+    "%s de enero a las %s" % (_slot_v["date"][8:10].lstrip("0"),
+                              _slot_v["time"]),
+    st, sender="34613853002")
+check("Vanessa elige hueco enero y mueve verificado",
+      _calls_v["create"] == 1
+      and _calls_v["cancel"] == ["appt-vanessa"]
+      and any("quedó cambiada" in x and "enero" in x
+              for x in r))
+# Enero + tardes en un solo mensaje: opciones directas.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita para enero por las tardes",
+    dict(_st_v, greeted=True), sender="34613853003")
+check("mover enero tardes un mensaje directo",
+      st.get("stage") == "change_slots"
+      and all(s["date"].startswith("2027-01")
+              and s["time"] >= "14:00"
+              for s in st.get("booking_slots") or [])
+      and "mañanas o por las tardes" not in " ".join(r))
+# Tardes primero, periodo despues: el periodo manda.
+r, st = bot.generate_replies("Movercita.",
+                             dict(_st_v, greeted=True),
+                             sender="34613853004")
+r, st = bot.generate_replies("Tardes", st, sender="34613853004")
+r, st = bot.generate_replies("Perdona pero sería para enero", st,
+                             sender="34613853004")
+check("mover tardes luego enero reofrece enero",
+      all(s["date"].startswith("2027-01")
+          and s["time"] >= "14:00"
+          for s in st.get("booking_slots") or [])
+      and "diciembre" not in " ".join(r))
+# Mes que viene + mananas.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita al mes que viene por las mañanas",
+    dict(_st_v, greeted=True), sender="34613853005")
+check("mover mes que viene mananas",
+      st.get("booking_slots")
+      and all(s["date"].startswith("2027-01")
+              and s["time"] < "14:00"
+              for s in st["booking_slots"]))
+# Dependiendo del dia dentro del periodo: sin repreguntar franja.
+r, st = bot.generate_replies(
+    "Quiero mover mi cita para enero, dependiendo del día",
+    dict(_st_v, greeted=True), sender="34613853006")
+check("mover enero dependiendo del dia",
+      st.get("booking_slots")
+      and all(s["date"].startswith("2027-01")
+              for s in st["booking_slots"])
+      and "mañanas o por las tardes" not in " ".join(r))
+# Sin hueco en el periodo: decirlo y ofrecer posterior etiquetado.
+bot._docfav_day_slots = (
+    lambda day: [] if day.month == 1 else _mock_slots_v(day))
+r, st = bot.generate_replies(
+    "Quiero mover mi cita para enero por las tardes",
+    dict(_st_v, greeted=True), sender="34613853007")
+check("mover enero sin hueco ofrece febrero etiquetado",
+      "no me queda hueco" in " ".join(r)
+      and "después" in " ".join(r)
+      and all(s["date"].startswith("2027-02")
+              for s in st.get("booking_slots") or []))
+bot._docfav_day_slots = _mock_slots_v
+# English move to a period.
+r, st = bot.generate_replies(
+    "I need to move my appointment to January, afternoons please",
+    dict(_st_v, greeted=True), sender="34613853008")
+check("move January afternoons english",
+      st.get("booking_slots")
+      and all(s["date"].startswith("2027-01")
+              and s["time"] >= "14:00"
+              for s in st["booking_slots"])
+      and "availability" in " ".join(r))
+# Postergar el cambio: cierre breve, sin huecos ni loop de franja.
+r, st = bot.generate_replies("Movercita.",
+                             dict(_st_v, greeted=True),
+                             sender="34613853009")
+r, st = bot.generate_replies("Lo pienso y te aviso", st,
+                             sender="34613853009")
+check("mover postergar cierre breve",
+      st.get("stage") == "done"
+      and "hueco" not in " ".join(r)
+      and "mañanas o por las tardes" not in " ".join(r))
+check("prompt mover a un periodo Vanessa",
+      "MOVER UNA CITA A UN PERIODO" in bot._claude_system_prompt(
+          {}, "hola"))
+bot._madrid_now = _orig_now_v
+
 sys.exit(1 if fails else 0)

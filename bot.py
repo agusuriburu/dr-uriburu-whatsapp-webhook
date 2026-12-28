@@ -1643,6 +1643,10 @@ def _greeting_prefix(state):
         "How can I help you today?", "")
 
 
+_MONTHS_EN_LOWER = ("january", "february", "march", "april",
+                    "may", "june", "july", "august",
+                    "september", "october", "november",
+                    "december")
 _MONTHS_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
               "julio", "agosto", "septiembre", "octubre", "noviembre",
               "diciembre")
@@ -4278,18 +4282,39 @@ def _period_constraint(norm):
         return {"start": today, "end": _month_end(today),
                 "label": "este mes"}
     if _contains_any(norm, ("el proximo mes", "el mes que viene",
-                            "mes proximo")):
+                            "mes que viene", "proximo mes",
+                            "siguiente mes",
+                            "mes proximo", "el siguiente mes",
+                            "next month", "the following month")):
         start = _month_end(today) + timedelta(days=1)
+        en = _contains_any(norm, ("next month",
+                                  "the following month"))
         return {"start": start, "end": _month_end(start),
-                "label": "el próximo mes"}
-    m = re.search(r"\ben\s+([a-z]+)\b", norm)
-    if m and m.group(1) in _MONTHS_ES:
-        month = _MONTHS_ES.index(m.group(1)) + 1
-        first = _annual_anchor(month, 1, today)
-        if first is not None:
-            return {"start": max(today, first),
-                    "end": _month_end(first),
-                    "label": "en " + m.group(1)}
+                "label": "next month" if en else "el próximo mes"}
+    # A named month is a period however she phrases it (Vanessa,
+    # 28 Dec 2026: "puede ser para enero por favor" was not read as
+    # a period at all - only "en enero" was - so the move flow
+    # discarded it and offered a December slot).
+    # Every candidate, not just the first: "move my appointment
+    # to January" first matches "to move".
+    for m in re.finditer(
+            r"\b(?:en|para|a|al|durante|in|for|to|into)\s+"
+            r"(?:el\s+mes\s+de\s+|the\s+month\s+of\s+)?"
+            r"([a-z]+)\b", norm):
+        if m.group(1) in _MONTHS_ES:
+            month = _MONTHS_ES.index(m.group(1)) + 1
+            first = _annual_anchor(month, 1, today)
+            if first is not None:
+                return {"start": max(today, first),
+                        "end": _month_end(first),
+                        "label": "en " + m.group(1)}
+        if m.group(1) in _MONTHS_EN_LOWER:
+            month = _MONTHS_EN_LOWER.index(m.group(1)) + 1
+            first = _annual_anchor(month, 1, today)
+            if first is not None:
+                return {"start": max(today, first),
+                        "end": _month_end(first),
+                        "label": "in " + _MONTHS_EN[month - 1]}
     return None
 
 
@@ -8350,6 +8375,8 @@ _CANCEL_PHRASES = (
     "anular cita", "no podre asistir", "no puedo asistir",
     "no podre ir a mi cita", "no puedo ir a mi cita",
     "no voy a poder asistir", "no voy a poder ir",
+    "cancel my appointment", "cancel the appointment",
+    "i cannot attend", "i can t attend", "i wont be able to attend",
 )
 _MOVE_PHRASES = (
     "mover mi cita", "mover la cita", "mover cita", "moverlo",
@@ -8359,6 +8386,10 @@ _MOVE_PHRASES = (
     "adelantar mi cita", "adelantar la cita", "atrasar mi cita",
     "mover mi turno", "cambiar mi turno", "mover el turno",
     "cambiar el turno",
+    "move my appointment", "reschedule my appointment",
+    "change my appointment", "move the appointment",
+    "reschedule the appointment", "change the appointment",
+    "move my booking", "reschedule my booking",
 )
 
 
@@ -8432,7 +8463,8 @@ def _execute_cancel(state, sender, text, appt):
             "verificado en Docfav" % (_appt_when_es(appt),
                                       appt.get("service") or "cita"))
     state = dict(state, stage="done", topic=None,
-                 change_appointment=None, next_appointment=None,
+                 change_appointment=None, change_period=None,
+                 next_appointment=None,
                  next_date=None, next_time=None, next_service=None,
                  takeover_until=_takeover_until_iso())
     _authorize_confirmation(state, appt.get("id"),
@@ -8559,7 +8591,8 @@ def _execute_move(state, sender, text, appt, day, time_str):
                 _format_fecha_larga(day.isoformat(), time_str),
                 appt.get("service") or "cita"))
     state = dict(state, stage="done", topic=None,
-                 change_appointment=None, booking_slots=[],
+                 change_appointment=None, change_period=None,
+                 booking_slots=[],
                  next_date=day.isoformat(), next_time=time_str,
                  next_service=appt.get("service"),
                  takeover_until=_takeover_until_iso())
@@ -8593,10 +8626,149 @@ def _offer_change_slots(state, sender, text, appt, day, part):
     _authorize_confirmation(state, appt.get("id"),
                             appt.get("date"), appt.get("time"),
                             kind="existing", sender=sender)
+    # The current cita is named once, when the move starts - never
+    # repeated in every offer (Vanessa, 28 Dec 2026).
+    if _lang_en(state):
+        return _wrap([
+            "I have availability on %s. %s"
+            % (_format_slot_options_en(offered),
+               "Would that suit you?" if len(offered) == 1
+               else "Which one suits you best?")], state)
     return _wrap([
-        "Claro. Tu cita es el %s. Tengo hueco %s. ¿Cuál te viene "
-        "mejor?" % (_appt_when_es(appt),
-                    _format_slot_options(offered))], state)
+        "Tengo hueco %s. %s"
+        % (_format_slot_options(offered),
+           "¿Te viene bien?" if len(offered) == 1
+           else "¿Cuál te viene mejor?")], state)
+
+
+def _stored_change_period(state):
+    """change_period from state back to dates, or None."""
+    raw = state.get("change_period") or {}
+    try:
+        start = date.fromisoformat(raw["start"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    end = None
+    if raw.get("end"):
+        try:
+            end = date.fromisoformat(raw["end"])
+        except ValueError:
+            end = None
+    return {"start": start, "end": end, "label": raw.get("label")}
+
+
+def _offer_change_period_slots(state, sender, text, appt, period,
+                               part):
+    """Move offers INSIDE the period the patient named (Vanessa,
+    28 Dec 2026: she asked to move to January, afternoons, and was
+    offered 29 December). Real Docfav starts for the cita's own
+    duration, the current slot excluded. No hueco in that part:
+    the other part inside the period, labelled; none in the
+    period: the first real options after it, labelled outside.
+    Docfav down: derive, invent nothing, cita untouched."""
+    duration = int(appt.get("duration") or 30)
+    exclude = [{"date": appt.get("date"), "time": appt.get("time")}]
+    label = period.get("label")
+    offered = _collect_period_slots(
+        period["start"], period.get("end"), duration, part,
+        exclude=exclude)
+    if offered is None:
+        return _change_fail(state, sender, text,
+                            "Docfav no responde al mover la cita "
+                            "al periodo pedido")
+    note = None
+    if not offered and part in ("mañana", "tarde"):
+        other = "tarde" if part == "mañana" else "mañana"
+        alt = _collect_period_slots(
+            period["start"], period.get("end"), duration, other,
+            exclude=exclude)
+        if alt is None:
+            return _change_fail(state, sender, text,
+                                "Docfav no responde al mover la "
+                                "cita al periodo pedido")
+        if alt:
+            offered, note = alt, ("other_part", other)
+    if not offered and period.get("end") is not None:
+        after = _collect_period_slots(
+            period["end"] + timedelta(days=1),
+            period["end"] + timedelta(days=21), duration, part,
+            exclude=exclude)
+        if after is None:
+            return _change_fail(state, sender, text,
+                                "Docfav no responde al mover la "
+                                "cita al periodo pedido")
+        if after:
+            offered, note = after, ("after", None)
+    state = dict(state, stage="change_slots",
+                 change_appointment=appt, part=part,
+                 change_period={
+                     "start": period["start"].isoformat(),
+                     "end": (period["end"].isoformat()
+                             if period.get("end") else None),
+                     "label": label})
+    _authorize_confirmation(state, appt.get("id"),
+                            appt.get("date"), appt.get("time"),
+                            kind="existing", sender=sender)
+    if not offered:
+        if sender:
+            _queue_unknown(
+                sender,
+                "REVISAR: pidió mover su cita %s y no hay hueco "
+                "libre en ese periodo: %s" % (label or "", text))
+        if _lang_en(state):
+            return _wrap([
+                "Sorry, I don't have any slots %s. Your "
+                "appointment stays as it is for now and I'll "
+                "pass this to the doctor to check."
+                % (label or "in that period")],
+                dict(state, stage="escalated",
+                     takeover_until=_takeover_until_iso()))
+        return _wrap([
+            "Perdona, %s no me queda hueco libre. Tu cita sigue "
+            "como estaba por ahora y se lo paso al doctor para "
+            "que lo revise."
+            % (label or "en ese periodo")],
+            dict(state, stage="escalated",
+                 takeover_until=_takeover_until_iso()))
+    state["booking_slots"] = offered
+    question = ("¿Te viene bien?" if len(offered) == 1
+                else "¿Cuál te viene mejor?")
+    if _lang_en(state):
+        question = ("Would that suit you?" if len(offered) == 1
+                    else "Which one suits you best?")
+        options = _format_slot_options_en(offered)
+        if note and note[0] == "other_part":
+            msg = ("Sorry, I don't have any %s slots %s. In the "
+                   "%s I have availability on %s. %s"
+                   % (_part_en(part), label or "",
+                      _part_en(note[1]), options, question))
+        elif note and note[0] == "after":
+            msg = ("Sorry, I don't have any slots %s. The first "
+                   "availability after that is on %s. %s"
+                   % (label or "in that period", options,
+                      question))
+        elif label:
+            msg = ("Yes, %s I have availability on %s. %s"
+                   % (label, options, question))
+        else:
+            msg = ("I have availability on %s. %s"
+                   % (options, question))
+        return _wrap([msg], state)
+    options = _format_slot_options(offered)
+    if note and note[0] == "other_part":
+        msg = ("Perdona, por la %s %s no me queda hueco. Por la "
+               "%s tengo hueco %s. %s"
+               % (part, label or "", note[1], options, question))
+    elif note and note[0] == "after":
+        msg = ("Perdona, %s no me queda hueco. Lo primero que "
+               "tengo después es %s. %s"
+               % (label or "en ese periodo", options, question))
+    elif label:
+        msg = ("Claro, %s tengo hueco %s. %s"
+               % (label, options, question))
+    else:
+        msg = "Tengo hueco %s. %s" % (options, question)
+    return _wrap([msg], state)
 
 
 def _change_cancel_reply(norm, state, text, sender):
@@ -8646,14 +8818,84 @@ def _change_cancel_reply(norm, state, text, sender):
             "Se lo paso al doctor para que lo revise y te confirme."],
             dict(state, stage="escalated", greeted=True,
                  takeover_until=_takeover_until_iso()))
-    if wants_cancel and not in_change:
+    if wants_cancel:
         return _execute_cancel(state, sender, text, appt)
-    if wants_cancel and in_change:
-        return _execute_cancel(state, sender, text, appt)
+    if _is_english(norm):
+        state = dict(state, lang="en")
     # Move: explicit day/time in this message closes it.
     day = _resolve_day(text, norm)
     time_str = _parse_time_in_text(norm)
     offered = state.get("booking_slots") or []
+    # Period + part are move state, remembered between messages
+    # (Vanessa, 28 Dec 2026: "puede ser para enero" then "Tardes"
+    # offered 29 December - the period was never read, never
+    # stored, and the search restarted from the cita's own day).
+    period_new = _period_constraint(norm)
+    part_msg = _part_of_day(norm)
+    depends = _depends_on_day(norm)
+    stored_period = _stored_change_period(state)
+    if in_change and not (wants_move or period_new or day
+                          or time_str or part_msg or depends) and \
+            _contains_any(norm, (
+                "te aviso", "ya te aviso", "lo pienso",
+                "me lo pienso", "lo pensare", "cuando pueda",
+                "hablamos luego", "lo dejo", "dejalo",
+                "mejor lo dejo", "no se todavia",
+                "let me think", "i ll let you know",
+                "i will let you know", "get back to you")):
+        # Postponing the move: brief close, no slots, no part
+        # question loop; her cita stays as it was.
+        _authorize_confirmation(state, appt.get("id"),
+                                appt.get("date"), appt.get("time"),
+                                kind="existing", sender=sender)
+        if _lang_en(state):
+            return _wrap([
+                "Of course, no rush. Your appointment stays as "
+                "it is for now; just write to us when you know."],
+                dict(state, stage="done", change_appointment=None,
+                     change_period=None, booking_slots=[]))
+        return _wrap([
+            "Claro, sin prisa. Tu cita sigue como estaba por "
+            "ahora; cuando lo sepas nos escribes y lo vemos."],
+            dict(state, stage="done", change_appointment=None,
+                 change_period=None, booking_slots=[]))
+    if period_new and not time_str:
+        # A named period redefines the move. With a part already
+        # known (this message or earlier) offer real slots inside
+        # it at once; without one, acknowledge the period and ask
+        # the part ONCE - never re-ask it as if she had said
+        # nothing, and never offer outside the period.
+        part = None if depends else (part_msg
+                                     or state.get("part"))
+        state = dict(state, change_appointment=appt, part=part,
+                     change_period={
+                         "start": period_new["start"].isoformat(),
+                         "end": (period_new["end"].isoformat()
+                                 if period_new.get("end")
+                                 else None),
+                         "label": period_new.get("label")})
+        if part or depends:
+            return _offer_change_period_slots(
+                state, sender, text, appt, period_new, part)
+        _authorize_confirmation(state, appt.get("id"),
+                                appt.get("date"), appt.get("time"),
+                                kind="existing", sender=sender)
+        label = period_new.get("label") or ""
+        if _lang_en(state):
+            return _wrap([
+                "Of course, %s. Would mornings or afternoons "
+                "suit you better?" % label],
+                dict(state, stage="change_part"))
+        return _wrap([
+            "Claro, %s. ¿Prefieres por las mañanas o por las "
+            "tardes?" % label],
+            dict(state, stage="change_part"))
+    if in_change and stored_period and not time_str and \
+            (part_msg or depends):
+        part = None if depends else part_msg
+        return _offer_change_period_slots(
+            dict(state, part=part), sender, text, appt,
+            stored_period, part)
     if in_change and offered:
         # Bare number matching an offered hour closes that slot.
         bare = re.fullmatch(r"(\d{1,2})(?:\s*(?:hs|h))?", norm.strip())
@@ -8701,6 +8943,9 @@ def _change_cancel_reply(norm, state, text, sender):
             return _offer_change_slots(
                 state, sender, text, appt,
                 date.fromisoformat(appt["date"]), part)
+        if _lang_en(state):
+            return _wrap([
+                "Which of those slots suits you best?"], state)
         return _wrap([
             "¿Cuál de esos huecos te viene mejor?"], state)
     if day is not None and time_str:
@@ -8712,17 +8957,44 @@ def _change_cancel_reply(norm, state, text, sender):
                              date.fromisoformat(appt["date"]), time_str)
     part = _part_of_day(norm)
     if day is not None:
-        return _offer_change_slots(state, sender, text, appt, day, part)
+        # An explicit day is the newest condition: it replaces
+        # any period stored earlier.
+        return _offer_change_slots(
+            dict(state, change_period=None), sender, text, appt,
+            day, part or state.get("part"))
     if part:
         return _offer_change_slots(
             state, sender, text, appt,
             date.fromisoformat(appt["date"]), part)
     if stage == "change_part":
+        # She has not answered the part yet. If a period is
+        # stored, acknowledge it instead of repeating the bare
+        # question as if the period had never been said.
+        if stored_period:
+            label = stored_period.get("label") or ""
+            if _lang_en(state):
+                return _wrap([
+                    "Of course, %s. Would mornings or afternoons "
+                    "suit you better?" % label], state)
+            return _wrap([
+                "Claro, %s. ¿Prefieres por las mañanas o por las "
+                "tardes?" % label], state)
+        if _lang_en(state):
+            return _wrap([
+                "Would mornings or afternoons suit you better?"],
+                state)
         return _wrap([
             "¿Prefieres por las mañanas o por las tardes?"], state)
     _authorize_confirmation(state, appt.get("id"),
                             appt.get("date"), appt.get("time"),
                             kind="existing", sender=sender)
+    if _lang_en(state):
+        return _wrap([
+            "Of course, I can move it. Your appointment is on "
+            "%s. Would mornings or afternoons suit you better?"
+            % _appt_when_es(appt)],
+            dict(state, stage="change_part",
+                 change_appointment=appt))
     return _wrap([
         "Claro, te la muevo. Tu cita es el %s. ¿Prefieres por las "
         "mañanas o por las tardes?" % _appt_when_es(appt)],
@@ -8801,9 +9073,14 @@ def generate_replies(text, state=None, sender=None):
                         takeover_until=_takeover_until_iso())
     if reminder_action:
         # Mover / No podrá asistir: autonomous (23 Dec 2026).
+        # Answering our reminder template: the conversation is
+        # already open, so no greeting/re-introduction (Vanessa,
+        # 28 Dec 2026: "Un gusto, soy Alba..." to a known patient
+        # replying to her own reminder).
         change = _change_cancel_reply(
             "quiero mover la cita" if reminder_action == "MOVER CITA"
-            else "quiero cancelar la cita", state, text, sender)
+            else "quiero cancelar la cita",
+            dict(state, greeted=True), text, sender)
         if change:
             return change
     # The whole open conversation is the context (Agustin,
@@ -9637,6 +9914,8 @@ def _claude_system_prompt(state, text):
         "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real del 27 dic: ese miércoles Docfav solo devolvía tarde, libres 17:30 y 18:15, y ella eligió mañana; no es una regla fija de los miércoles), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y ofrece alternativas reales chequeadas: huecos del mismo día en la otra franja y/o próximos días en su franja, con fecha y hora, preguntando cuál le viene mejor. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco en el periodo, dilo claramente y ofrece la primera opción real posterior dejándolo claro. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
+        "- MOVER UNA CITA A UN PERIODO (Agustin, 28 de diciembre de 2026, caso Vanessa: respondió «Movercita.» al recordatorio, Alba se re-presentó, ella dijo «puede ser para enero por favor», Alba repreguntó mañanas/tardes sin reconocer enero y al decir «Tardes» le ofreció el 29 de diciembre; se SUMA a todo lo anterior): responder a un recordatorio es conversación abierta, nunca re-presentarse. Si al mover nombra un periodo («para enero», «en febrero», «el mes que viene», «después de Reyes»), ese periodo manda y se recuerda entre mensajes: reconoce el periodo y, si ya sabes mañana/tarde, ofrece directamente dos o tres huecos reales de Docfav dentro de ese periodo y esa franja, con fecha y hora y la duración de su cita; si no sabes la franja, pregúntala una vez reconociendo el periodo («Claro, en enero. ¿Prefieres por las mañanas o por las tardes?»). Nunca ofrezcas un hueco fuera del periodo pedido como si estuviera dentro; si no hay hueco en el periodo/franja, dilo y ofrece la primera opción real posterior dejándolo claro. La cita actual se nombra una vez al empezar el cambio, no en cada mensaje. Si posterga el cambio, cierre breve sin huecos y su cita sigue como estaba.\n"
+
         "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si en esa franja no hay hueco explícalo y ofrece una alternativa real aclarando que es de otra franja o posterior. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
         "- FLUJO DE PAGOS (Agustin, 26 de diciembre de 2026; se SUMA a todo lo anterior): si pregunta precio y formas de pago, explica el precio total del tratamiento en contexto, la seña de 30 € que se descuenta del tratamiento (se devuelve si acude y no se realiza nada) y que se puede pagar con tarjeta o por Bizum. NUNCA envíes el enlace de Stripe en ese momento ni lo pegues en una respuesta de precio/pago: el enlace se envía solo cuando la paciente ya eligió cita y se formaliza la reserva (confirmación tras crear y verificar la cita en Docfav), una sola vez por cita; solo se reenvía si lo pide explícitamente otra vez. Enviar el enlace no significa que la seña esté pagada: queda pendiente hasta verificación fiable de Stripe, nunca des por pagada una seña por haber enviado el enlace ni por un comprobante sin verificar. Bizum sigue como hasta ahora. Precios y condiciones comerciales no cambian.\n"
         "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación.\n"
@@ -10046,9 +10325,14 @@ def generate_replies_claude(text, state=None, sender=None):
                         takeover_until=_takeover_until_iso()), \
             "script-escalation"
     if reminder_action:
+        # Answering our reminder template: the conversation is
+        # already open, so no greeting/re-introduction (Vanessa,
+        # 28 Dec 2026: "Un gusto, soy Alba..." to a known patient
+        # replying to her own reminder).
         change = _change_cancel_reply(
             "quiero mover la cita" if reminder_action == "MOVER CITA"
-            else "quiero cancelar la cita", state, text, sender)
+            else "quiero cancelar la cita",
+            dict(state, greeted=True), text, sender)
         if change:
             return change + ("script-booking",)
     # Safety replies never depend on the model: same order as the

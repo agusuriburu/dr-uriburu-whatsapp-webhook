@@ -534,7 +534,7 @@ SERVICES = [
     },
     {
         "name": "Rinomodelación",
-        "keywords": ["rinomodelacion", "nariz sin cirugia", "rinoplastia sin cirugia", "caballete", "giba"],
+        "keywords": ["rinomodelacion", "nariz sin cirugia", "rinoplastia sin cirugia", "caballete", "giba", "nose filler", "non surgical nose", "liquid rhinoplasty"],
         "ask": (
             "¿Qué es lo que te gustaría mejorar de tu nariz, el "
             "caballete, la punta o la simetría?"
@@ -557,7 +557,7 @@ SERVICES = [
     },
     {
         "name": "Ojeras",
-        "keywords": ["ojeras", "relleno de ojeras", "ojera hundida", "surco lagrimal", "valle de lagrimas"],
+        "keywords": ["ojeras", "relleno de ojeras", "ojera hundida", "surco lagrimal", "valle de lagrimas", "under eyes", "under eye", "dark circles", "tear trough"],
         "ask": "¿La tuya es más hundida, oscura o con bolsa?",
         "info": (
             "El relleno de ojeras con ácido hialurónico está indicado "
@@ -574,7 +574,7 @@ SERVICES = [
     },
     {
         "name": "Pómulos, mentón y mandíbula",
-        "keywords": ["pomulos", "menton", "mandibula", "arco mandibular", "jawline", "barbilla", "mejillas", "malar"],
+        "keywords": ["pomulos", "menton", "mandibula", "arco mandibular", "jawline", "barbilla", "mejillas", "malar", "cheeks", "cheekbones", "chin", "jaw"],
         "ask": "¿Qué zona te gustaría mejorar, los pómulos, el mentón o la mandíbula?",
         "info": (
             "Con ácido hialurónico se pueden realzar pómulos, mentón o "
@@ -624,7 +624,7 @@ SERVICES = [
     },
     {
         "name": "Armonización facial",
-        "keywords": ["armonizacion facial", "full face", "rejuvenecimiento completo", "tratamiento integral"],
+        "keywords": ["armonizacion facial", "full face", "rejuvenecimiento completo", "tratamiento integral", "facial harmonization", "facial balancing"],
         "ask": "¿Qué es lo que más te gustaría cambiar en tu rostro?",
         "info": (
             "La armonización facial es un conjunto de tratamientos en el "
@@ -2645,9 +2645,21 @@ def _form_context_reply(norm, state, text):
         return None
     clauses = []
     if topics:
-        names = [_topic_display(t, english) for t in topics]
-        joined = (" and ".join(names) if english
-                  else " y ".join(names))
+        # Anabella, 28 Dec 2026: form zone "Pomulos y mandibula"
+        # was echoed as the service name "pomulos, menton y
+        # mandibula" - a zone she never named. Echo the form's
+        # own zone wording when present; topic names only as
+        # fallback.
+        zone_text = str(facts.get("zone_text")
+                        or form.get("zone_text") or "").strip()
+        if zone_text and not english:
+            joined = zone_text[:1].lower() + zone_text[1:]
+        elif zone_text and english:
+            joined = zone_text[:1].lower() + zone_text[1:]
+        else:
+            names = [_topic_display(t, english) for t in topics]
+            joined = (" and ".join(names) if english
+                      else " y ".join(names))
         clauses.append(("you are interested in " + joined)
                        if english else ("te interesa " + joined))
     if state.get("is_patient") or state.get("last_service"):
@@ -2707,10 +2719,72 @@ def _form_context_reply(norm, state, text):
             state["context_questions_asked"] = int(
                 state.get("context_questions_asked") or 0) + 1
     else:
-        replies.append("Perfect, that gives me a clear idea."
-                       if english else
-                       "Perfecto, con eso ya me hago una idea.")
+        # Anabella, 28 Dec 2026: zone + first time + "lo antes
+        # posible" known, yet the reply dead-ended at "Perfecto,
+        # con eso ya me hago una idea" - no information (what
+        # she asked for) and no advance. Family: every form
+        # topic that is not Labios/Botox, and Labios with the
+        # result already given. Give the brief approved
+        # explanation (no price) and ONE orientation question:
+        # mornings/afternoons when a timeframe is already known,
+        # when she planned it otherwise. Existing patient with
+        # a cita: information only, never another booking push.
+        info = None
+        for svc in SERVICES:
+            if topics and svc["name"] == topics[0]:
+                info = svc.get("info")
+                break
+        if topics == ["labios"]:
+            info = ("El tratamiento de labios se realiza con "
+                    "acido hialuronico y el resultado se ve al "
+                    "momento, buscando que quede natural."
+                    if not english else
+                    "Lip treatment uses hyaluronic acid and the "
+                    "result is visible right away, keeping it "
+                    "natural.")
+        if english and topics and topics != ["labios"]:
+            info = {
+                "Pómulos, mentón y mandíbula":
+                    "With hyaluronic acid that area can be "
+                    "enhanced to improve facial proportions, "
+                    "structure and definition, with a result "
+                    "visible right away.",
+                "Ojeras":
+                    "Under-eye filler with hyaluronic acid "
+                    "restores lost volume and gives a more "
+                    "rested look when the area is hollow.",
+                "Rinomodelación":
+                    "Non-surgical nose treatment with hyaluronic "
+                    "acid improves the shape and harmony of the "
+                    "nose with a natural, balanced result.",
+                "Armonización facial":
+                    "Facial harmonization assesses different "
+                    "areas of the face according to each "
+                    "person's anatomy; it is fully "
+                    "individualized and the plan and budget are "
+                    "defined at the assessment.",
+            }.get(topics[0], info)
+        if info and not english:
+            info = (info.replace("acido hialuronico",
+                                 "ácido hialurónico"))
+        if info:
+            replies.append(info)
         state["stage"] = "informed"
+        if not (state.get("next_appointment")
+                or state.get("next_date")):
+            if timeframe:
+                replies.append(
+                    "Would mornings or afternoons suit you "
+                    "better for the appointment?" if english else
+                    "¿Prefieres por las mañanas o por las "
+                    "tardes para la cita?")
+            else:
+                replies.append(
+                    "When were you planning to have the "
+                    "treatment done?" if english else
+                    "¿Cuándo tenías planeado realizarte el "
+                    "tratamiento?")
+            state["booking_orientation_asked"] = True
     return replies, state
 
 
@@ -10179,9 +10253,19 @@ def _validate_replies(texts, text, state, sender=None):
                         for h, m in _offer_times):
                 _blocked_confirmation = True
                 continue
-            if info_intent and ("manana" in pn and "tarde" in pn or
-                                "busco un hueco" in pn or
-                                "que dia te viene" in pn):
+            # Form lead with zone + timeframe already given is
+            # not pure information: the deterministic orientation
+            # question (Anabella, 28 Dec 2026) survives; pure
+            # information still never gets mornings/afternoons.
+            _form_orientation = bool(
+                state.get("booking_orientation_asked")
+                and state.get("form_context")
+                and _facts_v.get("timeframe")
+                and _is_orientation_question(pn))
+            if info_intent and not _form_orientation and (
+                    "manana" in pn and "tarde" in pn or
+                    "busco un hueco" in pn or
+                    "que dia te viene" in pn):
                 continue
             # Posterga/compara precios (21 dic 2026): nunca franja,
             # huecos ni seña no pedida.
@@ -11585,10 +11669,41 @@ def _extract_human_takeovers(data):
                 recipient = (status.get("recipient_id") or "").lstrip("+")
                 if not recipient or not wamid:
                     continue
+                # Template-initiated sends (reminder/confirmation
+                # templates, incl. ones sent manually via the API
+                # helper) carry a marketing/utility/authentication
+                # pricing category; a manual free-form app reply is
+                # service. A template status is never Agustin
+                # replying manually (cristian medina, 27 Dec 2026:
+                # his manual-API 48h reminder "read" status set a
+                # false takeover and his Confirmo was skipped).
+                # Restored 28 Dec 2026: the fewer-questions upload
+                # (0b14b9a) was built on a pre-17738cc base and
+                # silently dropped this and the register below.
+                category = ((status.get("pricing") or {})
+                            .get("category") or "")
+                if category in ("marketing", "utility",
+                                "authentication"):
+                    continue
                 with _lock:
                     is_bot = wamid in _bot_sent_ids
                 if not is_bot:
                     yield recipient
+
+
+def _register_reminder_reply_silently(sender, text):
+    """Reminder quick-reply received while the bot cannot answer
+    (human takeover or BOT_PAUSED): never lose it. Confirmo
+    registers the confirmation silently (notify=False); Mover /
+    No podra asistir queue a notify event for Agustin without
+    acting autonomously or replying while he handles the chat.
+    Returns the action or None."""
+    action = _reminder_reply_action(_norm(text))
+    if not action or not sender:
+        return None
+    _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
+                   + action + ": " + text)
+    return action
 
 
 def _load_external_sent_ids():
@@ -11610,7 +11725,10 @@ def _load_external_sent_ids():
             data = json.load(f)
     except (OSError, ValueError):
         return
-    ids = data.get("ids") if isinstance(data, dict) else None
+    # The file ships as a plain JSON list of ids (older copies
+    # used {"ids": [...]}); accept both, otherwise the seed
+    # silently never loads.
+    ids = data.get("ids") if isinstance(data, dict) else data
     if not isinstance(ids, list):
         return
     with _lock:
@@ -11760,6 +11878,8 @@ def _flush_batch_locked(sender):
     # waiting (he replied manually in the window), do NOT send: the
     # conversation is his for 24h.
     if _is_human_takeover(sender):
+        for _t in batch["texts"]:
+            _register_reminder_reply_silently(sender, _t)
         entry = batch["entry"]
         reply = {
             "to": sender,
@@ -11986,6 +12106,7 @@ def _process_delivery(entry):
                     _seen_message_ids.add(msg_id)
             state = _get_state(sender)
             state["last_activity"] = now.isoformat()
+            _register_reminder_reply_silently(sender, text)
             # Paused messages still join the transcript, so nothing
             # the patient said is lost while the bot is paused.
             _history_append(state, "patient", text)
@@ -12023,7 +12144,10 @@ def _process_delivery(entry):
         if _is_human_takeover(sender):
             # Agustin is handling this conversation: no reply, but
             # the patient's message still joins the transcript, so
-            # the context survives for when the bot resumes.
+            # the context survives for when the bot resumes. A
+            # reminder Confirmo/Mover/No podra is still registered
+            # (silently / notify) so it is never lost.
+            _register_reminder_reply_silently(sender, text)
             state = _get_state(sender)
             _history_append(state, "patient", text)
             _set_state(sender, state)

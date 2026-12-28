@@ -3412,4 +3412,125 @@ check("EN orienta a cita tras tope contexto",
       and "When were you planning" in _join(_out))
 
 
+# Anabella +34653432426, 28 dic 2026: formulario zona "Pomulos y
+# mandibula", primera vez, lo antes posible. Alba eco el nombre
+# del servicio ("pomulos, menton y mandibula", zona no pedida) y
+# cerro sin informacion ni avance ("Perfecto, con eso ya me hago
+# una idea"). Familia: todo tema de formulario que no sea
+# Labios/Botox, y Labios con resultado ya dado.
+_FORM_ANABELLA = (
+    "¡Hola! He completado el formulario y me gustaría recibir "
+    "más información sobre vuestro negocio.\n\n"
+    "Phone number: +34653432426\nFull name: Anabella\n"
+    "Estamos en Barcelona ¿Vives cerca o puedes acercarte sin "
+    "problemas a nuestro centro?: Sí, estoy cerca\n"
+    "¿Te has realizado algún tratamiento de medicina estética "
+    "anteriormente?: No, jamás\n"
+    "¿Cuándo te gustaría hacerte el tratamiento?: "
+    "Lo antes posible\n"
+    "¿Que zona te gustaría tratar mas específicamente?: "
+    "Pómulos y mandíbula")
+_r, _st = bot.generate_replies(_FORM_ANABELLA, {},
+                               sender="34653432426")
+_r = bot._validate_replies(_r, _FORM_ANABELLA, _st,
+                           sender="34653432426")
+check("formulario Anabella zona propia sin menton inventado",
+      "te interesa pómulos y mandíbula" in _join(_r)
+      and "pómulos, mentón y mandíbula" not in _join(_r))
+check("formulario Anabella informacion y orienta, sin callejon",
+      "ya me hago una idea" not in _join(_r)
+      and "ácido hialurónico" in _join(_r)
+      and "mañanas o por las tardes" in _join(_r)
+      and "290" not in _join(_r)
+      and sum(x.count("?") for x in _r if "soy Alba" not in x) == 1)
+for _zone in ("Ojeras", "Rinomodelación", "Armonización facial"):
+    _f = _FORM_ANABELLA.replace("Pómulos y mandíbula", _zone)
+    _r, _st = bot.generate_replies(_f, {}, sender="34600000002")
+    _r = bot._validate_replies(_r, _f, _st, sender="34600000002")
+    check("formulario " + _zone + " informa y orienta",
+          "ya me hago una idea" not in _join(_r)
+          and "mañanas o por las tardes" in _join(_r)
+          and sum(x.count("?") for x in _r
+                  if "soy Alba" not in x) == 1)
+# Labios con resultado ya dado: tampoco callejon.
+_f = (_FORM_ANABELLA.replace("Pómulos y mandíbula", "Labios")
+      + "\nResultado que buscas: volumen natural")
+_r, _st = bot.generate_replies(_f, {}, sender="34600000002")
+_r = bot._validate_replies(_r, _f, _st, sender="34600000002")
+check("formulario labios resultado dado informa y orienta",
+      "ya me hago una idea" not in _join(_r)
+      and "hidratación, altura o volumen" not in _join(_r)
+      and "mañanas o por las tardes" in _join(_r))
+# Sin plazo: orienta con cuando, no repregunta zona/previo.
+_f = _FORM_ANABELLA.replace(
+    "¿Cuándo te gustaría hacerte el tratamiento?: "
+    "Lo antes posible\n", "")
+_r, _st = bot.generate_replies(_f, {}, sender="34600000002")
+_r = bot._validate_replies(_r, _f, _st, sender="34600000002")
+check("formulario sin plazo orienta cuando planeado",
+      "Cuándo tenías planeado" in _join(_r)
+      and "primera vez" in _join(_r))
+# Informacion pura sin formulario: sigue sin mananas/tardes.
+_out = bot._validate_replies(
+    ["¿Prefieres por las mañanas o por las tardes?"],
+    "quiero información de labios",
+    {"greeted": True, "history": ["x"]})
+check("informacion pura sin empuje mananas tardes",
+      "mañanas" not in _join(_out))
+# EN form, non-labios topic: info + orientation in English.
+_FORM_EN2 = (
+    "Hi! I have completed the form and I would like more "
+    "information.\nFull name: Jo\n"
+    "Have you had any previous aesthetic treatment?: Never\n"
+    "When would you like to do the treatment?: As soon as "
+    "possible\nWhich area would you like to treat?: Cheeks")
+_r, _st = bot.generate_replies(_FORM_EN2, {}, sender="34600000003")
+_r = bot._validate_replies(_r, _FORM_EN2, _st, sender="34600000003")
+check("form EN cheeks informa y orienta en ingles",
+      "clear idea" not in _join(_r)
+      and "mornings or afternoons" in _join(_r).lower())
+
+# Restaurado 28 dic 2026: 0b14b9a (menos preguntas) se subio
+# desde una base anterior a 17738cc y perdio el arreglo de
+# cristian medina. Status de plantilla no es takeover; botones
+# de recordatorio bajo takeover/pausa se registran, nunca se
+# pierden; external-sent-ids lista se carga.
+def _status_delivery(category, wamid="wamid.tpl1",
+                     recipient="34667657979"):
+    st = {"id": wamid, "status": "read", "recipient_id": recipient}
+    if category:
+        st["pricing"] = {"billable": True, "pricing_model": "PMP",
+                         "category": category, "type": "regular"}
+    return {"entry": [{"changes": [{"field": "messages", "value": {
+        "contacts": [{"wa_id": recipient}],
+        "statuses": [st]}}]}]}
+for _cat in ("marketing", "utility", "authentication"):
+    check("status plantilla " + _cat + " no es takeover",
+          list(bot._extract_human_takeovers(
+              _status_delivery(_cat))) == [])
+check("status service sigue siendo takeover manual",
+      list(bot._extract_human_takeovers(
+          _status_delivery("service", "wamid.manual1")))
+      == ["34667657979"])
+check("external-sent-ids lista cargada",
+      len(bot._bot_sent_ids) >= 118)
+_n = len(bot._pending_approvals)
+check("Confirmo bajo takeover registra silencio",
+      bot._register_reminder_reply_silently(
+          "34667657980", "Confirmo!") == "CONFIRMO"
+      and len(bot._pending_approvals) == _n + 1
+      and bot._pending_approvals[-1]["event_type"]
+      == "confirmo_cita"
+      and bot._pending_approvals[-1]["notify"] is False)
+check("Mover bajo takeover avisa sin actuar",
+      bot._register_reminder_reply_silently(
+          "34667657981", "Movercita.") == "MOVER CITA"
+      and bot._pending_approvals[-1]["notify"] is True)
+check("No podra bajo takeover avisa sin actuar",
+      bot._register_reminder_reply_silently(
+          "34667657982", "No podre asistir")
+      == "NO PODRA ASISTIR / CANCELAR"
+      and bot._pending_approvals[-1]["notify"] is True)
+
+
 sys.exit(1 if fails else 0)

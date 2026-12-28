@@ -4409,4 +4409,79 @@ bot._docfav_day_slots = _mock_slots_v
 
 bot._madrid_now = _orig_now_v
 
+# Caroline Monserrat Genoveba, 28 Dec 2026 20:22 Madrid: Meta
+# delivered her Labios form lead twice with the SAME wamid, first
+# as "unsupported" and 0.6 s later as text. The non-text pass
+# marked the id as seen, so the text pass discarded the form as
+# a duplicate and Alba never replied. Family: a non-text sighting
+# never suppresses the text version; a text sighting suppresses
+# a later non-text copy; true duplicates still dedupe.
+import os as _os_dup
+_saved_paused_dup = _os_dup.environ.get("BOT_PAUSED")
+_os_dup.environ["BOT_PAUSED"] = "0"
+_saved_pending_dup = list(bot._pending_approvals)
+_saved_pending_file_dup = bot.PENDING_FILE
+bot._pending_approvals[:] = []
+bot.PENDING_FILE = "/tmp/test-pending-unsupported-dedupe.jsonl"
+def _unsupported_delivery(num, msg_id):
+    return {"entry": [{"changes": [{"field": "messages", "value": {
+        "contacts": [{"wa_id": num, "profile": {"name": "Test"}}],
+        "messages": [{"from": num, "id": msg_id,
+                      "type": "unsupported",
+                      "unsupported": {"type": "unknown"}}]}}]}]}
+_form_txt = ("¡Hola! He completado el formulario y me gustaría "
+             "recibir más información sobre vuestro negocio.\n\n"
+             "Full name: Test Form\n"
+             "¿Que zona te gustaría tratar mas específicamente?: "
+             "Labios")
+bot._process_delivery({"delivery": _unsupported_delivery(
+    "34655555570", "wamid.form-dup-1")})
+bot._process_delivery({"delivery": _delivery(
+    "34655555570", _form_txt, "wamid.form-dup-1")})
+check("unsupported previo no suprime texto formulario mismo id",
+      (bot._pending_batches.get("34655555570") or {}).get("texts")
+      == [_form_txt])
+bot._process_delivery({"delivery": _delivery(
+    "34655555570", _form_txt, "wamid.form-dup-1")})
+check("texto duplicado mismo id no se reprocesa",
+      (bot._pending_batches.get("34655555570") or {}).get("texts")
+      == [_form_txt])
+_n_dup = len(bot._pending_approvals)
+bot._process_delivery({"delivery": _delivery(
+    "34655555571", "Hola, quiero información de labios",
+    "wamid.form-dup-2")})
+_entry_dup = {"delivery": _unsupported_delivery(
+    "34655555571", "wamid.form-dup-2")}
+bot._process_delivery(_entry_dup)
+check("unsupported tras texto mismo id no deriva no-texto",
+      len(bot._pending_approvals) == _n_dup
+      and not _entry_dup.get("replies"))
+_mixed = _delivery("34655555572", _form_txt, "wamid.form-dup-3")
+_mixed["entry"][0]["changes"][0]["value"]["messages"].insert(
+    0, {"from": "34655555572", "id": "wamid.form-dup-3",
+        "type": "unsupported", "unsupported": {"type": "unknown"}})
+bot._process_delivery({"delivery": _mixed})
+check("unsupported y texto mismo id en una entrega: responde texto",
+      (bot._pending_batches.get("34655555572") or {}).get("texts")
+      == [_form_txt]
+      and len(bot._pending_approvals) == _n_dup)
+_n_dup = len(bot._pending_approvals)
+bot._process_delivery({"delivery": _unsupported_delivery(
+    "34655555573", "wamid.form-dup-4")})
+bot._process_delivery({"delivery": _unsupported_delivery(
+    "34655555573", "wamid.form-dup-4")})
+check("unsupported solo duplicado deriva una sola vez",
+      len(bot._pending_approvals) == _n_dup + 1)
+for _num_dup in ("34655555570", "34655555571", "34655555572"):
+    _b_dup = bot._pending_batches.pop(_num_dup, None)
+    if _b_dup and _b_dup.get("timer"):
+        _b_dup["timer"].cancel()
+bot._save_pending_batches()
+bot._pending_approvals[:] = _saved_pending_dup
+bot.PENDING_FILE = _saved_pending_file_dup
+if _saved_paused_dup is None:
+    _os_dup.environ.pop("BOT_PAUSED", None)
+else:
+    _os_dup.environ["BOT_PAUSED"] = _saved_paused_dup
+
 sys.exit(1 if fails else 0)

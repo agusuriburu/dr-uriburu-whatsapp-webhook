@@ -11750,6 +11750,17 @@ _lock = threading.Lock()
 _deliveries = []
 _next_id = 1
 _seen_message_ids = set()
+# Non-text deliveries get their OWN seen set. Meta can deliver the
+# same wamid first as "unsupported" and then again as the real
+# text (Caroline Monserrat Genoveba, 28 Dec 2026 20:22 Madrid:
+# form lead for Labios arrived as unsupported + text with the
+# same id, 0.6 s apart). When the non-text pass marked the id in
+# _seen_message_ids, the text pass discarded the form as a
+# duplicate and Alba never replied. A non-text sighting must
+# never suppress the text version of the same message; only a
+# text sighting dedupes text, and a text sighting also suppresses
+# a later non-text copy of the same id.
+_seen_non_text_message_ids = set()
 # Conversation state is now the single source of truth for
 # last-activity and human takeover (see the state machine in the
 # engine above): _states[sender]["last_activity"] and
@@ -13134,14 +13145,22 @@ def _process_delivery(entry):
                         _st["profile_name"] = _profile
                         _set_state(_wa_id, _st)
                     _remember_patient_name(_wa_id, _st)
+    _text_ids_in_delivery = {
+        _mid for _s, _mid, _t in _extract_text_messages(data) if _mid}
     for sender, msg_id, mtype in _extract_non_text_messages(data):
         if mtype == "reaction":
             continue
         with _lock:
-            if msg_id and msg_id in _seen_message_ids:
+            if msg_id and (msg_id in _seen_message_ids
+                           or msg_id in _seen_non_text_message_ids):
                 continue
             if msg_id:
-                _seen_message_ids.add(msg_id)
+                _seen_non_text_message_ids.add(msg_id)
+        if msg_id and msg_id in _text_ids_in_delivery:
+            # Same delivery also carries the text version of this
+            # message: the text pass below handles it, so no
+            # no-text derivation for the unsupported copy.
+            continue
         if mtype == "image":
             # Fotos (Agustin, 23 Dec 2026): valued in context only
             # (what the patient sent/wrote, never a diagnosis or a

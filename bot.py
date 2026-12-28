@@ -574,7 +574,7 @@ SERVICES = [
     },
     {
         "name": "Pómulos, mentón y mandíbula",
-        "keywords": ["pomulos", "menton", "mandibula", "arco mandibular", "jawline", "barbilla", "mejillas", "malar", "cheeks", "cheekbones", "chin", "jaw"],
+        "keywords": ["pomulos", "menton", "mandibula", "arco mandibular", "ovalo facial", "jawline", "barbilla", "mejillas", "malar", "cheeks", "cheekbones", "chin", "jaw"],
         "ask": "¿Qué zona te gustaría mejorar, los pómulos, el mentón o la mandíbula?",
         "info": (
             "Con ácido hialurónico se pueden realzar pómulos, mentón o "
@@ -874,11 +874,16 @@ def _old_product_clinical_reply(norm, state, sender, text):
     answer as a normal Labios treatment, never diagnose, never
     promise to remove or replace the product, no price or cita."""
     import re as _re
+    # Lumps anywhere she names them (labios, pomulos, mandibula):
+    # clinical case, never a normal price/booking reply.
     lump = _contains_any(norm, (
         "bolas en el labio", "bolas en los labios", "bola en el labio",
         "bolitas en el labio", "nodulos", "nodulo", "bultos en el labio",
         "bulto en el labio", "grumos en el labio", "lumps in my lip",
-        "lumps in my lips", "nodules", "bumps in my lip"))
+        "lumps in my lips", "nodules", "bumps in my lip",
+        "tengo bolas", "tengo bolitas", "se me hicieron bolas",
+        "bolas en los pomulos", "bolas en la mandibula",
+        "bultos", "grumos", "lumps", "bumps"))
     removal = _contains_any(norm, (
         "quitar el producto", "quitais el producto", "quitan el producto",
         "quitarme el producto", "retirar el producto",
@@ -894,6 +899,7 @@ def _old_product_clinical_reply(norm, state, sender, text):
     unknown_old = (
         _contains_any(norm, (
             "no se que me pusieron", "no se lo que me pusieron",
+            "no se que producto", "no se que era",
             "no recuerdo que me pusieron", "producto antiguo",
             "relleno antiguo", "old filler", "old product",
             "do not know what was injected",
@@ -903,6 +909,11 @@ def _old_product_clinical_reply(norm, state, sender, text):
             norm))
         or bool(_re.search(
             r"hace (como )?\d+ anos.{0,40}(labio|producto|relleno|puse|pusieron)",
+            norm))
+        or bool(_re.search(
+            r"(producto|relleno).{0,40}hace anos", norm))
+        or bool(_re.search(
+            r"hace anos.{0,40}(producto|relleno|puse|pusieron)",
             norm)))
     if not (lump or removal or permanent or unknown_old):
         return None
@@ -2595,6 +2606,146 @@ def _topic_display(topic, english=False):
     return names.get(topic, str(topic).lower())
 
 
+# --- Pomulos/mandibula generic reply (Agustin, 28 Dec 2026) -------
+# Manual reply in the Anabella case, saved as the form to use:
+# brief objective (projection and definition, respecting the
+# anatomy, avoiding a puffy face), then - only when price is in
+# play under the standing price rules - value by number of
+# vials, hard to decide without seeing her because not everyone
+# uses the same amount, subtle reference 2-3 vials at most for
+# both zones, 290 EUR per vial. Zones are only ever the ones
+# the patient named: menton/chin is never added unasked (the
+# Anabella error). The typo in his capture ("son verte") is
+# never replicated: "sin verte".
+_FACIAL_ZONE_KEYS = (
+    ("pomulos", ("pomulos", "pomulo", "mejillas", "malar",
+                 "cheekbones", "cheekbone", "cheeks", "cheek")),
+    ("mandibula", ("mandibula", "arco mandibular", "jawline",
+                   "jaw", "ovalo facial", "ovalo")),
+    ("menton", ("menton", "barbilla", "chin")),
+)
+_FACIAL_SERVICE = "P\u00f3mulos, ment\u00f3n y mand\u00edbula"
+
+
+def _facial_zones_in(norm_text):
+    """Facial zones the patient actually named, in fixed order."""
+    zones = []
+    for key, words in _FACIAL_ZONE_KEYS:
+        if _contains_any(norm_text or "", words):
+            zones.append(key)
+    return zones
+
+
+def _facial_zones_from_state(norm, state):
+    facts = (state or {}).get("known_facts") or {}
+    zones = _facial_zones_in(norm)
+    for extra in (facts.get("zone_text"), (state or {}).get("zone_text")):
+        for key in _facial_zones_in(_norm(str(extra or ""))):
+            if key not in zones:
+                zones.append(key)
+    order = [k for k, _w in _FACIAL_ZONE_KEYS]
+    return sorted(zones, key=order.index)
+
+
+def _facial_result_kind(norm, state):
+    facts = (state or {}).get("known_facts") or {}
+    blob = (norm or "") + " " + _norm(str(
+        facts.get("result_text") or facts.get("result") or ""))
+    if _contains_any(blob, ("definido", "definida", "marcado",
+                            "marcada", "defined", "sharp",
+                            "snatched")):
+        return "defined"
+    if _contains_any(blob, ("sutil", "natural", "suave",
+                            "subtle", "soft")):
+        return "subtle"
+    return None
+
+
+def _pomulos_mandibula_info(zones, english=False):
+    """Agustin's objective explanation, scoped to named zones."""
+    if english:
+        names = {"pomulos": "cheekbones", "mandibula": "jawline",
+                 "menton": "chin"}
+        if len(zones) >= 2:
+            return ("In both treatments the aim is to increase "
+                    "projection and definition, always respecting "
+                    "your anatomy and avoiding a puffy-looking "
+                    "face.")
+        if zones:
+            return ("For the %s, the aim is to increase "
+                    "projection and definition, always respecting "
+                    "your anatomy and avoiding a puffy-looking "
+                    "face." % names[zones[0]])
+        return ("The aim is to increase projection and "
+                "definition, always respecting your anatomy and "
+                "avoiding a puffy-looking face.")
+    names = {"pomulos": "p\u00f3mulos", "mandibula": "mand\u00edbula",
+             "menton": "ment\u00f3n"}
+    if len(zones) >= 2:
+        return ("En ambos tratamientos se busca aumentar su "
+                "proyecci\u00f3n y definici\u00f3n, siempre respetando "
+                "la anatom\u00eda y evitando un rostro hinchado.")
+    if zones:
+        article = "los" if zones[0] == "pomulos" else "la"
+        if zones[0] == "menton":
+            article = "el"
+        return ("En %s %s se busca aumentar la proyecci\u00f3n y "
+                "la definici\u00f3n, siempre respetando la anatom\u00eda "
+                "y evitando un rostro hinchado."
+                % (article, names[zones[0]]))
+    return ("Se busca aumentar la proyecci\u00f3n y la definici\u00f3n, "
+            "siempre respetando la anatom\u00eda y evitando un "
+            "rostro hinchado.")
+
+
+def _pomulos_mandibula_price(zones, english=False, result=None):
+    """Agustin's vial pricing, as short separate messages.
+
+    Both named zones + subtle/unspecified: his exact reference,
+    2-3 vials at most, 290 EUR each. One zone keeps the standing
+    1-2 vials per zone. A defined result or three zones never
+    gets an invented amount: the quantity is set at the
+    assessment, 290 EUR per vial."""
+    if english:
+        first = ("Here the price depends on the number of vials "
+                 "used. Without seeing you it is very hard to "
+                 "decide, because not everyone needs the same "
+                 "amount.")
+        if result == "defined" or len(zones) >= 3 or not zones:
+            second = ("For a more defined result, the amount is "
+                      "decided at the assessment; each vial is "
+                      "290 euros." if result == "defined" else
+                      "The amount is decided at the assessment; "
+                      "each vial is 290 euros.")
+        elif len(zones) == 2:
+            second = ("For something subtle, 2 to 3 vials at "
+                      "most would be used, each one is 290 euros.")
+        else:
+            second = ("For something subtle, usually 1 or 2 "
+                      "vials are used, each one is 290 euros.")
+        return [first, second]
+    first = ("Aqu\u00ed el valor es por la cantidad de viales a "
+             "utilizar. Ten en cuenta que sin verte es muy "
+             "dif\u00edcil decidir, porque no todos utilizan lo "
+             "mismo.")
+    if result == "defined":
+        second = ("Para un resultado m\u00e1s definido, la cantidad "
+                  "se define en la valoraci\u00f3n; cada vial tiene "
+                  "un valor de 290 \u20ac.")
+    elif len(zones) == 2:
+        second = ("Para algo sutil, se utilizar\u00edan 2 a 3 "
+                  "viales como mucho, cada uno tiene un valor "
+                  "de 290 \u20ac.")
+    elif len(zones) == 1:
+        second = ("Para algo sutil, habitualmente se utilizan "
+                  "1 o 2 viales, cada uno tiene un valor de "
+                  "290 \u20ac.")
+    else:
+        second = ("La cantidad se define en la valoraci\u00f3n; "
+                  "cada vial tiene un valor de 290 \u20ac.")
+    return [first, second]
+
+
 def _form_context_reply(norm, state, text):
     """Deterministic first reply to a form lead: recognise what
     the form already answered, at most ONE next question, brief
@@ -2641,6 +2792,18 @@ def _form_context_reply(norm, state, text):
                  "20 días.")
         state["stage"] = "priced"
         return [ack, price], state
+    if _price_explicit and topics == [_FACIAL_SERVICE]:
+        _zones = _facial_zones_in(_norm(str(
+            facts.get("zone_text") or form.get("zone_text")
+            or "")))
+        ack = ("Thank you for completing the form."
+               if english else
+               "Gracias por completar el formulario.")
+        state["stage"] = "priced"
+        return ([ack, _pomulos_mandibula_info(_zones, english)]
+                + _pomulos_mandibula_price(
+                    _zones, english,
+                    _facial_result_kind(norm, state))), state
     if _price_explicit and len(topics) > 1:
         return None
     clauses = []
@@ -2734,6 +2897,15 @@ def _form_context_reply(norm, state, text):
             if topics and svc["name"] == topics[0]:
                 info = svc.get("info")
                 break
+        if topics == [_FACIAL_SERVICE]:
+            # Agustin's generic reply (28 Dec): objective only,
+            # scoped to the zones she named, no price in the
+            # form first reply (standing form rule); the vial
+            # pricing goes when she asks the price.
+            _zones = _facial_zones_in(_norm(str(
+                facts.get("zone_text") or form.get("zone_text")
+                or "")))
+            info = _pomulos_mandibula_info(_zones, english)
         if topics == ["labios"]:
             info = ("El tratamiento de labios se realiza con "
                     "acido hialuronico y el resultado se ve al "
@@ -2742,7 +2914,7 @@ def _form_context_reply(norm, state, text):
                     "Lip treatment uses hyaluronic acid and the "
                     "result is visible right away, keeping it "
                     "natural.")
-        if english and topics and topics != ["labios"]:
+        if english and topics and topics != ["labios"] and topics != [_FACIAL_SERVICE]:
             info = {
                 "Pómulos, mentón y mandíbula":
                     "With hyaluronic acid that area can be "
@@ -5435,6 +5607,50 @@ def _service_reply_for(norm, service, state):
              "tratamiento." if _contains_any(
                  norm, ("promocion", "promociones", "descuento",
                         "oferta")) else "")
+    if topic == _FACIAL_SERVICE:
+        # Agustin generic reply 28 Dec 2026, scoped to the zones
+        # she named; price only when asked / more info asked.
+        _zones = _facial_zones_from_state(norm, state)
+        _en = _lang_en(state) or _contains_any(norm, (
+            "cheekbones", "jawline", "how much", "price",
+            "more information"))
+        _info = _pomulos_mandibula_info(_zones, _en)
+        _price = _pomulos_mandibula_price(
+            _zones, _en, _facial_result_kind(norm, state))
+        if _wants_price_or_more_info(norm) or _contains_any(
+                norm, ("how much", "price", "cost",
+                       "more information")):
+            state["stage"] = "priced"
+            _out = ([_info] if stage is None else []) + _price
+            if promo:
+                _out = _out + [promo.strip()]
+            return (_out, state)
+        if _asks_duration(norm):
+            state["stage"] = "informed"
+            return ([_info,
+                     "It lasts at least a year, a year and a "
+                     "half." if _en else
+                     "Dura como poco un año, año y medio."],
+                    state)
+        if stage == "asked":
+            state["stage"] = "informed"
+            return (_info, state)
+        if stage in ("informed", "priced"):
+            part = _part_of_day(norm)
+            if part:
+                state["booking_for"] = topic
+                return _offer_preferred_part_slots(state, None,
+                                                   part)
+            if _contains_any(norm, ("en que consiste",
+                                    "como funciona", "que es",
+                                    "how does it work")):
+                return (_info, state)
+            return (None, state)
+        if not _zones and service.get("ask"):
+            state["stage"] = "asked"
+            return (service["ask"], state)
+        state["stage"] = "informed"
+        return (_info, state)
     if _wants_price_or_more_info(norm):
         state["stage"] = "priced"
         if stage is None:
@@ -6689,6 +6905,11 @@ def _treatment_price_message(topic, norm, state):
                     "is done after 15/20 days.")
         return ("El tratamiento de bruxismo tiene un valor de "
                 "320€. Se realiza una revisión a los 15/20 días.")
+    if topic == _FACIAL_SERVICE:
+        _zones = _facial_zones_from_state(norm, state)
+        return " ".join(_pomulos_mandibula_price(
+            _zones, _lang_en(state),
+            _facial_result_kind(norm, state)))
     for svc in SERVICES:
         if svc["name"] == topic:
             price = svc["price"]
@@ -8723,8 +8944,24 @@ def generate_replies(text, state=None, sender=None):
     if _contains_any(norm, ("donde esta la clinica", "direccion",
                             "como llego", "ubicacion", "donde estan",
                             "donde queda")):
-        return _wrap(["Estamos en Carrer de Saragossa 58, Bajos 3, "
-                      "08006 Barcelona."], state)
+        _addr = ("Estamos en Carrer de Saragossa 58, Bajos 3, "
+                 "08006 Barcelona.")
+        # Multi-intention: address never swallows a price or
+        # duration question about a named treatment.
+        if topics and (_wants_price_or_more_info(norm)
+                       or _asks_duration(norm)):
+            _reply, _st = _handle_topic(topics[0], norm, state,
+                                        text)
+            if _reply is not None:
+                _out = (_reply if isinstance(_reply, list)
+                        else [_reply])
+                if _asks_duration(norm) and topics[0] == \
+                        _FACIAL_SERVICE and not any(
+                            "año" in str(x) for x in _out):
+                    _out = _out + ["Dura como poco un año, año "
+                                   "y medio."]
+                return _wrap(_out + [_addr], _st)
+        return _wrap([_addr], state)
     if _contains_any(norm, ("telefono", "numero de telefono",
                             "llamaros", "llamarles")) and \
             _looks_like_question(text, norm):
@@ -9182,6 +9419,7 @@ def _claude_system_prompt(state, text):
         "- Postergación y comparación de precios (Agustin, 21 de diciembre de 2026, caso bruxismo): si la paciente cierra o posterga (gracias, me pongo en contacto mañana, mañana recontacto, lo pienso, me lo tengo que pensar, lo consulto, lo valoro, te aviso, luego te escribo, mañana te digo, hablamos luego, en otro momento, ahora no puedo, estoy ocupada, cuando pueda, más adelante, lo dejo para otro día, te escribo en unos días), responde solo un acuse breve sin preguntar mañanas/tardes ni buscar hueco; ofrecer cita ahí queda como necesitado; en un batch el cierre/postergación final manda sobre respuestas anteriores (ej. 'primera vez / Mañana recontacto. / Buenas noches.' = solo acuse breve de buenas noches, sin mañanas/tardes ni huecos). Si dice que está mirando/comparando precios, acuse breve con puerta abierta, sin presión de reserva y sin mencionar la seña de 30 euros: la seña solo se dice si pregunta el coste de la valoración/reserva o ya está cerrando la cita.\n"
         "- Bruxismo (Agustin, 21 de diciembre de 2026): tras la explicación/precio de bruxismo va SOLO ese primer mensaje; NO agregues un segundo mensaje de la zona a tratar la definiría el doctor ni de valoración gratuita de 30 minutos, para bruxismo no aplica. Precio bruxismo/maseteros: 320 €; trapecios/cervical e hiperhidrosis siguen 350 €.\n"
         "- Ejemplo Liseth bruxismo (Agustin, 22 de diciembre de 2026, capturas de su respuesta manual): saludo corto por nombre y presentándote como Alba, la asistente del doctor (nunca 'somos el equipo del Dr Uriburu'); explicación breve en un mensaje: el tratamiento busca relajar la musculatura, reducir la fuerza de contracción y aliviar los dolores matutinos o cotidianos en la mandíbula, se utiliza toxina botulínica. Si pregunta el procedimiento: se pincha en ambos laterales del rostro y en el músculo temporal, se utiliza un vial de toxina botulínica. Precio en mensaje corto separado: 'Tiene un valor de 320€', y aparte: 'Se realiza una revisión a los 15/20 días' (mensajes separados con ---MSG---). Si pregunta cada cuánto / si es cada mes: no, se puede repetir a partir de los 4 meses, luego de eso cuando desee.\n"
+        "- Ejemplo Agustin 28 de diciembre de 2026, p\u00f3mulos y mand\u00edbula (su respuesta gen\u00e9rica, caso Anabella; se SUMA): explicaci\u00f3n breve en un mensaje: en ambos tratamientos se busca aumentar su proyecci\u00f3n y definici\u00f3n, siempre respetando la anatom\u00eda y evitando un rostro hinchado. Nombra SOLO las zonas que la paciente pidi\u00f3: si pidi\u00f3 p\u00f3mulos y mand\u00edbula, nunca agregues ment\u00f3n ni ecoes el nombre completo del servicio. Una sola zona: esa zona, en singular. Precio SOLO cuando lo pide o pide m\u00e1s informaci\u00f3n, y en formulario nunca en la primera respuesta: mensajes cortos separados, el valor es por la cantidad de viales a utilizar, sin verte es muy dif\u00edcil decidir porque no todos utilizan lo mismo; para algo sutil en ambas zonas, 2 a 3 viales como mucho, cada uno 290 \u20ac (una zona: habitualmente 1 o 2 viales; resultado definido o tres zonas: la cantidad se define en la valoraci\u00f3n, 290 \u20ac por vial, sin inventar cantidad). Producto antiguo, desconocido o bolas/n\u00f3dulos: derivaci\u00f3n cl\u00ednica al doctor, sin precio ni oferta de cita. En ingl\u00e9s, el mismo patr\u00f3n en ingl\u00e9s (projection and definition, respecting your anatomy, avoiding a puffy-looking face; price by number of vials, subtle 2 to 3 vials at most, 290 euros each).\n"
         "- Respuestas sencillas y directas (Agustin, 22 de diciembre de 2026, ejemplo Liseth como variable general de respuesta en conversación): responde sencillo y directo, mensajes cortos separados, una idea por mensaje, sin rodeos, sin repetir la valoración y sin textos largos de relleno. El precio, cuando lo preguntan, va corto y aparte en su propio mensaje (ej. 'Tiene un valor de 320€'); la revisión u otro dato breve también aparte si encaja. Separa con ---MSG---.\n"
         "- Valoración presencial una sola vez (Agustin, 22 de diciembre de 2026, caso Alexia nariz/ojeras/armonización): el concepto de que la zona se define/termina de valorar con el doctor en una cita/consulta presencial para la valoración se dice UNA sola vez por conversación. Si ya lo dijiste en un mensaje anterior, NO lo repitas en las respuestas siguientes (ej. ojeras 320 € o armonización desde 580 € se responden sin volver a decirlo), ni repitas el cierre '¿Quieres que te cuente más, o te paso el presupuesto?'. Solo vuelve a mencionarse si la paciente lo vuelve a preguntar, pregunta cómo seguir o por la cita, o al cerrar la reserva; aclararlo una vez se entiende.\n"
         "- Si el paciente pregunta por varios tratamientos a la vez, "

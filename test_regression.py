@@ -3439,7 +3439,9 @@ check("formulario Anabella zona propia sin menton inventado",
       and "pómulos, mentón y mandíbula" not in _join(_r))
 check("formulario Anabella informacion y orienta, sin callejon",
       "ya me hago una idea" not in _join(_r)
-      and "ácido hialurónico" in _join(_r)
+      and "proyección y definición" in _join(_r)
+      and "rostro hinchado" in _join(_r)
+      and "mentón" not in _join(_r)
       and "mañanas o por las tardes" in _join(_r)
       and "290" not in _join(_r)
       and sum(x.count("?") for x in _r if "soy Alba" not in x) == 1)
@@ -3489,6 +3491,138 @@ _r = bot._validate_replies(_r, _FORM_EN2, _st, sender="34600000003")
 check("form EN cheeks informa y orienta en ingles",
       "clear idea" not in _join(_r)
       and "mornings or afternoons" in _join(_r).lower())
+
+# Respuesta generica Agustin pomulos/mandibula (28 dic 2026,
+# captura Anabella, "junto con la correccion de este error"):
+# objetivo proyeccion/definicion sin rostro hinchado; precio por
+# viales solo cuando corresponde, sin verte dificil decidir,
+# sutil ambas zonas 2-3 viales como mucho, 290 EUR/vial; zonas
+# solo las pedidas, sin menton inventado ni typo "son verte".
+def _form_zone(zone, extra="", state=None, sender="34600000007"):
+    _f = _FORM_ANABELLA.replace("Pómulos y mandíbula", zone) + extra
+    _r, _st = bot.generate_replies(_f, state or {}, sender=sender)
+    return bot._validate_replies(_r, _f, _st, sender=sender)
+def _chat(text, state=None):
+    _st0 = {"greeted": True, "history": ["x"]}
+    _st0.update(state or {})
+    _r, _st = bot.generate_replies(text, _st0,
+                                   sender="34600000008")
+    return bot._validate_replies(_r, text, _st,
+                                 sender="34600000008")
+_r = _form_zone("Pómulos")
+check("formulario pomulos solo patron singular sin precio",
+      "En los pómulos se busca" in _join(_r)
+      and "mandíbula" not in _join(_r)
+      and "mentón" not in _join(_r)
+      and "290" not in _join(_r)
+      and "mañanas o por las tardes" in _join(_r))
+_r = _form_zone("Mandíbula")
+check("formulario mandibula solo patron singular",
+      "En la mandíbula se busca" in _join(_r)
+      and "pómulos" not in _join(_r)
+      and "mentón" not in _join(_r)
+      and "290" not in _join(_r))
+_r = _form_zone("Arco mandibular", "\n¿Cuánto cuesta?")
+check("formulario arco mandibular precio por viales",
+      "sin verte es muy difícil decidir" in _join(_r)
+      and "1 o 2 viales" in _join(_r)
+      and "290 €" in _join(_r)
+      and "mentón" not in _join(_r)
+      and "son verte" not in _join(_r))
+_r = _form_zone("Óvalo facial", "\n¿Cuánto cuesta?")
+check("formulario ovalo facial precio mandibula",
+      "En la mandíbula se busca" in _join(_r)
+      and "290 €" in _join(_r) and "mentón" not in _join(_r))
+_r = _form_zone("Mentón")
+check("formulario menton solo si lo pide",
+      "En el mentón se busca" in _join(_r)
+      and "pómulos" not in _join(_r))
+_f = _FORM_ANABELLA.replace("No, jamás", "Sí, hace un año")
+_r, _st = bot.generate_replies(_f, {}, sender="34600000007")
+_r = bot._validate_replies(_r, _f, _st, sender="34600000007")
+check("formulario previo no repregunta y orienta",
+      "primera vez" not in _join(_r)
+      and "proyección y definición" in _join(_r)
+      and "mañanas o por las tardes" in _join(_r))
+_r = _form_zone("Pómulos y mandíbula", state={
+    "next_appointment": {"id": "a1", "date": "2026-12-29",
+                         "time": "10:30"}})
+check("formulario ya tiene cita sin empuje de otra",
+      "proyección y definición" in _join(_r)
+      and "mañanas" not in _join(_r)
+      and "290" not in _join(_r))
+_r = _chat("Hola, quiero información de pómulos y mandíbula, "
+           "algo sutil. ¿Cuánto cuesta?")
+check("chat precio ambos sutil patron Agustin exacto",
+      "En ambos tratamientos se busca aumentar su proyección "
+      "y definición" in _join(_r)
+      and "sin verte es muy difícil decidir" in _join(_r)
+      and "2 a 3 viales como mucho" in _join(_r)
+      and "290 €" in _join(_r)
+      and "mentón" not in _join(_r)
+      and "son verte" not in _join(_r)
+      and "soy Alba" not in _join(_r))
+_r = _chat("Quiero tratarme los pómulos")
+check("chat pomulos sin precio pedido sin precio",
+      "En los pómulos se busca" in _join(_r)
+      and "290" not in _join(_r)
+      and "mandíbula" not in _join(_r))
+_r = _chat("¿Cuánto cuesta definir la mandíbula? Quiero un "
+           "resultado bien definido")
+check("chat precio definido sin cantidad inventada",
+      "más definido, la cantidad se define en la valoración"
+      in _join(_r)
+      and "2 a 3 viales" not in _join(_r)
+      and "290 €" in _join(_r))
+_r = _chat("¿Cuánto cuesta el mentón?")
+check("chat menton pedido precio una zona",
+      "En el mentón se busca" in _join(_r)
+      and "1 o 2 viales" in _join(_r))
+_r = _chat("Me puse ácido hialurónico en los pómulos hace un "
+           "año y quiero repetir. ¿Cuánto cuesta?")
+check("chat previo normal precio sin derivar",
+      "290 €" in _join(_r)
+      and "valorarlo el doctor" not in _join(_r))
+_r = _chat("Me puse un producto hace años en los pómulos, no "
+           "sé qué era y tengo bolas. ¿Cuánto cuesta arreglarlo?")
+check("chat producto desconocido bolas deriva sin precio",
+      "valorarlo el doctor en persona" in _join(_r)
+      and "290" not in _join(_r))
+_r = _chat("Hi, how much are cheekbones and jawline? "
+           "Something subtle", {"lang": "en"})
+check("chat EN cheekbones jawline patron en ingles",
+      "projection and definition" in _join(_r)
+      and "puffy-looking face" in _join(_r)
+      and "2 to 3 vials at most" in _join(_r)
+      and "290 euros" in _join(_r)
+      and "chin" not in _join(_r).lower())
+_r = _chat("Lo pienso y te aviso. ¿Cuánto cuesta pómulos y "
+           "mandíbula?",
+           {"topic": "Pómulos, mentón y mandíbula",
+            "stage": "informed"})
+check("posterga con precio sin empuje",
+      "290 €" in _join(_r)
+      and "mañanas" not in _join(_r)
+      and "hueco" not in _join(_r))
+_r = _chat("¿Cuánto cuesta pómulos y mandíbula? ¿Cuánto dura? "
+           "¿Dónde están?")
+check("varias preguntas precio duracion direccion",
+      "290 €" in _join(_r)
+      and "año y medio" in _join(_r)
+      and "Saragossa 58" in _join(_r)
+      and "mentón" not in _join(_r))
+_r = _chat("¿Cuánto cuesta labios y pómulos?")
+check("multi precio labios y pomulos sin menton",
+      "revisión a los 15 o 20 días" in _join(_r)
+      and "En los pómulos se busca" in _join(_r)
+      and "mentón" not in _join(_r))
+_r = _chat("¿Cuánto dura lo de pómulos y mandíbula?")
+check("duracion pomulos mandibula sin precio",
+      "año y medio" in _join(_r) and "290" not in _join(_r))
+check("prompt patron pomulos mandibula cargado",
+      "rostro hinchado" in bot._claude_system_prompt({}, "")
+      and "son verte" not in bot._claude_system_prompt({}, ""))
+
 
 # Restaurado 28 dic 2026: 0b14b9a (menos preguntas) se subio
 # desde una base anterior a 17738cc y perdio el arreglo de

@@ -4582,4 +4582,84 @@ check("validador promesa opciones se cumple con huecos reales",
       and bool(_st1.get("booking_slots")))
 bot._docfav_day_slots = _saved_slots_cristina
 
+
+# Leila Bas, 29 Dec 2026: precio conocido + servicio desconocido en
+# el mismo mensaje. Alba derivo todo al doctor y nunca respondio el
+# precio de Labios (290 EUR) que pidio explicitamente. Derivar la
+# parte sin respuesta nunca pierde la parte respondible.
+_LEILA = ("Labios acido hialurónico precio de colocación de un "
+          "vial. Y si hacen hifu facial rejuvecimiento precio?")
+_orig_claude_call_leila = bot._claude_call
+try:
+    # Modelo devuelve UNKNOWN solo: rescate determinista del precio
+    bot._claude_call = lambda system, user: (
+        "UNKNOWN: ¿Hacéis HIFU facial de rejuvenecimiento y qué "
+        "precio tiene?")
+    r, st, engine = bot.generate_replies_claude(
+        _LEILA, {"greeted": True, "history": ["x"]},
+        sender="34696306761")
+    r = bot._validate_replies(r, _LEILA, st, sender="34696306761")
+    check("Leila UNKNOWN solo responde precio labios y deriva HIFU",
+          engine == "claude-unknown"
+          and "290" in _join(r)
+          and "confirmártelo con el doctor" in _join(r)
+          and _join(r).index("290")
+          < _join(r).index("confirmártelo con el doctor"))
+    # Modelo responde lo conocido + segmento UNKNOWN: se conserva
+    bot._claude_call = lambda system, user: (
+        "El tratamiento de labios tiene un valor de 290€."
+        "\n---MSG---\nUNKNOWN: ¿Hacéis HIFU facial?")
+    r, st, engine = bot.generate_replies_claude(
+        _LEILA, {"greeted": True, "history": ["x"]},
+        sender="34696306761")
+    check("Leila parcial conserva respuesta y derivacion sin duplicar",
+          engine == "claude-unknown"
+          and _join(r).count("290") == 1
+          and "confirmártelo con el doctor" in _join(r))
+    # UNKNOWN primero, respuesta despues: orden conservado
+    _msgs, _unk = bot._claude_parse(
+        "UNKNOWN: ¿Hacéis HIFU facial?\n---MSG---\n"
+        "El tratamiento de labios tiene un valor de 290€.")
+    check("UNKNOWN primero conserva orden y respuesta",
+          _unk == "¿Hacéis HIFU facial?"
+          and _msgs[0] == bot.HOLDING_REPLY
+          and "290" in _msgs[1])
+    # Desconocido sin precio conocido: solo derivacion, sin inventar
+    bot._claude_call = lambda system, user: (
+        "UNKNOWN: ¿hacen injerto capilar?")
+    r, st, engine = bot.generate_replies_claude(
+        "¿Hacen injerto capilar?",
+        {"greeted": True, "history": ["x"]}, sender="34696306761")
+    check("desconocido solo deriva sin precio inventado",
+          engine == "claude-unknown" and len(r) == 1
+          and "confirmártelo con el doctor" in r[0]
+          and "290" not in r[0])
+    # Variante: otro precio conocido + desconocido
+    bot._claude_call = lambda system, user: (
+        "UNKNOWN: ¿hacen radiofrecuencia corporal?")
+    _bx_msg = ("¿Cuánto cuesta el bruxismo? ¿Y hacen "
+               "radiofrecuencia corporal?")
+    r, st, engine = bot.generate_replies_claude(
+        _bx_msg, {"greeted": True, "history": ["x"]},
+        sender="34696306761")
+    check("bruxismo precio conocido no se pierde al derivar",
+          "320" in _join(r)
+          and "confirmártelo con el doctor" in _join(r))
+    # Botox sin zona + desconocido: zona primero, sin lista de precios
+    bot._claude_call = lambda system, user: (
+        "UNKNOWN: ¿hacen hilos tensores?")
+    _botox_msg = "¿Cuánto cuesta el Botox? ¿Y hacen hilos tensores?"
+    r, st, engine = bot.generate_replies_claude(
+        _botox_msg, {"greeted": True, "history": ["x"]},
+        sender="34696306761")
+    check("botox zona primero al derivar desconocido",
+          "zona" in _join(r).lower()
+          and "confirmártelo con el doctor" in _join(r))
+finally:
+    bot._claude_call = _orig_claude_call_leila
+check("prompt UNKNOWN parcial no pierde lo respondible",
+      "derivar lo " in bot._claude_system_prompt({}, _LEILA)
+      and "nunca pierde lo respondible"
+      in bot._claude_system_prompt({}, _LEILA))
+
 sys.exit(1 if fails else 0)

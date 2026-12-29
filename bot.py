@@ -1906,6 +1906,16 @@ _COMPLETION_PATTERNS = (
 
 
 def _claim_times(norm_part):
+    # Leila Bas, 29 Dec 2026: the approved Labios price wording
+    # "...revision o retoque a los 15/20 dias" normalizes to
+    # "15 20 dias" and was read as the clock time 15:20, so the
+    # confirmation validator stripped the whole price message
+    # whenever the conversation was in an escalated/booking
+    # context. A day interval ("15 20 dias/days") is not a
+    # clock time; a real "a las 15 20" still is.
+    norm_part = re.sub(
+        r"\b\d{1,2}\s+\d{1,2}\s+(?:dias|dia|days|day)\b",
+        "", norm_part or "")
     out = []
     for h, m in re.findall(r"\b(\d{1,2})[: ](\d{2})\b", norm_part):
         out.append("%02d:%s" % (int(h), m))
@@ -7535,6 +7545,42 @@ def _multi_intent_price_messages(norm, state):
     return messages
 
 
+def _known_price_rescue(norm, state, existing_texts=None):
+    """Known treatment price explicitly asked in THIS message,
+    rescued deterministically when another part of the same
+    message must be derived as unknown (Leila Bas, 29 Dec 2026:
+    "Labios acido hialuronico precio de colocacion de un vial.
+    Y si hacen hifu facial rejuvecimiento precio?" got only the
+    holding/derivation reply; the Labios 290 EUR price she asked
+    for was never answered). Deriving the unanswerable part must
+    never lose the answerable part (Agustin, multi-intention
+    26 Dec 2026). Only topics named in the current message and
+    only when a treatment price was actually asked; a price
+    already present in the reply is never duplicated. Botox
+    keeps zone-first (its rescue is the zone question)."""
+    named = _detect_topics(norm)
+    if not named:
+        return []
+    intents = _price_intents(norm, state)
+    if not intents["treatment"]:
+        return []
+    existing = _norm(" ".join(existing_texts or []))
+    out = []
+    for topic in intents["topics"]:
+        if topic not in named:
+            continue
+        msg = _treatment_price_message(topic, norm, state)
+        if not msg or msg in out:
+            continue
+        numbers = re.findall(r"\d+", msg)
+        if numbers and any(n in existing for n in numbers):
+            continue
+        if not numbers and "zona" in existing:
+            continue
+        out.append(msg)
+    return out
+
+
 def _offer_preferred_part_slots(state, sender, part):
     """Stated mañana/tarde preference in a booking context
     (Agustin, 26 Dec 2026): register it and offer up to three
@@ -10063,7 +10109,11 @@ def generate_replies(text, state=None, sender=None):
     if _looks_like_question(text, norm):
         if sender:
             _queue_unknown(sender, text)
-        return _wrap([HOLDING_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
+        # Leila Bas, 29 Dec 2026: derive only the unanswerable
+        # part; a known price asked in the same message is
+        # answered first, never lost to the derivation.
+        _rescue = _known_price_rescue(norm, state)
+        return _wrap(_rescue + [HOLDING_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso()))
 
     # 12a. Known patient, no topic yet: use the Docfav history to
     # find out the reason for the visit, instead of asking again which
@@ -10306,8 +10356,15 @@ def _claude_system_prompt(state, text):
         "que ya te dijo.\n"
         "- Responde solo con la información de la base de conocimiento "
         "y de Docfav. NUNCA inventes precios, horarios ni servicios. "
-        "Si no sabes la respuesta, devuelve exactamente "
-        "\"UNKNOWN: <la pregunta del paciente>\" y nada más.\n"
+        "Si no sabes la respuesta de TODO lo que pregunta, devuelve "
+        "exactamente \"UNKNOWN: <la pregunta del paciente>\" y nada "
+        "más. Si una parte sí la sabes con la base (ejemplo 29 de "
+        "diciembre de 2026, Leila: precio de labios conocido + HIFU "
+        "desconocido), responde esa parte en su mensaje y agrega un "
+        "segmento final separado por ---MSG--- con exactamente "
+        "\"UNKNOWN: <solo la pregunta que no sabes>\": derivar lo "
+        "desconocido nunca pierde lo respondible, y el precio "
+        "conocido pedido se responde siempre.\n"
         "- NUNCA digas \"Te confirmo eso con la clínica y te digo\" ni "
         "nada parecido.\n"
         "- Mensajes cortos, de 1 a 6 líneas cada uno; si una "
@@ -10810,10 +10867,23 @@ def _claude_parse(raw_text):
             current.append(line)
     parts.append("\n".join(current))
     messages = [p.strip() for p in parts if p.strip()]
+    # Leila Bas, 29 Dec 2026: an UNKNOWN segment derives only
+    # that part. Answerable messages around it are kept, in
+    # order, with the holding reply in the UNKNOWN segment's
+    # place - never discarded whole (the old parser returned []
+    # and the patient lost the known Labios price she asked).
+    unknown_question = None
+    kept = []
     for msg in messages:
         if msg.upper().startswith(CLAUDE_UNKNOWN_PREFIX):
-            question = msg[len(CLAUDE_UNKNOWN_PREFIX):].strip()
-            return [], question or None
+            if unknown_question is None:
+                unknown_question = msg[
+                    len(CLAUDE_UNKNOWN_PREFIX):].strip() or None
+                kept.append(HOLDING_REPLY)
+            continue
+        kept.append(msg)
+    if unknown_question is not None:
+        return kept[:10], unknown_question
     # Defensive: never send our own greeting twice. _wrap adds the
     # greeting once for a fresh conversation; if Claude greeted
     # anyway, strip its introduction from the first message.
@@ -11059,7 +11129,21 @@ def generate_replies_claude(text, state=None, sender=None):
     if unknown is not None:
         if sender:
             _queue_unknown(sender, unknown)
-        return _wrap([HOLDING_REPLY], dict(state, stage="escalated",
+        # Leila Bas, 29 Dec 2026: even if the model returns
+        # UNKNOWN alone, a known treatment price explicitly
+        # asked in the same message is answered deterministically
+        # before the holding/derivation message.
+        _rescue = _known_price_rescue(norm, state, messages)
+        if _rescue:
+            if HOLDING_REPLY in messages:
+                _idx = messages.index(HOLDING_REPLY)
+                messages = (messages[:_idx] + _rescue
+                            + messages[_idx:])
+            else:
+                messages = messages + _rescue + [HOLDING_REPLY]
+        elif HOLDING_REPLY not in messages:
+            messages = messages + [HOLDING_REPLY]
+        return _wrap(messages, dict(state, stage="escalated",
             takeover_until=_takeover_until_iso())) + (
             "claude-unknown",)
     messages = [m for m in messages

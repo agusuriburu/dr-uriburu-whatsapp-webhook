@@ -4067,9 +4067,25 @@ def _depends_on_day(norm):
         "me da igual manana o tarde", "me da igual la manana o la tarde",
         "manana o tarde segun", "tarde o manana segun",
         "no tengo preferencia", "sin preferencia",
+        # Cristina Sottovia, 29 Dec 2026: form (rostro completo,
+        # en 1 o 2 semanas) -> Alba asked mornings/afternoons ->
+        # "Me da igual" bare, with no "mañana o tarde" after it,
+        # was not recognised as no-preference, fell to the model
+        # and came back as a promise ("te busco opciones...")
+        # with no real options in the message. A bare
+        # no-preference answer is the same family as
+        # "dependiendo del día": no fixed part, offer real
+        # Docfav options mixing morning and afternoon.
+        "me da igual", "me es igual", "me da lo mismo",
+        "da lo mismo", "lo mismo me da", "me es indiferente",
+        "es indiferente", "indiferente",
+        "cualquiera de las dos", "cualquier franja",
+        "cualquier horario", "cualquier hora",
         "depending on the day", "depends on the day",
         "depending on the time", "depends on the time",
         "no preference", "either morning or afternoon",
+        "either is fine", "either works", "any time works",
+        "i dont mind", "i don t mind", "dont mind",
         "dependiendo", "depende"))
 
 
@@ -7430,6 +7446,28 @@ def _multi_intent_price_messages(norm, state):
     and payment only when each was actually asked (or ambiguous
     cita wording needs both). Seña is never substituted for the
     treatment price and never added unasked."""
+    # Cristina, 29 Dec 2026: "No es para el presupuesto la
+    # cita?" while choosing a slot asks what the cita IS, not
+    # the treatment price: answer the valoración/budget
+    # concept (free, in person, budget defined there), then
+    # the caller resumes the pending choice.
+    if _contains_any(norm, (
+            "para el presupuesto la cita",
+            "presupuesto la cita", "cita para el presupuesto",
+            "presupuesto en la cita",
+            "presupuesto en la valoracion",
+            "budget at the appointment",
+            "quote at the appointment")):
+        if _lang_en(state):
+            return ["Yes, exactly. The appointment is the "
+                    "assessment, about 30 minutes and free. The "
+                    "doctor sees you in person, assesses your "
+                    "face and there the areas to treat and the "
+                    "budget are defined."]
+        return ["Sí, exactamente. La cita es la valoración, de "
+                "unos 30 minutos y gratuita. El doctor te ve en "
+                "persona, evalúa tu rostro y ahí se define qué "
+                "zonas tratar y se te da el presupuesto."]
     intents = _price_intents(norm, state)
     messages = []
     if intents["treatment"]:
@@ -7563,6 +7601,7 @@ def _reserva_reply(norm, state, text, sender=None):
     if stage != "name":
         _price_words = _contains_any(norm, (
             "precio", "cuesta", "cuanto vale", "coste", "costo",
+            "presupuesto",
             "gratis", "gratuita", "seña", "sena",
             "how much", "price", "cost", "deposit", "payment"))
         _depends = _depends_on_day(norm) and not (
@@ -7696,6 +7735,7 @@ def _reserva_reply(norm, state, text, sender=None):
                 "mejor?", state)
     if _contains_any(norm, ("gratis", "gratuita", "gratuito", "cuesta",
                             "precio", "seña", "cuanto vale",
+                            "presupuesto",
                             "hay que pagar", "coste", "costo",
                             "cobran", "se paga", "tiene coste",
                             "como se paga", "formas de pago",
@@ -8419,6 +8459,94 @@ def _promise_followup_reply(norm, state, text, sender):
     return None
 
 
+def _orientation_answer_reply(norm, state, text, sender, topics):
+    """Answer to Alba's own orientation question (Cristina
+    Sottovia, 29 Dec 2026).
+
+    The form reply (and the fewer-questions orientation) asks
+    "¿Prefieres por las mañanas o por las tardes para la cita?"
+    or "¿Cuándo tenías planeado realizarte el tratamiento?" but
+    left the conversation in stage "informed" with the treatment
+    as topic, outside the booking state machine. Her answer
+    "Me da igual" therefore fell to the model, which promised
+    "te busco opciones tanto de mañana como de tarde dentro de
+    las próximas 1 o 2 semanas" and gave no real option - the
+    exact promise-without-options error. The same hole swallowed
+    a bare part answer ("por las tardes") and a bare period
+    answer ("en enero") after the orientation question.
+
+    Family fix: when the orientation question was asked and she
+    answers it - a part, no preference / depends on the day, a
+    period, a concrete day, or as soon as possible - that answer
+    enters the deterministic booking machine, which offers real
+    Docfav options in the same message, inside the timeframe
+    the form already gave ("en 1 o 2 semanas" stays a temporal
+    restriction, never widened). If she instead asks something
+    else (information, a clinical question), this returns None
+    and that is answered first, never forced into booking;
+    price asked together with the answer keeps the
+    multi-intention handling inside _reserva_reply."""
+    if not state.get("booking_orientation_asked"):
+        return None
+    if state.get("topic") == "reserva" or state.get("stage") in (
+            "part", "day", "slots", "name", "change_slots",
+            "change_part", "motive", "motive_part", "motive_day",
+            "done", "escalated"):
+        return None
+    if state.get("next_appointment") or state.get("next_date"):
+        return None
+    if _postpone_or_comparing_reply(norm, state):
+        return None
+    part = _part_of_day(norm)
+    depends = _depends_on_day(norm)
+    period = _period_constraint(norm)
+    asap = _contains_any(norm, (
+        "lo antes posible", "cuanto antes", "as soon as possible",
+        "asap", "primer hueco", "primera cita disponible"))
+    day = _resolve_day(text, norm)
+    if not (part or depends or period or asap or day is not None):
+        return None
+    # A new information/clinical question riding along is
+    # answered first (never force the cita); price together
+    # with the answer is multi-intention and stays.
+    if "?" in str(text or "") and _contains_any(norm, (
+            "informacion", "que es", "como es", "duele", "dolor",
+            "cuanto dura", "duracion", "efecto", "riesgo",
+            "alergia", "embaraz", "medicacion", "what is",
+            "does it hurt", "how long does")):
+        return None
+    state = dict(state)
+    if topics:
+        state["booking_for"] = topics[0]
+        state["topics"] = topics
+    elif state.get("topic") not in (None, "reserva"):
+        state["booking_for"] = state["topic"]
+    # The form timeframe is a temporal restriction already
+    # stated: store it before the booking machine reads the
+    # answer, so options stay inside it (Cristina: 1-2 weeks).
+    facts = state.get("known_facts") or {}
+    timeframe = facts.get("timeframe")
+    if timeframe and not _temporal_constraints(state).get("period"):
+        tf_period = _period_constraint(_norm(str(timeframe)))
+        if tf_period:
+            tc = _temporal_constraints(state)
+            tc["period"] = tf_period
+            state = _store_temporal(state, tc)
+    state["topic"] = "reserva"
+    state["stage"] = "part"
+    state["part_asked"] = True
+    if asap and not (part or period or day is not None):
+        # "Lo antes posible" with no part: real options across
+        # morning and afternoon, inside any stored timeframe.
+        stored = _temporal_constraints(state).get("period")
+        return _offer_period_slots(
+            state, sender,
+            stored or {"start": _madrid_now().date(),
+                       "end": None, "label": None},
+            part=None, depends=True)
+    return _reserva_reply(norm, state, text, sender)
+
+
 def _booking_in_progress(norm, state, text, sender, topics):
     """Booking already in progress (motive stages, or topic
     "reserva"): handle the message with the booking state machine.
@@ -8431,6 +8559,10 @@ def _booking_in_progress(norm, state, text, sender, topics):
     _promise = _promise_followup_reply(norm, state, text, sender)
     if _promise is not None:
         return _promise
+    _orientation = _orientation_answer_reply(
+        norm, state, text, sender, topics)
+    if _orientation is not None:
+        return _orientation
     if state.get("stage") in ("motive", "motive_part", "motive_day") \
             and not topics:
         reply, state = _motive_reply(norm, state, text, sender)
@@ -11158,6 +11290,7 @@ def _validate_replies(texts, text, state, sender=None):
     _questions_kept = [0]
     _part_q_kept = [False]
     _known_reask_blocked = [False]
+    _promise_stripped = [False]
     _ctx_asked_before = max(
         int(state.get("context_questions_asked") or 0),
         _context_questions_in_history(state))
@@ -11570,12 +11703,25 @@ def _validate_replies(texts, text, state, sender=None):
             # stripped or never asked, the promise must not go out
             # alone: promising a slot search with no question and
             # no real options is exactly the reported error.
+            # Cristina, 29 Dec 2026: the same promise in other
+            # words - "te busco opciones tanto de mañana como
+            # de tarde..." with no option and no question.
             if _contains_any(pn, ("asi te busco un hueco",
                                   "te busco un hueco libre",
+                                  "te busco opciones",
+                                  "busco opciones",
+                                  "te busco huecos",
+                                  "busco huecos",
+                                  "miro que huecos",
+                                  "te paso los huecos",
                                   "that way i can look for a free slot",
-                                  "look for a free slot for you")) \
+                                  "look for a free slot for you",
+                                  "i will look for options",
+                                  "let me look for options",
+                                  "i ll look for options")) \
                     and not _part_q_kept[0] \
                     and not re.search(r"\b\d{1,2}[: ]\d{2}\b", part):
+                _promise_stripped[0] = True
                 continue
             # Max one emoji per message.
             seen_emoji = [0]
@@ -11633,6 +11779,40 @@ def _validate_replies(texts, text, state, sender=None):
     if not cleaned and _pc_validator:
         _pc0 = _pc_validator[0]
         cleaned = list(_pc0) if isinstance(_pc0, list) else [_pc0]
+    if not cleaned and _promise_stripped[0] and \
+            not _blocked_confirmation and not _pc_validator and (
+                state.get("booking_orientation_asked")
+                or state.get("part") or _part_of_day(norm)
+                or _depends_on_day(norm)
+                or _period_constraint(norm)
+                or _availability_question(norm)
+                or _mentions_availability(norm)
+                or state.get("stage") in (
+                    "part", "day", "slots", "change_slots",
+                    "change_part", "motive_part", "motive_day")):
+        # The promise was the whole reply (Cristina, 29 Dec
+        # 2026): stripping it must not leave silence. Fulfil it
+        # deterministically with real Docfav options inside
+        # every restriction already stated (form timeframe
+        # included), never with another promise.
+        _period_v = _temporal_constraints(state).get("period")
+        if not _period_v and _facts_v.get("timeframe"):
+            _period_v = _period_constraint(
+                _norm(str(_facts_v.get("timeframe"))))
+        _part_v = state.get("part") or _part_of_day(norm)
+        _depends_v = _depends_on_day(norm) or not _part_v
+        if state.get("topic") not in (None, "reserva") and \
+                not state.get("booking_for"):
+            state["booking_for"] = state["topic"]
+        _reply_v, _state_v = _offer_period_slots(
+            state, sender,
+            _period_v or {"start": _madrid_now().date(),
+                          "end": None, "label": None},
+            part=None if _depends_v else _part_v,
+            depends=_depends_v)
+        state.update(_state_v)
+        cleaned = [_reply_v] if isinstance(_reply_v, str) \
+            else list(_reply_v)
     # Authorization is single-batch and never persisted.
     state.pop("_confirmation_authorized", None)
     if _blocked_confirmation and not cleaned:

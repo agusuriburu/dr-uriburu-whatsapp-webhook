@@ -4484,4 +4484,102 @@ if _saved_paused_dup is None:
 else:
     _os_dup.environ["BOT_PAUSED"] = _saved_paused_dup
 
+# Cristina Sottovia +34616481376, 29 dic 2026: formulario rostro
+# completo, alguna vez, en 1 o 2 semanas -> Alba orienta
+# mananas/tardes -> "Me da igual" -> Alba prometio "te busco
+# opciones tanto de manana como de tarde dentro de las
+# proximas 1 o 2 semanas" sin dar ninguna opcion real. Causa:
+# la pregunta de orientacion dejaba la conversacion fuera de
+# la maquina de reserva y el "me da igual" pelado no era
+# sin-preferencia reconocido. Familia: toda respuesta a la
+# orientacion (franja, sin preferencia/dependiendo, periodo,
+# dia, lo antes posible) ofrece huecos reales Docfav en el
+# mismo mensaje, dentro del plazo del formulario; pregunta de
+# informacion o postergacion no se fuerzan a cita; promesa de
+# buscar opciones sin opciones nunca sale del validador.
+def _mock_slots_cristina(day):
+    _base = datetime(day.year, day.month, day.day, 9, 30,
+                     tzinfo=timezone.utc)
+    return [{"from_utc": (_base + timedelta(
+        minutes=15 * i)).isoformat(), "available": True}
+        for i in range(41)]
+_saved_slots_cristina = bot._docfav_day_slots
+bot._docfav_day_slots = _mock_slots_cristina
+_FORM_CRISTINA = (
+    "¡Hola! Completé el formulario y me gustaría obtener más "
+    "información sobre el negocio.\n\n"
+    "Phone number: +34616481376\nFull name: Cristina Sottovia\n"
+    "Estamos en Barcelona ¿Vives cerca o puedes acercarte sin "
+    "problemas a nuestro centro?: Sí, estoy cerca\n"
+    "¿Te has realizado algún tratamiento de medicina estética "
+    "anteriormente?: Si, alguna vez\n"
+    "¿Cuándo te gustaría hacerte el tratamiento?: En 1 o 2 "
+    "semanas\n"
+    "¿Que zona te gustaría tratar mas específicamente?: "
+    "Rostro completo")
+def _cristina_state():
+    _r, _st = bot.generate_replies(
+        _FORM_CRISTINA, {}, sender="34616481376")
+    _r = bot._validate_replies(
+        _r, _FORM_CRISTINA, _st, sender="34616481376")
+    return _r, _st
+_r, _st = _cristina_state()
+check("Cristina formulario orienta mananas tardes",
+      "mañanas o por las tardes" in _join(_r))
+_r, _st = bot.generate_replies("Me da igual", _st,
+                               sender="34616481376")
+_r = bot._validate_replies(_r, "Me da igual", _st,
+                           sender="34616481376")
+check("Cristina me da igual ofrece huecos reales sin promesa",
+      "te busco opciones" not in _join(_r)
+      and "tengo hueco" in _join(_r)
+      and "10:30" in _join(_r)
+      and "próximas dos semanas" in _join(_r)
+      and _st.get("stage") == "slots"
+      and bool(_st.get("booking_slots")))
+_r, _st = bot.generate_replies(
+    "No es para el presupuesto la cita ?", _st,
+    sender="34616481376")
+_r = bot._validate_replies(
+    _r, "No es para el presupuesto la cita ?", _st,
+    sender="34616481376")
+check("Cristina presupuesto cita responde y retoma huecos",
+      "valoración" in _join(_r) and "gratuita" in _join(_r)
+      and "presupuesto" in _join(_r)
+      and "cuál te viene mejor" in _join(_r))
+for _ans in ("Por las tardes", "Por las mañanas",
+             "Dependiendo del día", "Me es indiferente",
+             "Cualquiera de las dos", "Either is fine",
+             "En enero", "Lo antes posible"):
+    _r0, _st0 = _cristina_state()
+    _r, _st = bot.generate_replies(_ans, _st0,
+                                   sender="34616481376")
+    _r = bot._validate_replies(_r, _ans, _st,
+                               sender="34616481376")
+    check("orientacion respuesta ofrece huecos: " + _ans,
+          "te busco opciones" not in _join(_r)
+          and "tengo hueco" in _join(_r)
+          and bool(_st.get("booking_slots")))
+_r0, _st0 = _cristina_state()
+check("orientacion pregunta info no fuerza cita",
+      bot._orientation_answer_reply(
+          bot._norm("¿Duele el tratamiento?"), _st0,
+          "¿Duele el tratamiento?", "34616481376", []) is None)
+check("orientacion postergar no fuerza cita",
+      bot._orientation_answer_reply(
+          bot._norm("Me da igual, lo pienso y te aviso"), _st0,
+          "Me da igual, lo pienso y te aviso",
+          "34616481376", []) is None)
+_st1 = dict(_st0)
+_out = bot._validate_replies(
+    ["Sin problema, entonces te busco opciones tanto de "
+     "mañana como de tarde dentro de las próximas 1 o 2 "
+     "semanas, que es cuando te gustaría hacértelo."],
+    "Me da igual", _st1, sender="34616481376")
+check("validador promesa opciones se cumple con huecos reales",
+      "te busco opciones" not in _join(_out)
+      and "tengo hueco" in _join(_out)
+      and bool(_st1.get("booking_slots")))
+bot._docfav_day_slots = _saved_slots_cristina
+
 sys.exit(1 if fails else 0)

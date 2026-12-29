@@ -1451,7 +1451,10 @@ def _named_zones(norm):
 
 
 def _zone_count(norm):
-    if "3 zonas" in norm or "tres zonas" in norm:
+    if "3 zonas" in norm or "tres zonas" in norm or \
+            norm.strip() in ("todo", "todas", "todas las zonas",
+                             "el rostro completo", "rostro completo",
+                             "todo el rostro", "completo"):
         return 3
     if "2 zonas" in norm or "dos zonas" in norm:
         return 2
@@ -4434,6 +4437,56 @@ def _period_constraint(norm):
                             "en las proximas dos semanas")):
         return {"start": today, "end": today + timedelta(days=14),
                 "label": "en las próximas dos semanas"}
+    # Relative timeframe family (audit 29 Dec 2026): "en dos
+    # semanas", "en una semana", "dentro de un mes", "en 10 días"
+    # answered to the orientation question fell through to the
+    # zones question - the timeframe she just gave was lost.
+    _num_words = {"una": 1, "un": 1, "dos": 2, "tres": 3,
+                  "cuatro": 4, "cinco": 5, "seis": 6}
+    m = re.search(r"\b(?:en|dentro de)\s+(\d{1,2}|una|un|dos|tres|"
+                  r"cuatro|cinco|seis)\s+"
+                  r"(semanas?|dias?|mes|meses)\b", norm)
+    if m:
+        n = (int(m.group(1)) if m.group(1).isdigit()
+             else _num_words[m.group(1)])
+        unit = m.group(2)
+        if unit.startswith("semana"):
+            return {"start": today,
+                    "end": today + timedelta(days=7 * n),
+                    "label": "en las próximas %s semanas" % (
+                        "dos" if n == 2 else n) if n > 1
+                    else "en la próxima semana"}
+        if unit.startswith("dia"):
+            return {"start": today,
+                    "end": today + timedelta(days=n),
+                    "label": "en los próximos %d días" % n}
+        return {"start": today,
+                "end": today + timedelta(days=30 * n),
+                "label": "en el próximo mes" if n == 1
+                else "en los próximos %d meses" % n}
+    # Part of a named month: "a principios/mediados/finales de
+    # enero" is a bounded period, not a bare month.
+    m = re.search(r"\b(?:a\s+)?(principios|mediados|finales)\s+de\s+"
+                  r"([a-z]+)\b", norm)
+    if m and (m.group(2) in _MONTHS_ES
+              or m.group(2) in _MONTHS_EN_LOWER):
+        en = m.group(2) in _MONTHS_EN_LOWER
+        month = (_MONTHS_EN_LOWER.index(m.group(2)) + 1 if en
+                 else _MONTHS_ES.index(m.group(2)) + 1)
+        first = _annual_anchor(month, 1, today)
+        if first is not None:
+            last = _month_end(first)
+            if m.group(1) == "principios":
+                start, end = first, first + timedelta(days=9)
+            elif m.group(1) == "mediados":
+                start = first + timedelta(days=10)
+                end = first + timedelta(days=19)
+            else:
+                start, end = first + timedelta(days=20), last
+            name = (_MONTHS_EN[month - 1] if en
+                    else _MONTHS_ES[month - 1])
+            return {"start": max(today, start), "end": end,
+                    "label": "a %s de %s" % (m.group(1), name)}
     if _contains_any(norm, ("este mes", "this month")):
         return {"start": today, "end": _month_end(today),
                 "label": "this month" if "this month" in norm
@@ -4478,11 +4531,39 @@ def _period_constraint(norm):
 def _parse_time_in_text(norm):
     """An explicit time in the message ("a las 16:00", "las 16",
     "las cuatro"), as "HH:MM" (Madrid), or None. The norm has no
-    punctuation: "16:00" arrives as "16 00"."""
+    punctuation: "16:00" arrives as "16 00". Whole family
+    (Valeria, 29 Dec 2026): "11:00am", "11am", "7pm", "7 p.m.",
+    "el de las 11", "once y media" and "11 y media" are the same
+    explicit time as "a las 11:00" - a choice written that way
+    must close, never fall through unrecognised."""
+    # am/pm, with or without minutes: 11am, 11 00am, 7 pm, 7 p m.
+    m = re.search(r"\b(\d{1,2})(?:\s+(\d{2}))?\s*(am|pm)\b", norm) or \
+        re.search(r"\b(\d{1,2})(?:\s+(\d{2}))?\s+([ap])\s+m\b", norm)
+    if m:
+        h = int(m.group(1)) % 12
+        marker = m.group(3)
+        if marker in ("pm", "p"):
+            h += 12
+        return "%02d:%s" % (h, m.group(2) or "00")
+    # "once y media" / "11 y cuarto" (hour word or digit).
+    m = re.search(r"\b(\d{1,2}|[a-z]+)\s+y\s+(media|cuarto)\b", norm)
+    if m and (m.group(1).isdigit()
+              or m.group(1) in _TIME_WORDS_ES):
+        h = (int(m.group(1)) if m.group(1).isdigit()
+             else _TIME_WORDS_ES[m.group(1)])
+        if 1 <= h <= 8:
+            h += 12
+        return "%02d:%s" % (h, "30" if m.group(2) == "media"
+                            else "15")
     m = re.search(r"\b(\d{1,2}) (\d{2})\b", norm)
     if m:
         return "%02d:%s" % (int(m.group(1)), m.group(2))
-    m = re.search(r"\ba las (\d{1,2})\b", norm)
+    # "a las 11", "el de las 11", a trailing "las 11". A following
+    # unit word ("las 3 zonas") is a count, never a time.
+    m = re.search(r"\b(?:a|de) las (\d{1,2})\b"
+                  r"(?!\s+(?:zonas?|viales?|euros?|dias?|semanas?|"
+                  r"meses|personas?|sesiones))", norm) or \
+        re.search(r"\blas (\d{1,2})\s*$", norm)
     if m:
         h = int(m.group(1))
         return "%02d:00" % (h + 12 if 1 <= h <= 8 else h)
@@ -5768,6 +5849,8 @@ def _wants_price_or_more_info(norm):
     """
     if _contains_any(norm, ("precio", "precios", "cuesta", "cuestan",
                             "cuanto vale", "cuanto sale", "cuanto es",
+                            "que vale", "vale cuanto", "cuanto seria",
+                            "a cuanto esta", "a cuanto sale", "cuanto cobran",
                             "presupuesto", "coste", "costo", "cobran")):
         return True
     return any(p in norm for p in (
@@ -5846,9 +5929,22 @@ def _part_of_day(norm):
     if "morning or afternoon" in norm or \
             "afternoon or morning" in norm:
         return None
-    if "afternoon" in norm:
+    if "afternoon" in norm or "evening" in norm:
         return "tarde"
     if "morning" in norm:
+        return "mañana"
+    # Part answers in her own words (audit 29 Dec 2026):
+    # "temprano" / "a primera hora" answering mornings-or-
+    # afternoons was not read as a part at all, so the preference
+    # was lost and mixed slots came back; same for "después del
+    # trabajo" / "a última hora" / "evenings".
+    if _contains_any(norm, ("despues del trabajo",
+                            "al salir del trabajo",
+                            "a la salida del trabajo",
+                            "a ultima hora", "ultima hora del dia")):
+        return "tarde"
+    if _contains_any(norm, ("temprano", "a primera hora",
+                            "primera hora del dia")):
         return "mañana"
     if "no por la tarde" in norm or "tardes no" in norm:
         return "mañana"
@@ -5937,9 +6033,14 @@ def _labios_result(norm):
     """
     words = norm.split()
     no_volume = "sin volumen" in norm or "sin dar volumen" in norm
-    wants_volume = (not no_volume and any(
-        w in words for w in ("volumen", "altura", "forma", "definir",
-                             "contorno", "grueso", "gruesa")))
+    wants_volume = (not no_volume and (
+        any(w in words for w in ("volumen", "altura", "forma",
+                                 "definir", "contorno", "grueso",
+                                 "gruesa", "notarse", "noten",
+                                 "note"))
+        or _contains_any(norm, ("que se note", "se noten",
+                                "un poco mas", "mas grandes",
+                                "mas grande"))))
     if wants_volume:
         return "volume"
     if no_volume or any(w.startswith("hidrat") for w in words):
@@ -6958,6 +7059,189 @@ def _finish_booking(state, sender):
     return (text, state)
 
 
+def _offered_slot_choice(norm, text, offered, pending_time=None):
+    """The offered slot the patient just chose, however she wrote
+    it, or None when this message is not a choice.
+
+    Valeria, 29 Dec 2026: offered Tue 5 Jan 11:00 / Thu 7 19:00 /
+    Fri 8 16:30, she answered "Martes 5 de Enero a las 11:00am es
+    perfecto" and Alba re-offered that same slot asking "¿Cuál te
+    viene mejor?" - the month word turned her choice into a new
+    temporal restriction and the period route re-searched it
+    instead of closing. A choice already given is never a new
+    search: day+time, date only, weekday only, "el 5", ordinal,
+    "la última", bare time, am/pm, and an acceptance ("ese",
+    "perfecto") of a single offered slot all close/narrow the
+    OFFERED slots first. Returns ("slot", slot), ("narrow",
+    [slots]), ("ask_day", time, [slots]), ("exact", date, time)
+    for an explicit day+time that was not in the offer, or None
+    (new period/part/question: the existing routes handle it)."""
+    offered = [s for s in (offered or [])
+               if s.get("date") and s.get("time")]
+    if not offered:
+        return None
+    words = norm.split()
+    # A new condition, not a choice: another day/time, a period
+    # bound, a rejection. An explicit offered day+time below
+    # still wins over "mejor el martes 5 a las 11".
+    _reject = _contains_any(norm, (
+        "no me viene", "no me va", "no puedo", "otro dia",
+        "otra hora", "otro horario", "ninguno", "ninguna",
+        "antes de", "despues de", "a partir de"))
+    # Ordinal / last.
+    for word, idx in (("primera", 0), ("primero", 0),
+                      ("segunda", 1), ("segundo", 1),
+                      ("tercera", 2), ("tercero", 2),
+                      ("cuarta", 3), ("cuarto", 3),
+                      ("first", 0), ("second", 1), ("third", 2)):
+        if word in words and len(offered) > idx and not _reject:
+            return ("slot", offered[idx])
+    if _contains_any(norm, ("la ultima", "el ultimo", "la ultimo",
+                            "the last", "last one")) and not _reject:
+        return ("slot", offered[-1])
+    time_str = _parse_time_in_text(norm)
+    # Bare number: offered hour first (never a day of month),
+    # then an offered day number.
+    bare = re.fullmatch(r"\s*(\d{1,2})(?:\s*(?:hs|h|horas))?\s*",
+                        norm)
+    if bare and not pending_time:
+        n = int(bare.group(1))
+        by_hour = [s for s in offered
+                   if int(s["time"].split(":")[0]) == n]
+        if len(by_hour) == 1:
+            return ("slot", by_hour[0])
+        if len(by_hour) > 1:
+            return ("ask_day", by_hour[0]["time"], by_hour)
+        by_day = [s for s in offered
+                  if date.fromisoformat(s["date"]).day == n]
+        if len(by_day) == 1:
+            return ("slot", by_day[0])
+        if len(by_day) > 1:
+            return ("narrow", by_day)
+        return None
+    # Acceptance of a single offered slot: "ese", "perfecto",
+    # "sí", "me viene bien" - with several on the table it is
+    # ambiguous and the clarify route asks, never guesses.
+    if len(offered) == 1 and not _reject and \
+            "?" not in str(text or "") and not _contains_any(
+                norm, ("precio", "cuesta", "cuanto", "vale cuanto",
+                       "que vale")) and len(words) <= 7 and \
+            _contains_any(norm, (
+                "ese", "esa", "este", "esta", "eso", "perfecto",
+                "perfecta", "vale", "genial", "de acuerdo",
+                "me viene bien", "me va bien", "me encaja",
+                "dale", "ok", "si", "yes", "perfect",
+                "that works", "sounds good", "that one")):
+        # A different explicit day/time in the same breath is
+        # not acceptance of this one; fall through to date/time.
+        if not time_str and not _explicit_day_mention(norm):
+            return ("slot", offered[0])
+    if _reject and not time_str:
+        return None
+    # Date candidates among the OFFERED slots.
+    candidates = None
+    explicit_date = None
+    _month_pat = (
+        re.search(r"\b\d{1,2}\s+de\s+([a-z]+)\b", norm)
+        or re.search(r"\b([a-z]+)\s+\d{1,2}\b", norm)
+        or re.search(r"\b\d{1,2}\s+([a-z]+)\b", norm))
+    _has_month = bool(_month_pat) and any(
+        w in _MONTHS_ES or w in _MONTHS_EN_LOWER for w in words)
+    _wd_names = [w for w in words
+                 if w in _WEEKDAYS_ES or w in _WEEKDAYS_EN_LOWER]
+    _day_num = None
+    m = re.search(r"\b(?:lunes|martes|miercoles|jueves|viernes|"
+                  r"sabado|domingo|monday|tuesday|wednesday|"
+                  r"thursday|friday|saturday|sunday)\s+(\d{1,2})\b",
+                  norm) or re.search(r"\bel\s+(\d{1,2})\b", norm)
+    if m:
+        _day_num = int(m.group(1))
+    if _has_month:
+        explicit_date = _resolve_day(text, norm)
+        if explicit_date is not None:
+            candidates = [s for s in offered
+                          if s["date"] == explicit_date.isoformat()]
+    elif _day_num is not None:
+        candidates = [s for s in offered
+                      if date.fromisoformat(s["date"]).day
+                      == _day_num]
+        if _wd_names:
+            wd = (_WEEKDAYS_ES.index(_wd_names[0])
+                  if _wd_names[0] in _WEEKDAYS_ES
+                  else _WEEKDAYS_EN_LOWER.index(_wd_names[0]))
+            candidates = [s for s in candidates
+                          if date.fromisoformat(
+                              s["date"]).weekday() == wd]
+        if not candidates:
+            explicit_date = _resolve_day(text, norm)
+    elif _wd_names and len(set(_wd_names)) == 1 and (
+            re.search(r"\b(?:el|la|the)\s+%s\b" % _wd_names[0],
+                      norm)
+            or time_str or pending_time
+            or _contains_any(norm, ("perfecto", "me viene bien",
+                                    "me va bien", "ese", "esa"))):
+        wd = (_WEEKDAYS_ES.index(_wd_names[0])
+              if _wd_names[0] in _WEEKDAYS_ES
+              else _WEEKDAYS_EN_LOWER.index(_wd_names[0]))
+        # "el martes" while choosing means the offered Tuesday,
+        # never the nearest Tuesday on the calendar. A BARE
+        # weekday ("Martes" after "en enero") is a temporal
+        # restriction accumulating onto the period (28 Dec rule),
+        # not a choice: it falls through to the search route.
+        candidates = [s for s in offered
+                      if date.fromisoformat(s["date"]).weekday()
+                      == wd]
+        if not candidates:
+            return None
+    elif _contains_any(norm, ("hoy", "today")):
+        candidates = [s for s in offered
+                      if s["date"] == _madrid_now().date()
+                      .isoformat()]
+    elif re.search(r"\bmanana\b", norm) and \
+            "por la manana" not in norm and \
+            "por las mananas" not in norm:
+        _tomorrow = (_madrid_now().date()
+                     + timedelta(days=1)).isoformat()
+        candidates = [s for s in offered
+                      if s["date"] == _tomorrow]
+    want_time = time_str or pending_time
+    part = _part_of_day(norm)
+    if candidates:
+        if part and not want_time:
+            in_part = [s for s in candidates
+                       if (s["time"] < "14:00")
+                       == (part == "mañana")]
+            if not in_part:
+                # "el martes por la tarde" with only a morning
+                # Tuesday offered: a part change for that day,
+                # handled by the existing route, not a choice
+                # of the morning slot.
+                return None
+            candidates = in_part
+        if want_time:
+            matches = [s for s in candidates
+                       if s["time"] == want_time]
+            if matches:
+                return ("slot", matches[0])
+            # Explicit day, different time: check that exact
+            # day+time in Docfav (caller), never re-offer.
+            day = explicit_date or date.fromisoformat(
+                candidates[0]["date"])
+            return ("exact", day, want_time)
+        if len(candidates) == 1:
+            return ("slot", candidates[0])
+        return ("narrow", candidates)
+    if explicit_date is not None and want_time:
+        return ("exact", explicit_date, want_time)
+    if want_time and not pending_time:
+        matches = [s for s in offered if s["time"] == want_time]
+        if len(matches) == 1:
+            return ("slot", matches[0])
+        if len(matches) > 1:
+            return ("ask_day", want_time, matches)
+    return None
+
+
 def _slots_reply(norm, state, text, sender):
     """The patient is choosing between the offered slots.
 
@@ -6978,6 +7262,81 @@ def _slots_reply(norm, state, text, sender):
     state = dict(state)
     offered = state.get("booking_slots") or []
     service_id, service_name, duration = _booking_service_for(state)
+    # Choice already given (Valeria, 29 Dec 2026): an offered
+    # slot named in any form closes/narrows FIRST, before any
+    # temporal re-reading can turn it into a new search.
+    _choice = _offered_slot_choice(
+        norm, text, offered, state.get("pending_slot_time"))
+    if _choice is not None:
+        _price_msgs = []
+        if _contains_any(norm, (
+                "precio", "cuesta", "cuanto vale", "que vale",
+                "vale cuanto", "coste", "costo", "presupuesto",
+                "how much", "price", "cost")):
+            _price_msgs = _multi_intent_price_messages(norm, state)
+        if _choice[0] == "slot":
+            state.pop("pending_slot_time", None)
+            reply, state = _after_slot_chosen(
+                state, _choice[1], sender)
+            return (_price_msgs + [reply] if _price_msgs
+                    else reply, state)
+        if _choice[0] == "narrow":
+            narrowed = _choice[1]
+            state["booking_slots"] = narrowed
+            state["booking_date"] = narrowed[0]["date"]
+            state["stage"] = "slots"
+            if _lang_en(state):
+                reply = ("That day I have availability at %s. "
+                         "Which one suits you best?"
+                         % _join_en([s["time"] for s in narrowed]))
+            else:
+                reply = ("Ese día tengo hueco a las %s. ¿Cuál te "
+                         "viene mejor?"
+                         % _join_es([s["time"] for s in narrowed]))
+            return (_price_msgs + [reply] if _price_msgs
+                    else reply, state)
+        if _choice[0] == "ask_day":
+            state["pending_slot_time"] = _choice[1]
+            if _lang_en(state):
+                days_en = _join_en([_format_day_en(
+                    date.fromisoformat(s["date"]))
+                    for s in _choice[2]])
+                reply = ("Sorry, which day do you mean? At %s I "
+                         "have availability on %s. Which one suits "
+                         "you best?" % (_choice[1], days_en))
+            else:
+                days = _join_es([_format_day_es(
+                    date.fromisoformat(s["date"]))
+                    for s in _choice[2]])
+                reply = ("Disculpa, ¿de qué día me estás "
+                         "hablando? A las %s tengo hueco %s. "
+                         "¿Cuál te viene mejor?"
+                         % (_choice[1], days))
+            return (_price_msgs + [reply] if _price_msgs
+                    else reply, state)
+        if _choice[0] == "exact":
+            _day, _want = _choice[1], _choice[2]
+            free = _docfav_is_start_free(_day, _want, duration)
+            if free is None:
+                return (_team_booking_reply(state), state)
+            if free:
+                state.pop("pending_slot_time", None)
+                reply, state = _after_slot_chosen(
+                    state, {"date": _day.isoformat(),
+                            "time": _want}, sender)
+                return (_price_msgs + [reply] if _price_msgs
+                        else reply, state)
+            state["booking_slots"] = []
+            state["stage"] = "day"
+            state["topic"] = "reserva"
+            reply = ("At %s there is no availability. Let me "
+                     "know if you'd like me to look at another "
+                     "date or time." % _want if _lang_en(state)
+                     else "A las %s no queda hueco. Dime si "
+                     "quieres que mire otra fecha u horario."
+                     % _want)
+            return (_price_msgs + [reply] if _price_msgs
+                    else reply, state)
     # Pending clarification (Agustin test 16 Dec 2026): bot asked
     # "de que dia?" for 14:30 offered on two days, patient answered
     # "El 22" and the bot looped instead of closing. Day answer +
@@ -7229,13 +7588,29 @@ def _name_reply(norm, state, text, sender):
                 "and surname?" if _lang_en(state) else
                 "¿Me dices tu nombre completo, nombre y apellidos?",
                 state)
+    # A phone number written with the name is not part of it.
+    name = re.sub(r"\+?\d[\d\s]{6,}\d", " ", name).strip()
+    name = re.sub(r"\s+", " ", name)
     parts = name.split()
     if len(parts) < 2 and not state.get("booking_name_asked_once"):
         state["booking_name_asked_once"] = True
+        # Remember the first name she already gave (audit
+        # 29 Dec 2026): "Valeria" then "Dávila" in the next
+        # message was read as surname-only "Dávila" and the
+        # first name was lost.
+        if parts:
+            state["booking_pending_firstname"] = parts[0]
         return ("Could you tell me your full name, first name "
                 "and surname?" if _lang_en(state) else
                 "¿Me dices tu nombre completo, con nombre y "
                 "apellidos?", state)
+    if len(parts) == 1 and state.get("booking_pending_firstname") \
+            and _norm(parts[0]) != _norm(
+                state["booking_pending_firstname"]):
+        name = "%s %s" % (state["booking_pending_firstname"],
+                          parts[0])
+        parts = name.split()
+    state.pop("booking_pending_firstname", None)
     state["booking_firstname"] = parts[0]
     state["booking_lastname"] = " ".join(parts[1:])
     state["booking_fullname"] = name
@@ -7401,6 +7776,8 @@ def _price_intents(norm, state):
     topics = _context_treatment_topics(norm, state)
     asks_money = _contains_any(norm, (
         "precio", "precios", "cuesta", "cuestan", "cuanto vale",
+        "que vale", "vale cuanto", "cuanto seria",
+        "a cuanto esta", "a cuanto sale",
         "cuanto valen", "cuanto sale", "cuanto es", "coste", "costo",
         "gratis", "gratuita", "gratuito", "hay que pagar",
         "tiene coste", "cobran", "se paga", "presupuesto",
@@ -7709,6 +8086,39 @@ def _reserva_reply(norm, state, text, sender=None):
     _pc = _postpone_or_comparing_reply(norm, state)
     if _pc:
         return _pc
+    # Choice already given closes BEFORE the temporal re-reading
+    # below can turn it into a new restriction/search (Valeria,
+    # 29 Dec 2026: "Martes 5 de Enero a las 11:00am es perfecto"
+    # was re-offered as a fresh period search). Same class in
+    # part/day stage: an exact day+time stated as her answer is
+    # her choice - check it in Docfav and advance, never offer
+    # that single slot back asking "¿Cuál te viene mejor?". An
+    # availability QUESTION about that day/time still gets the
+    # offer route, not a booking.
+    if stage == "slots" and state.get("booking_slots") and \
+            _offered_slot_choice(
+                norm, text, state["booking_slots"],
+                state.get("pending_slot_time")) is not None:
+        return _slots_reply(norm, state, text, sender)
+    if stage in ("part", "day") and _explicit_day_mention(norm) \
+            and _parse_time_in_text(norm) and \
+            "?" not in str(text or "") and \
+            not _availability_question(norm):
+        _exact_day = _resolve_day(text, norm)
+        if _exact_day is not None and \
+                _exact_day >= _madrid_now().date():
+            state["stage"] = "slots"
+            state["topic"] = "reserva"
+            state["booking_date"] = _exact_day.isoformat()
+            state["booking_slots"] = []
+            _reply, state = _slots_reply(norm, state, text, sender)
+            if _contains_any(norm, (
+                    "precio", "cuesta", "cuanto vale", "que vale",
+                    "vale cuanto", "coste", "costo", "presupuesto",
+                    "how much", "price", "cost")):
+                return (_multi_intent_price_messages(norm, state)
+                        + [_reply], state)
+            return (_reply, state)
     # General temporal constraints: every determinant in this
     # message accumulates onto the stored ones.
     _part_before_temporal = state.get("part")
@@ -9066,8 +9476,15 @@ _CANCEL_PHRASES = (
     "anular cita", "no podre asistir", "no puedo asistir",
     "no podre ir a mi cita", "no puedo ir a mi cita",
     "no voy a poder asistir", "no voy a poder ir",
+    # Audit 29 Dec 2026: "tengo que cancelar" fell through to
+    # the zones question - the request she just made was lost.
+    "tengo que cancelar", "necesito cancelar",
+    "hay que cancelar", "tengo que anular", "necesito anular",
+    "cancelala", "cancelalo", "anulala", "anulalo",
+    "no podre ir", "no puedo ir", "no voy a poder",
     "cancel my appointment", "cancel the appointment",
     "i cannot attend", "i can t attend", "i wont be able to attend",
+    "i need to cancel", "i have to cancel",
 )
 _MOVE_PHRASES = (
     "mover mi cita", "mover la cita", "mover cita", "moverlo",
@@ -9077,6 +9494,16 @@ _MOVE_PHRASES = (
     "adelantar mi cita", "adelantar la cita", "atrasar mi cita",
     "mover mi turno", "cambiar mi turno", "mover el turno",
     "cambiar el turno",
+    # Audit 29 Dec 2026: "se puede pasar para otro día?" got a
+    # postponement close and "me la mueves a enero?" derived as
+    # unknown - both are plain move requests.
+    "pasarla para otro dia", "pasarlo para otro dia",
+    "pasar para otro dia", "pasarla a otro dia",
+    "cambiarla de dia", "cambiar de fecha", "cambiar la fecha",
+    "me la mueves", "me lo mueves", "me la cambias",
+    "me lo cambias", "se puede mover", "se puede cambiar",
+    "se puede pasar",
+    "quiero cambiarla", "quiero moverla", "quiero pasarla",
     "move my appointment", "reschedule my appointment",
     "change my appointment", "move the appointment",
     "reschedule the appointment", "change the appointment",
@@ -9439,6 +9866,19 @@ def _change_cancel_reply(norm, state, text, sender):
     in_change = stage in ("change_slots", "change_part")
     wants_cancel = _contains_any(norm, _CANCEL_PHRASES)
     wants_move = _contains_any(norm, _MOVE_PHRASES)
+    # Negation / part preference is not an order: "no quiero
+    # cancelar", "no puedo ir por la mañana" (a part answer)
+    # must never cancel or move anything.
+    if _contains_any(norm, ("no quiero cancelar", "no cancelar",
+                            "no quiero anular", "no anular")):
+        wants_cancel = False
+    if _contains_any(norm, ("no quiero mover", "no quiero cambiar",
+                            "no mover", "no cambiar")):
+        wants_move = False
+    if wants_cancel and _part_of_day(norm) and \
+            not _contains_any(norm, ("cancelar", "anular",
+                                     "asistir")):
+        wants_cancel = False
     if not (in_change or wants_cancel or wants_move):
         return None
     # A question about cancelling/changing is information, not an
@@ -9531,6 +9971,20 @@ def _change_cancel_reply(norm, state, text, sender):
             "ahora; cuando lo sepas nos escribes y lo vemos."],
             dict(state, stage="done", change_appointment=None,
                  change_period=None, booking_slots=[]))
+    if in_change and offered:
+        # A choice of an offered slot closes before any period
+        # re-reading can turn "5 de enero" / "el martes" into a
+        # fresh search (same Valeria class, move flow).
+        _early = _offered_slot_choice(
+            norm, text, offered, state.get("pending_slot_time"))
+        if _early is not None and _early[0] in ("slot", "exact"):
+            if _early[0] == "slot":
+                return _execute_move(
+                    state, sender, text, appt,
+                    date.fromisoformat(_early[1]["date"]),
+                    _early[1]["time"])
+            return _execute_move(state, sender, text, appt,
+                                 _early[1], _early[2])
     if period_new and not time_str:
         # A named period redefines the move. With a part already
         # known (this message or earlier) offer real slots inside
@@ -9578,6 +10032,36 @@ def _change_cancel_reply(norm, state, text, sender):
                 dict(state, part=part), sender, text, appt,
                 tc.get("period") or stored_period, part)
     if in_change and offered:
+        # Offered-slot choice, same family as reserva (audit
+        # 29 Dec 2026): "la primera", "la última", "ese" /
+        # "perfecto" of a single slot, "el martes", "el 5",
+        # "11am" looped on "¿Cuál de esos huecos te viene
+        # mejor?" or re-searched the nearest Tuesday.
+        _choice = _offered_slot_choice(
+            norm, text, offered, state.get("pending_slot_time"))
+        if _choice is not None:
+            if _choice[0] == "slot":
+                slot = _choice[1]
+                return _execute_move(
+                    state, sender, text, appt,
+                    date.fromisoformat(slot["date"]), slot["time"])
+            if _choice[0] == "exact":
+                return _execute_move(state, sender, text, appt,
+                                     _choice[1], _choice[2])
+            if _choice[0] == "ask_day":
+                return _wrap([
+                    "Disculpa, ¿de qué día me estás hablando?"],
+                    dict(state, pending_slot_time=_choice[1]))
+            narrowed = _choice[1]
+            _authorize_confirmation(
+                state, appt.get("id"), appt.get("date"),
+                appt.get("time"), kind="existing", sender=sender)
+            return _wrap([
+                "Tengo hueco %s. ¿Cuál te viene mejor?"
+                % _format_slot_options(narrowed)],
+                dict(state, stage="change_slots",
+                     change_appointment=appt,
+                     booking_slots=narrowed))
         # Bare number matching an offered hour closes that slot.
         bare = re.fullmatch(r"(\d{1,2})(?:\s*(?:hs|h))?", norm.strip())
         if bare:
@@ -9654,18 +10138,22 @@ def _change_cancel_reply(norm, state, text, sender):
         return _offer_change_slots(
             state, sender, text, appt,
             day, part or state.get("part"))
-    if part or _temporal_constraints(state).get("weekdays") or \
+    if part or depends or \
+            _temporal_constraints(state).get("weekdays") or \
             _temporal_constraints(state).get("time") or \
             _temporal_constraints(state).get("time_min") or \
             _temporal_constraints(state).get("time_max"):
         # Part/time/weekday only: search upcoming slots inside
         # those restrictions, never just the cita's own day.
+        # No-preference ("me da igual", Cristina family) is an
+        # answer too: mixed real slots, never the part question
+        # repeated (audit 29 Dec 2026, move flow).
         return _offer_change_period_slots(
             state, sender, text, appt,
             _temporal_constraints(state).get("period") or {
                 "start": _madrid_now().date(), "end": None,
                 "label": None},
-            part or state.get("part"))
+            None if depends else part or state.get("part"))
     if stage == "change_part":
         # She has not answered the part yet. If a period is
         # stored, acknowledge it instead of repeating the bare
@@ -9725,6 +10213,17 @@ def _reminder_reply_action(norm):
                  "no puedo ir", "quiero cancelar",
                  "quiero cancelar la cita"):
             return "NO PODRA ASISTIR / CANCELAR"
+    # Audit 29 Dec 2026: "vale, confirmo gracias" answered to a
+    # reminder fell through to the zones question. A short
+    # message whose point is "confirmo" registers silently;
+    # "te confirmo mañana/luego" is postponement, not Confirmo.
+    _words = norm.split()
+    if "confirmo" in _words and len(_words) <= 5 and \
+            not _contains_any(norm, (
+                "mover", "cancelar", "te confirmo manana",
+                "te confirmo luego", "confirmo manana",
+                "confirmo luego", "no confirmo")):
+        return "CONFIRMO"
     return None
 
 

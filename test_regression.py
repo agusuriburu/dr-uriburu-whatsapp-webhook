@@ -4722,4 +4722,161 @@ check("prompt cierre pelado sin derivar",
       "cierre pelado sin pregunta" in bot._claude_system_prompt(
           {}, "geniaaal!"))
 
+# Valeria +34627114070, 29 Dec 2026 14:20 Madrid: ofrecidos
+# martes 5 enero 11:00 / jueves 7 19:00 / viernes 8 16:30,
+# respondio "Martes 5 de Enero a las 11:00am es perfecto" y Alba
+# re-ofrecio ese mismo hueco preguntando "¿Cuál te viene mejor?"
+# (la palabra del mes convirtio la eleccion en busqueda nueva).
+# Agustin: "Que no puede volver a suceder" + auditoria de
+# errores similares en todo el bot. Eleccion ya dada cierra y
+# avanza en todas sus variantes, nunca re-ofrece ni repregunta.
+def _mock_slots_valeria(day):
+    base = datetime(day.year, day.month, day.day, 9, 30,
+                    tzinfo=timezone.utc)
+    return [{"from_utc": (base + timedelta(minutes=15 * i)).isoformat(),
+             "available": True} for i in range(38)]
+bot._docfav_day_slots = _mock_slots_valeria
+bot._docfav_is_start_free = lambda d, t, dur=30: True
+_VAL_SLOTS = [{"date": "2027-01-05", "time": "11:00"},
+              {"date": "2027-01-07", "time": "19:00"},
+              {"date": "2027-01-08", "time": "16:30"}]
+_VAL_ST = {"stage": "slots", "topic": "reserva", "greeted": True,
+           "booking_slots": _VAL_SLOTS, "booking_date": "2027-01-05",
+           "history": ["x"]}
+import copy as _copy
+for _m, _d, _t in [
+        ("Martes 5 de Enero a las 11:00am es perfecto",
+         "2027-01-05", "11:00"),
+        ("5 de enero a las 11:00", "2027-01-05", "11:00"),
+        ("jueves 7 de enero a las 19:00", "2027-01-07", "19:00"),
+        ("el martes", "2027-01-05", "11:00"),
+        ("el jueves", "2027-01-07", "19:00"),
+        ("la última", "2027-01-08", "16:30"),
+        ("el último", "2027-01-08", "16:30"),
+        ("la primera", "2027-01-05", "11:00"),
+        ("11am", "2027-01-05", "11:00"),
+        ("7pm", "2027-01-07", "19:00"),
+        ("el de las 11", "2027-01-05", "11:00"),
+        ("el 5", "2027-01-05", "11:00"),
+        ("5 de enero", "2027-01-05", "11:00"),
+        ("11:00", "2027-01-05", "11:00"),
+        ("El martes 5 a las 11", "2027-01-05", "11:00")]:
+    _r, _st = bot.generate_replies(_m, _copy.deepcopy(_VAL_ST),
+                                   sender=None)
+    check("valeria eleccion cierra " + _m,
+          _st.get("stage") == "name"
+          and _st.get("booking_date") == _d
+          and _st.get("booking_time") == _t
+          and "¿Cuál te viene mejor?" not in _join(_r))
+# Precio + eleccion: responde precio Y avanza, no re-ofrece.
+_r, _st = bot.generate_replies(
+    "el martes 5 de enero a las 11 cuánto cuesta?",
+    _copy.deepcopy(_VAL_ST), sender=None)
+check("valeria precio+eleccion",
+      _st.get("stage") == "name" and "30 euros" in _join(_r)
+      and "¿Cuál te viene mejor?" not in _join(_r))
+# Un solo hueco ofrecido: aceptacion pelada cierra.
+for _m in ["ese", "perfecto", "sí", "vale", "me viene bien"]:
+    _r, _st = bot.generate_replies(
+        _m, dict(_VAL_ST, booking_slots=[_VAL_SLOTS[0]]),
+        sender=None)
+    check("aceptacion hueco unico " + _m,
+          _st.get("stage") == "name"
+          and _st.get("booking_time") == "11:00")
+# Periodo nuevo no es eleccion: se busca, no se cierra el ofrecido.
+_r, _st = bot.generate_replies("mejor en febrero",
+                               _copy.deepcopy(_VAL_ST), sender=None)
+check("periodo nuevo no cierra ofrecido",
+      _st.get("stage") == "slots"
+      and _st.get("booking_date", "").startswith("2027-02"))
+# Dia+hora directo en etapa franja/dia: avanza, no re-ofrece uno.
+for _stage in ["part", "day"]:
+    _r, _st = bot.generate_replies(
+        "el martes 5 de enero a las 11:00",
+        {"stage": _stage, "topic": "reserva", "greeted": True,
+         "part_asked": True, "history": ["x"]}, sender=None)
+    check("dia+hora directo " + _stage,
+          _st.get("stage") == "name"
+          and _st.get("booking_time") == "11:00")
+# Franja en sus palabras: temprano / despues del trabajo / evenings.
+for _m, _part in [("temprano", "mañana"),
+                  ("a primera hora", "mañana"),
+                  ("después del trabajo", "tarde"),
+                  ("al salir del trabajo", "tarde"),
+                  ("evenings", "tarde")]:
+    check("franja " + _m, bot._part_of_day(bot._norm(_m)) == _part)
+    _r, _st = bot.generate_replies(
+        _m, {"stage": "part", "topic": "reserva", "greeted": True,
+             "part_asked": True, "history": ["x"]}, sender=None)
+    check("franja ofrece en franja " + _m,
+          _st.get("stage") == "slots" and bool(_st.get("booking_slots"))
+          and all((s["time"] < "14:00") == (_part == "mañana")
+                  for s in _st["booking_slots"]))
+# Nombre partido en dos mensajes + telefono pegado.
+_st = {"stage": "name", "topic": "reserva", "greeted": True,
+       "booking_date": "2027-01-05", "booking_time": "11:00",
+       "history": ["x"]}
+_r, _st = bot.generate_replies("Valeria", _st, sender=None)
+_r, _st = bot.generate_replies("Dávila", _st, sender=None)
+check("nombre partido se combina",
+      _st.get("booking_fullname") == "Valeria Dávila")
+# Zona "todo" y resultado "que se noten" no repreguntan.
+check("botox todo es 3 zonas",
+      bot._zone_count(bot._norm("todo")) == 3)
+_r, _st = bot.generate_replies(
+    "todo", {"stage": "asked", "topic": "botox", "greeted": True,
+             "history": ["x"]}, sender=None)
+check("botox todo informa", "¿En qué zona" not in _join(_r))
+_r, _st = bot.generate_replies(
+    "que se noten un poco",
+    {"stage": "asked", "topic": "labios", "greeted": True,
+     "history": ["x"]}, sender=None)
+check("labios que se noten informa",
+      "¿Qué resultado buscas" not in _join(_r))
+# Periodos relativos y parte del mes.
+for _m in ["en dos semanas", "en una semana", "en 10 días",
+           "dentro de un mes", "a finales de enero",
+           "a principios de enero", "mediados de enero"]:
+    check("periodo " + _m,
+          bot._period_constraint(bot._norm(_m)) is not None)
+# Precio variante "vale cuánto".
+_r, _st = bot.generate_replies("vale cuánto el botox en frente?",
+                               {"history": ["x"]}, sender=None)
+check("precio vale cuanto", "270" in _join(_r))
+# Mover/cancelar en sus palabras + negacion no actua.
+_CITA_ST = {"patient_name": "Ana", "is_patient": True,
+            "client_id": "cli-1", "patient_checked": True,
+            "next_appointment": {"id": "appt-1",
+                                 "date": "2026-12-30",
+                                 "time": "17:00", "duration": 30,
+                                 "client_id": "cli-1",
+                                 "service_id": "svc-1",
+                                 "service": "valoración"},
+            "greeted": True, "next_date": "2026-12-30",
+            "next_time": "17:00", "history": ["x"],
+            "change_appointment": {
+                "id": "appt-1", "date": "2026-12-30",
+                "time": "17:00", "duration": 30,
+                "client_id": "cli-1", "service_id": "svc-1",
+                "service": "valoración"}}
+for _m in ["se puede pasar para otro día?", "me la mueves a enero?"]:
+    _r, _st = bot.generate_replies(_m, _copy.deepcopy(_CITA_ST),
+                                   sender=None)
+    check("mover frase " + _m,
+          _st.get("stage") in ("change_part", "change_slots"))
+check("confirmo con vale gracias silencio",
+      bot.generate_replies("vale, confirmo gracias", {},
+                           sender=None)[0] == [])
+check("te confirmo manana no es confirmo",
+      bot._reminder_reply_action(
+          bot._norm("te confirmo mañana")) is None)
+# change_part sin preferencia ofrece mixto, no repregunta franja.
+_r, _st = bot.generate_replies(
+    "me da igual",
+    dict(_CITA_ST, stage="change_part"), sender=None)
+check("mover me da igual ofrece huecos",
+      _st.get("stage") == "change_slots"
+      and bool(_st.get("booking_slots")))
+
+
 sys.exit(1 if fails else 0)

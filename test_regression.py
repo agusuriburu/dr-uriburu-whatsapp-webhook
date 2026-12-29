@@ -4662,4 +4662,64 @@ check("prompt UNKNOWN parcial no pierde lo respondible",
       and "nunca pierde lo respondible"
       in bot._claude_system_prompt({}, _LEILA))
 
+
+# Mireia Pando, 29 Dec 2026 10:59 Madrid: "geniaaal!" pelado, con
+# cita ya agendada, recibio re-presentacion + derivacion al doctor
+# para "revisar y confirmar" algo que nunca pregunto. Cierre
+# pelado = acuse breve determinista en ambos motores, sin
+# presentarse, sin derivar, sin escalar/cerrar el bot, tenga o
+# no cita. Variantes alargadas/signos/emoji y ES/EN; negativos:
+# con pregunta o pedido no es cierre, y en etapa de reserva
+# "vale/perfecto" sigue respondiendo la pregunta pendiente.
+_MIREIA_ST = {"patient_name": "Mireia", "is_patient": True,
+              "next_date": "2027-01-05", "next_time": "14:00",
+              "history": ["x"]}
+for _m in ["geniaaal!", "genial!", "¡Genial!", "perfecto!",
+           "perfectooo", "vale", "ok!", "gracias!!",
+           "muchas graciasss", "buenísimo", "qué bueno!",
+           "me encanta", "de acuerdo", "listo, gracias",
+           "great!", "perfect!", "thanks!!", "sounds good"]:
+    _r, _st = bot.generate_replies(_m, dict(_MIREIA_ST),
+                                   sender=None)
+    check("cierre pelado script " + _m,
+          len(_r) == 1 and "Alba" not in _r[0]
+          and "doctor" not in _r[0].lower()
+          and _st.get("stage") == "done"
+          and not _st.get("takeover_until"))
+_orig_claude_cierre = bot._claude_call
+try:
+    bot._claude_call = lambda system, user: (
+        "Hola Mireia. Un gusto, soy Alba, la asistente del doctor.")
+    for _m in ["geniaaal!", "perfecto!", "vale", "gracias!!"]:
+        _r, _st, _eng = bot.generate_replies_claude(
+            _m, dict(_MIREIA_ST), sender=None)
+        check("cierre pelado claude con cita " + _m,
+              len(_r) == 1 and "Alba" not in _r[0]
+              and "doctor" not in _r[0].lower()
+              and _st.get("stage") == "done"
+              and not _st.get("takeover_until"))
+    # Paciente con cita que SI pregunta: Brenda intacta, deriva.
+    _q = "¿Tengo que llevar algo el día de la cita?"
+    _r, _st, _eng = bot.generate_replies_claude(
+        _q, dict(_MIREIA_ST, greeted=True), sender=None)
+    check("con cita y pregunta sigue derivando",
+          "le paso la conversación al doctor" in _join(_r))
+finally:
+    bot._claude_call = _orig_claude_cierre
+check("cierre con pregunta no es acuse",
+      bot._pure_closing_ack_reply(
+          bot._norm("genial, ¿cuánto cuesta?"), {},
+          "genial, ¿cuánto cuesta?") is None)
+check("cierre con pedido no es acuse",
+      bot._pure_closing_ack_reply(
+          bot._norm("genial, quiero una cita"), {},
+          "genial, quiero una cita") is None)
+for _stage in ["part", "slots", "name", "asked"]:
+    check("vale en etapa " + _stage + " no secuestrado",
+          bot._pure_closing_ack_reply(
+              "vale", {"stage": _stage}, "vale") is None)
+check("prompt cierre pelado sin derivar",
+      "cierre pelado sin pregunta" in bot._claude_system_prompt(
+          {}, "geniaaal!"))
+
 sys.exit(1 if fails else 0)

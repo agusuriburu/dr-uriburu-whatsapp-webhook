@@ -7280,6 +7280,82 @@ def _agreement_close_reply(norm, state):
     return None
 
 
+# Cierre pelado (Agustin, criterio vigilante 27 dic 2026; caso
+# Mireia Pando +34695997851, 29 dic 2026 10:59 Madrid): "geniaaal!"
+# sin pregunta ni pedido recibio re-presentacion + derivacion al
+# doctor ("le paso la conversacion... para que lo revise y te
+# confirme") porque el cierre determinista era una lista exacta
+# de frases con gracias y el mensaje pelado caia al modelo;
+# encima, tener cita (next_date) agregaba la derivacion sin
+# importar que no hubiera nada que revisar. Un cierre/aprobacion/
+# agradecimiento pelado - tambien alargado ("geniaaal",
+# "graciasss"), con signos o emoji, ES/EN - es solo un acuse
+# breve: sin presentarse, sin derivar, sin REVISAR y sin cerrar
+# el bot, tenga o no cita. Nunca secuestra una etapa de reserva
+# donde "vale/perfecto" responde una pregunta pendiente, ni un
+# mensaje con pregunta o pedido (eso se responde/deriva como
+# siempre, regla Brenda paciente-con-cita incluida).
+_CLOSING_CORE = {
+    "genial", "perfecto", "perfecta", "vale", "ok", "listo",
+    "lista", "gracias", "buenisimo", "buenisima", "excelente",
+    "maravilloso", "maravillosa", "estupendo", "estupenda",
+    "fantastico", "fantastica", "dale", "hecho", "super",
+    "great", "perfect", "thanks", "awesome", "amazing",
+    "wonderful", "excellent", "lovely", "brilliant",
+}
+_CLOSING_ALLOWED = _CLOSING_CORE | {
+    "muy", "mucho", "mucha", "muchas", "muchos", "mil", "de", "acuerdo", "me",
+    "encanta", "gusta", "alegro", "que", "bueno", "buena",
+    "bien", "suena", "parece", "tan", "total", "totalmente",
+    "thank", "you", "so", "much", "sounds", "good",
+}
+_CLOSING_PHRASES = (
+    ("me", "encanta"), ("que", "bueno"), ("que", "bien"),
+    ("me", "alegro"), ("de", "acuerdo"), ("sounds", "good"),
+    ("thank", "you"),
+)
+
+
+def _pure_closing_ack_reply(norm, state, text=""):
+    """Bare closing/approval/thanks with nothing asked: brief ack
+    text or None. See Mireia comment above."""
+    if state.get("stage") in ("part", "day", "slots", "name",
+                              "motive", "motive_part", "motive_day",
+                              "asked", "switch", "change_slots",
+                              "change_part"):
+        return None
+    if "?" in (text or "") or "¿" in (text or ""):
+        return None
+    raw_words = [w for w in norm.split() if w]
+    if not raw_words or len(raw_words) > 6:
+        return None
+    # Elongated spellings ("geniaaal", "graciasss") match their
+    # squeezed form; legitimate double letters ("good") still
+    # match unsqueezed, so both forms are checked.
+    def _sq(w):
+        return re.sub(r"(.)\1+", r"\1", w)
+    words = [_sq(w) for w in raw_words]
+    allowed_sq = {_sq(w) for w in _CLOSING_ALLOWED}
+    if any(w not in _CLOSING_ALLOWED and _sq(w) not in allowed_sq
+           for w in raw_words):
+        return None
+    joined = " ".join(words)
+    core_sq = {_sq(w) for w in _CLOSING_CORE}
+    if not (set(words) & core_sq) and not any(
+            " ".join(_sq(w) for w in ph) in joined
+            for ph in _CLOSING_PHRASES):
+        return None
+    if set(words) & {"gracias", "thanks", "thank"}:
+        if set(words) & {"thanks", "thank"} or _lang_en(state):
+            return "You're welcome! Let me know if you need anything 😊"
+        return "¡De nada! Si te surge cualquier duda, aquí estoy 😊"
+    if set(words) & {"great", "perfect", "awesome", "amazing",
+                     "wonderful", "excellent", "lovely",
+                     "brilliant", "sounds"} or _lang_en(state):
+        return "Great! Let me know if you need anything 😊"
+    return "¡Me alegro! Cualquier duda que tengas, me escribes 😊"
+
+
 
 # --- Multiintención / precio en contexto (Agustin, 26 Dec 2026,
 # caso Sheila BT) -------------------------------------------------
@@ -9793,11 +9869,9 @@ def generate_replies(text, state=None, sender=None):
 
     # 2. Closing: the whole message is just thanks / done. Warm
     # close, no question. (Thanks WITH a question still get an answer.)
-    if norm.strip() in ("gracias", "muchas gracias", "listo",
-                        "listo muchas gracias", "muchas gracias listo",
-                        "vale gracias", "perfecto gracias",
-                        "genial gracias", "ok gracias"):
-        return ["¡De nada! Si te surge cualquier duda, aquí estoy 😊"], dict(state, stage="done", greeted=True)
+    _ack = _pure_closing_ack_reply(norm, state, text)
+    if _ack:
+        return [_ack], dict(state, stage="done", greeted=True)
     agreement = _agreement_close_reply(norm, state)
     if agreement:
         return [agreement], dict(state, stage="done", greeted=True)
@@ -10556,7 +10630,7 @@ def _claude_system_prompt(state, text):
 
         "- INTELIGENCIA CONVERSACIONAL, DISPONIBILIDAD Y RESPUESTAS MULTIINTENCIÓN (Agustin, 26 de diciembre de 2026, caso Sheila BT; se SUMA a todo lo anterior, no lo reemplaza): si en contexto de reserva preguntas mañanas o tardes y la paciente responde una franja ('Por la mañana'), registra esa preferencia y consulta Docfav automáticamente: ofrece hasta tres alternativas reales con fecha y hora en esa franja, dentro de cualquier periodo ya dado, y pregunta cuál le viene mejor. Nunca vuelvas a preguntar qué día si ya tienes información suficiente para consultar la agenda, nunca inventes huecos ni ofrezcas ocupados, y si dentro de todas sus restricciones no hay hueco, explícalo y espera sus instrucciones, sin ofrecer otra franja ni otra fecha por iniciativa propia. Caso exacto Sheila: labios, pinchada en 2023, más volumen, 'Por la mañana'. Incorrecto: '¿Qué día te vendría bien?'. Correcto: tres mañanas reales fecha+hora. Si luego dice 'Quería saber primero el precio', el precio es el del tratamiento en contexto (labios 290€, revisión o retoque 15/20 días): incorrecto responder solo los 30 euros de reserva y repetir el día; correcto responder el precio del tratamiento diferenciado y retomar con las opciones reales de su franja sin repreguntar día ni franja. Identifica siempre el tratamiento del historial antes de responder un precio y nunca lo sustituyas por valoración o reserva; diferencia solo lo que corresponda o se pregunte: tratamiento, valoración gratuita, reserva/seña 30€, pago y disponibilidad si también busca reservar. La seña no se mete sin que corresponda (cierre de reserva o coste de valoración/reserva preguntado). Botox sigue zona primero antes de precio. Varios tratamientos: un mensaje por tratamiento, en orden, precio de cada uno diferenciado. Detecta todas las intenciones simultáneas del mensaje y del historial (tratamiento, precio, preferencia horaria, disponibilidad, reserva, pago, antecedentes) y resuelve todas las que puedas con la información disponible, sin centrarte solo en la última frase; si algo no se puede responder con la base, deriva una sola vez sin perder lo demás respondible. Antes de cada respuesta recupera contexto, datos ya dados, preguntas pendientes y preferencias: no repitas preguntas ni hagas repetir información, y conversa natural, no formulario rígido. Información pura sin interés de cita no dispara opciones; postergar/cerrar/comparar precios sigue sin empuje; quien ya tiene cita no recibe otra; día concreto nombrado recibe opciones de ese día; cambio de preferencia reofrece en la nueva franja conservando el periodo.\n"
         "- FLUJO DE PAGOS (Agustin, 26 de diciembre de 2026; se SUMA a todo lo anterior): si pregunta precio y formas de pago, explica el precio total del tratamiento en contexto, la seña de 30 € que se descuenta del tratamiento (se devuelve si acude y no se realiza nada) y que se puede pagar con tarjeta o por Bizum. NUNCA envíes el enlace de Stripe en ese momento ni lo pegues en una respuesta de precio/pago: el enlace se envía solo cuando la paciente ya eligió cita y se formaliza la reserva (confirmación tras crear y verificar la cita en Docfav), una sola vez por cita; solo se reenvía si lo pide explícitamente otra vez. Enviar el enlace no significa que la seña esté pagada: queda pendiente hasta verificación fiable de Stripe, nunca des por pagada una seña por haber enviado el enlace ni por un comprobante sin verificar. Bizum sigue como hasta ahora. Precios y condiciones comerciales no cambian.\n"
-        "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación.\n"
+        "- Cierre sin presentación (Agustin, 16 de diciembre de 2026, caso Pepi reseña): si la clínica le pidió algo (por ejemplo una reseña) y la paciente acepta, responde solo Genial, muchas gracias. Quedamos atentos. Sin saludo, sin presentarte, sin pregunta nueva. En general, si la paciente ya respondió algo que no necesita nada más, no agregues nada y menos una presentación. Un cierre pelado sin pregunta ni pedido (geniaaal, perfecto, vale, ok, gracias, buenísimo, qué bueno, me encanta; también alargado o con signos) es solo un acuse breve: sin presentarte y sin derivar al doctor, aunque ya tenga cita; derivar es solo si pregunta o pide algo para revisar.\n"
         "- Pedir información no es pedir cita (Agustin, 16 de diciembre de 2026, caso Claudia Solé): si pide información y precios de rinomodelación y vitaminas faciales, responde la información primero, un mensaje por tratamiento, con el precio incluido porque lo pidió (rinomodelación 320 €, mesoterapia/vitaminas faciales 150 € por sesión). Nunca saltes a mañanas o tardes. Promociones: no inventes ninguna; si no hay en la base, dilo así.\n"
         "BASE DE ESTILO DE AGUSTIN (19 de diciembre de 2026, de sus "
         "conversaciones reales; información extra que debes analizar "
@@ -11057,11 +11131,10 @@ def generate_replies_claude(text, state=None, sender=None):
             _queue_unknown(sender, "REVISAR foto: " + text)
         return _wrap([PHOTO_REPLY], dict(state, stage="escalated", takeover_until=_takeover_until_iso())) + (
             "script-escalation",)
-    if norm.strip() in ("gracias", "muchas gracias", "listo",
-                        "listo muchas gracias", "muchas gracias listo",
-                        "vale gracias", "perfecto gracias",
-                        "genial gracias", "ok gracias"):
-        return (["¡De nada! Si te surge cualquier duda, aquí estoy 😊"], dict(state, stage="done", greeted=True), "script-escalation")
+    _ack = _pure_closing_ack_reply(norm, state, text)
+    if _ack:
+        return ([_ack], dict(state, stage="done", greeted=True),
+                "script-escalation")
     agreement = _agreement_close_reply(norm, state)
     if agreement:
         return ([agreement], dict(state, stage="done", greeted=True),
@@ -11161,7 +11234,8 @@ def generate_replies_claude(text, state=None, sender=None):
     if topics:
         state["topic"] = topics[-1]
         state["stage"] = "informed"
-    if state.get("next_date"):
+    if state.get("next_date") and not _pure_closing_ack_reply(
+            norm, state, text):
         # Agustin (14 December 2026, Brenda): patient already has
         # a cita -> answer only the question, close passing the
         # conversation to the doctor, and close the bot in this

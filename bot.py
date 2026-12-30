@@ -2552,11 +2552,29 @@ def _apply_assertions(facts, norm, state):
     if m:
         facts["timeframe"] = m.group(1)
         facts["timeframe_norm"] = m.group(1)
+    # Bea Ivanow, 30 Dec 2026: form zone "Contorno de ojos" +
+    # "No labios / Lo que me aconseje Dr!" in the same batch.
+    # The form boilerplate "me gustaria recibir mas informacion"
+    # armed this assertion and the negated word "labios" became
+    # the topic, so Alba asked the Labios result question. A
+    # negated treatment is a correction: it removes that topic
+    # from the known facts and never creates interest in it.
+    _negated = _negated_topics(norm)
+    if _negated and facts.get("topics"):
+        _kept = [t for t in facts["topics"] if t not in _negated]
+        if _kept:
+            facts["topics"] = _kept
+            facts["zone"] = _kept[0]
+        else:
+            facts.pop("topics", None)
+            if facts.get("zone") in _negated:
+                facts.pop("zone", None)
     if _contains_any(norm, (
             "quiero", "me interesa", "me gustaria", "para los labios",
             "para labios", "i want", "interested in")):
         topics = _detect_topics(norm)
-        if "lips" in norm.split() and "labios" not in topics:
+        if "lips" in norm.split() and "labios" not in topics \
+                and "labios" not in _negated:
             topics.insert(0, "labios")
         if topics:
             facts["topics"] = topics
@@ -4191,6 +4209,11 @@ def _availability_question(norm):
         "tienes algo el", "teneis algo el", "tienen algo el",
         "hay algo el", "tienes algo para el",
         "disponibilidad hay", "alguna cita", "algun hueco",
+        # Bea Ivanow, 30 Dec 2026: "Dia y hora para que Bea y
+        # hablamos YA" is an explicit booking request, not
+        # information. Whole family, ES/EN.
+        "dia y hora", "que dia y hora", "dame dia", "dime dia",
+        "pasame dia", "day and time", "what day and time",
         "do you have any appointments", "do you have appointments",
         "any appointments", "appointments available",
         "availability", "available slots", "any slots",
@@ -6538,6 +6561,52 @@ def _topic_named(norm, topic):
     return bool(svc) and _contains_any(norm, svc["keywords"])
 
 
+def _topic_occurrence_negated(norm, idx, keyword):
+    """True when this mention is negated in place: "no labios",
+    "no quiero botox", "no me interesa ojeras", "not lips",
+    "labios no" at the end of the clause. A distant "no" ("quiero
+    labios, no me lo hice nunca") does not negate the topic."""
+    before = norm[:idx].rstrip()
+    if re.search(r"(?:^|\s)(?:no|not|never|nunca|sin)"
+                 r"(?:\s+(?:quiero|me\s+interesa|es|seria|"
+                 r"want|interested\s+in))?\s*$",
+                 before):
+        return True
+    after = norm[idx + len(keyword):]
+    if after.startswith("s ") or after == "s":
+        after = after[1:]  # plural of the same keyword
+    # Postposed negation only at the end ("labios no"): mid
+    # sentence the comma is lost in _norm and "labios no,
+    # ojeras si" must not negate ojeras.
+    return bool(re.match(r"\s+no\s*$", after))
+
+
+def _negated_topics(norm):
+    """Topics named only to reject them ("No labios")."""
+    negated = []
+    groups = [(("labios", "labio", "lips"), "labios"),
+              (BOTOX_KEYWORDS, "botox")]
+    groups += [(tuple(svc["keywords"]), svc["name"])
+               for svc in SERVICES
+               if svc["name"] not in ("Valoración", "Revisión",
+                                      "Labios")]
+    for keywords, topic in groups:
+        seen = positive = False
+        for k in keywords:
+            start = 0
+            while True:
+                idx = norm.find(k, start)
+                if idx == -1:
+                    break
+                seen = True
+                if not _topic_occurrence_negated(norm, idx, k):
+                    positive = True
+                start = idx + len(k)
+        if seen and not positive and topic not in negated:
+            negated.append(topic)
+    return negated
+
+
 def _detect_topics(norm):
     """Every topic named in the message, in order of first mention.
 
@@ -6549,11 +6618,22 @@ def _detect_topics(norm):
     found = []
 
     def _add(keywords, topic, haystack):
+        # Bea Ivanow, 30 Dec 2026: a negated mention ("No
+        # labios") is not interest in that treatment. Only a
+        # positive mention counts; a positive mention elsewhere
+        # in the same message still counts.
         best = None
         for k in keywords:
-            idx = haystack.find(k)
-            if idx != -1 and (best is None or idx < best):
-                best = idx
+            start = 0
+            while True:
+                idx = haystack.find(k, start)
+                if idx == -1:
+                    break
+                if not _topic_occurrence_negated(
+                        haystack, idx, k) and (
+                        best is None or idx < best):
+                    best = idx
+                start = idx + len(k)
         if best is not None:
             found.append((best, topic))
 
@@ -9189,6 +9269,8 @@ def _booking_intent(norm, state, text, topics, sender=None):
                                      "teneis citas", "tienen citas",
                                      "hay citas",
                                      "necesito una cita",
+                                     "dia y hora", "que dia y hora",
+                                     "day and time",
                                      "book", "appointment",
                                      "availability")):
         return (None, state)
@@ -9306,6 +9388,8 @@ def _booking_intent(norm, state, text, topics, sender=None):
         state["topic"] = "reserva"
         state["stage"] = state.get("stage") or "slots"
         return _reserva_reply(norm, state, text, sender)
+    # Bea, 30 Dec 2026: form boilerplate "mas informacion"
+    # must not block real options when she asks day/time.
     if _availability_pattern(norm) and not _avail_q:
         pass  # pattern route below handles stated days/parts
     elif (_avail_q and not (_resolve_day(text, norm) is not None
@@ -9316,8 +9400,10 @@ def _booking_intent(norm, state, text, topics, sender=None):
             "cita", "citas", "hueco", "reservar",
             "agendar", "quiero", "puedo venir", "venir",
             "appointment", "appointments", "book", "available",
-            "availability"))))) and \
-            not _contains_any(norm, ("informacion", "promocion")):
+            "availability"))))) and not (_contains_any(norm, ("informacion", "promocion"))
+                 and not _contains_any(norm, (
+                     "dia y hora", "que dia y hora",
+                     "day and time"))):
         if topics:
             state["booking_for"] = topics[0]
             state["topics"] = topics
@@ -12024,6 +12110,13 @@ def _validate_replies(texts, text, state, sender=None):
                     "se lo ha realizado anteriormente",
                     "have you had", "first time",
                     "previous treatment")):
+            return True
+        if "labios" in _negated_topics(norm) and \
+                _contains_any(pn, (
+                    "hidratacion altura o volumen",
+                    "resultado te gustaria conseguir en los labios",
+                    "resultado buscas en los labios",
+                    "hydration height or volume")):
             return True
         if (_facts_v.get("result") or state.get("result")) and \
                 _contains_any(pn, (

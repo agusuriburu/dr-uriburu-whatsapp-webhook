@@ -4944,4 +4944,59 @@ check("Delmi precio seguimiento sin repregunta",
       "270" in _join(_r2) and "¿En qué zona" not in _join(_r2))
 
 
+# Bea Ivanow, 30 Dec 2026: formulario zona "Contorno de ojos",
+# primera vez, lo antes posible + "No labios / Lo que me
+# aconseje Dr!" + "Dia y hora para que Bea y hablamos YA" en el
+# mismo lote. Alba pregunto el resultado de labios: el "me
+# gustaria" del formulario armo la asercion y el tema negado
+# "labios" se volvio el tema; el pedido de dia y hora se ignoro.
+# Familia: tema negado nunca crea interes (y borra el previo),
+# "dia y hora" es reserva con huecos reales en el mismo mensaje.
+_FORM_BEA = (
+    "¡Hola! He completado el formulario y me gustaría recibir "
+    "más información sobre vuestro negocio.\n\n"
+    "Phone number: +34620564246\nFull name: Bea Ivanow\n"
+    "Estamos en Barcelona ¿Vives cerca o puedes acercarte sin "
+    "problemas a nuestro centro?: Sí, estoy cerca\n"
+    "¿Te has realizado algún tratamiento de medicina estética "
+    "anteriormente?: No, jamás\n"
+    "¿Cuándo te gustaría hacerte el tratamiento?: "
+    "Lo antes posible\n"
+    "¿Que zona te gustaría tratar mas específicamente?: "
+    "Contorno de ojos")
+_r, _st = bot.generate_replies(
+    _FORM_BEA + "\nNo labios\nLo que me aconseje Dr!\n"
+    "Dia y hora para que Bea y hablamos \nYA", {}, sender=None)
+check("Bea no labios dia y hora ofrece huecos",
+      "labios: hidratación" not in _join(_r)
+      and "tengo hueco" in _join(_r)
+      and bool(_st.get("booking_slots"))
+      and (_st.get("known_facts") or {}).get("zone_text")
+      == "Contorno de ojos"
+      and "labios" not in (
+          (_st.get("known_facts") or {}).get("topics") or []))
+_r, _st = bot.generate_replies(_FORM_BEA, {}, sender=None)
+check("Bea formulario solo eco zona sin labios",
+      "contorno de ojos" in _join(_r)
+      and "labios" not in _join(_r))
+for _m, _exp in [("No labios, quiero ojeras", ["Ojeras"]),
+                 ("no quiero botox, quiero labios", ["labios"]),
+                 ("quiero labios, no me lo hice nunca", ["labios"]),
+                 ("not lips, under eyes please", ["Ojeras"]),
+                 ("labios no", [])]:
+    check("tema negado no crea interes: " + _m,
+          bot._detect_topics(bot._norm(_m)) == _exp)
+check("dia y hora es disponibilidad",
+      bot._availability_question(
+          bot._norm("¿Qué día y hora tenéis?"))
+      and bot._availability_question(
+          bot._norm("What day and time do you have?")))
+_out = bot._validate_replies(
+    ["¿Qué resultado te gustaría conseguir en los labios: "
+     "hidratación, altura o volumen?"],
+    "No labios, contorno de ojos", {})
+check("validador sin resultado labios negado",
+      "hidratación" not in _join(_out))
+
+
 sys.exit(1 if fails else 0)

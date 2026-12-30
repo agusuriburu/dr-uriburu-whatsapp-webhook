@@ -4879,4 +4879,69 @@ check("mover me da igual ofrece huecos",
       and bool(_st.get("booking_slots")))
 
 
+
+# Delmi Verdú, 30 Dec 2026: formulario frente y entrecejo,
+# primera vez, en 1 mes. Alba reconoció la zona y la repreguntó
+# ("¿En qué zona te gustaría trabajar el Botox?") porque la zona
+# del formulario nunca pasaba a state["zones"]. Familia: zona
+# Botox ya dada en formulario (ES/EN, una o varias) se reconoce,
+# se explica sin precio y se orienta; sin zona sí se pregunta.
+def _form_botox(zone, when="En 1 mes"):
+    return ("¡Hola! He completado el formulario y me gustaría "
+            "recibir más información sobre vuestro negocio.\n\n"
+            "Estamos en Barcelona ¿Vives cerca o puedes acercarte "
+            "sin problemas a nuestro centro?: Sí, estoy cerca\n"
+            "¿Te has realizado algún tratamiento de medicina "
+            "estética anteriormente?: No, jamás\n"
+            "¿Cuándo te gustaría hacerte el tratamiento?: "
+            + when + "\n"
+            "¿Que zona te gustaría tratar mas específicamente?: "
+            + zone + "\n"
+            "Phone number: +34678441334\n"
+            "Full name: Delmi Verdú")
+_r, _st = bot.generate_replies(
+    _form_botox("Frente y entrecejo"), {}, sender=None)
+check("Delmi formulario no repregunta zona",
+      "¿En qué zona te gustaría trabajar el Botox?" not in _join(_r)
+      and "frente y entrecejo" in _join(_r)
+      and "toxina botulínica" in _join(_r)
+      and "270" not in _join(_r)
+      and "mañanas o por las tardes" in _join(_r)
+      and _st.get("zones") == ["frente", "entrecejo"])
+for _z, _exp in [("Patas de gallo", ["patas de gallo"]),
+                 ("Frente", ["frente"]),
+                 ("Entrecejo", ["entrecejo"]),
+                 ("Frente, entrecejo y patas de gallo",
+                  ["frente", "entrecejo", "patas de gallo"])]:
+    _r, _st = bot.generate_replies(_form_botox(_z), {}, sender=None)
+    check("formulario botox zona conocida " + _z,
+          "¿En qué zona" not in _join(_r)
+          and _st.get("zones") == _exp)
+_r, _st = bot.generate_replies(_form_botox("Botox"), {}, sender=None)
+check("formulario botox sin zona si pregunta",
+      "¿En qué zona te gustaría trabajar el Botox?" in _join(_r))
+_FORM_BOTOX_EN = (
+    "Hi! I have completed the form and I would like more "
+    "information.\nFull name: Jo\n"
+    "Previous treatment?: No, never\n"
+    "When would you like to do the treatment?: In 1 month\n"
+    "Which area would you like to treat?: "
+    "Forehead and frown lines")
+_r, _st = bot.generate_replies(_FORM_BOTOX_EN, {}, sender=None)
+check("formulario botox EN zona conocida",
+      "Which area would you like to treat with Botox?"
+      not in _join(_r)
+      and "What would you most like to improve?" not in _join(_r)
+      and "Botulinum toxin" in _join(_r)
+      and _st.get("zones") == ["frente", "entrecejo"])
+# La zona del formulario sobrevive en el seguimiento: precio
+# sin repreguntar zona.
+_r, _st = bot.generate_replies(
+    _form_botox("Frente y entrecejo"), {}, sender=None)
+_r2, _st2 = bot.generate_replies(
+    "¿Cuánto cuesta?", _st, sender=None)
+check("Delmi precio seguimiento sin repregunta",
+      "270" in _join(_r2) and "¿En qué zona" not in _join(_r2))
+
+
 sys.exit(1 if fails else 0)

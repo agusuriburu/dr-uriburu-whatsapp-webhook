@@ -765,6 +765,7 @@ SERVICES = [
 BOTOX_KEYWORDS = [
     "botox", "toxina botulinica", "toxina", "neuromodulador",
     "arrugas de la frente", "frente", "entrecejo", "patas de gallo",
+    "forehead", "frown", "glabella", "crows feet", "crow feet",
     "baby botox", "botox preventivo", "arrugas",
 ]
 BOTOX_WOMEN = {1: 220, 2: 270, 3: 320}
@@ -1447,7 +1448,17 @@ def _is_female(norm):
 
 
 def _named_zones(norm):
-    return [z for z in ("frente", "entrecejo", "patas de gallo") if z in norm]
+    # ES + EN form wording mapped to the canonical zone names
+    # (Delmi, 30 Dec 2026 family: a form zone already answered
+    # must be recognised in either language).
+    aliases = (("frente", ("frente", "forehead")),
+               ("entrecejo", ("entrecejo", "frown", "glabella",
+                              "between the eyebrows",
+                              "between eyebrows")),
+               ("patas de gallo", ("patas de gallo", "crows feet",
+                                   "crow feet")))
+    return [z for z, words in aliases
+            if any(w in (norm or "") for w in words)]
 
 
 def _zone_count(norm):
@@ -2591,6 +2602,21 @@ def _remember_known_facts(state, text):
         state["topics"] = facts["topics"]
         if not state.get("topic"):
             state["topic"] = facts["zone"]
+    # Delmi Verdú, 30 Dec 2026: form zone "Frente y entrecejo"
+    # was echoed in the ack and then re-asked ("¿En qué zona
+    # te gustaría trabajar el Botox?") because the form zone
+    # text never became state["zones"]. A zone answered in the
+    # form (or history) is known data: load it into state so
+    # no later handler re-asks it.
+    _form_zones = _named_zones(_norm(str(
+        facts.get("zone_text") or "")))
+    if _form_zones:
+        _known = list(state.get("zones") or [])
+        for _z in _form_zones:
+            if _z not in _known:
+                _known.append(_z)
+        state["zones"] = _known
+        facts["zones"] = _known
     return facts
 
 
@@ -2892,7 +2918,13 @@ def _form_context_reply(norm, state, text):
                     "hydration, height or volume?" if english else
                     "¿Qué resultado te gustaría conseguir en los "
                     "labios: hidratación, altura o volumen?")
-    elif topics == ["botox"] and not state.get("zones"):
+    elif topics == ["botox"] and not (
+            state.get("zones") or _named_zones(_norm(str(
+                facts.get("zone_text")
+                or form.get("zone_text") or "")))):
+        # Zone already answered in the form never re-asked
+        # (Delmi, 30 Dec 2026: "Frente y entrecejo" echoed,
+        # then the zone was asked again).
         question = ("Which area would you like to treat with Botox?"
                     if english else
                     "¿En qué zona te gustaría trabajar el Botox?")
@@ -2946,6 +2978,20 @@ def _form_context_reply(norm, state, text):
                 facts.get("zone_text") or form.get("zone_text")
                 or "")))
             info = _pomulos_mandibula_info(_zones, english)
+        if topics == ["botox"]:
+            _zt = str(facts.get("zone_text")
+                      or form.get("zone_text") or "")
+            _bz = _named_zones(_norm(_zt))
+            if _bz:
+                state["zones"] = _bz
+            info = ("Botulinum toxin relaxes the expression "
+                    "muscles, softening expression lines while "
+                    "keeping a natural result. It starts to "
+                    "show in 3 to 7 days, reaches its maximum "
+                    "around day 15 and usually lasts 3 to 4 "
+                    "months, with a review at 15 to 20 days."
+                    if english else
+                    _botox_explanation(_norm(_zt)))
         if topics == ["labios"]:
             info = ("El tratamiento de labios se realiza con "
                     "acido hialuronico y el resultado se ve al "
@@ -2954,7 +3000,7 @@ def _form_context_reply(norm, state, text):
                     "Lip treatment uses hyaluronic acid and the "
                     "result is visible right away, keeping it "
                     "natural.")
-        if english and topics and topics != ["labios"] and topics != [_FACIAL_SERVICE]:
+        if english and topics and topics not in (["labios"], ["botox"], [_FACIAL_SERVICE]):
             info = {
                 "Pómulos, mentón y mandíbula":
                     "With hyaluronic acid that area can be "
@@ -3099,7 +3145,9 @@ def _enough_context_known(state, facts):
     if zone == "labios":
         return bool(facts.get("result") or state.get("result"))
     if zone == "botox":
-        return bool(state.get("zones"))
+        return bool(state.get("zones") or facts.get("zones")
+                    or _named_zones(_norm(str(
+                        facts.get("zone_text") or ""))))
     return True
 
 
@@ -6061,9 +6109,13 @@ def _botox_reply_for(norm, state):
     # before any budget or information, duration included. Only a
     # named zone/count, zones already given in this conversation,
     # or a booking steer already under way goes past this question.
+    _facts = state.get("known_facts") or {}
     zones_known = (_zone_count(norm) is not None
                    or bool(_named_zones(norm))
-                   or bool(state.get("zones")))
+                   or bool(state.get("zones"))
+                   or bool(_facts.get("zones"))
+                   or bool(_named_zones(_norm(str(
+                       _facts.get("zone_text") or "")))))
     if not zones_known and not (
             state.get("stage") in ("informed", "priced") and (
                 _part_of_day(norm)
@@ -7851,6 +7903,10 @@ def _treatment_price_message(topic, norm, state):
         zones = _zone_count(norm)
         if zones is None:
             named = state.get("zones") or []
+            if not named:
+                _facts = state.get("known_facts") or {}
+                named = (_facts.get("zones") or _named_zones(
+                    _norm(str(_facts.get("zone_text") or ""))))
             zones = len(named) or None
         if zones is None:
             if _lang_en(state):

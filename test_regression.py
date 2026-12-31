@@ -1856,11 +1856,17 @@ check("EN postpone schedule + price: no slots",
       and "suits you best" not in _join(r)
       and "Whenever you're ready" in _join(r))
 bot._docfav_day_slots = _mock_realistic_slots
+# Fecha fijada: sin fijar, el 31 dic el próximo miércoles es
+# 6 ene (festivo en el mock) y el caso dejaba de probar la
+# reapertura. Lunes 28 dic -> miércoles 30 dic con hueco.
+bot._now = lambda: datetime(2026, 12, 28, 9, 0,
+                            tzinfo=timezone.utc)
 r, st = bot.generate_replies(
     "Aún no tengo mis horarios, ya te aviso. Mejor el miércoles",
     dict(_st_lab), sender="34668528028")
 check("reapertura explicita mejor el miercoles si huecos",
       "hueco el miércoles" in _join(r))
+bot._now = _orig_now
 out = bot._validate_replies(
     ["El tratamiento de labios tiene un valor de 290€.",
      "Sí, la próxima semana tengo hueco el miércoles 30 de "
@@ -4997,6 +5003,97 @@ _out = bot._validate_replies(
     "No labios, contorno de ojos", {})
 check("validador sin resultado labios negado",
       "hidratación" not in _join(_out))
+
+
+# Azucena +34680754547, 31 Dec 2026 10:01 Madrid: ofrecidos
+# martes 5 ene 12:30 / jueves 7 19:00 / viernes 8 16:30 para
+# labios y bruxismo, respondio "A primera hora no tienes ningun
+# hueco ningun dia? O medio dia? Viernes si fuese antes
+# perfecto" y Alba reservo y confirmo el martes 12:30 (la
+# palabra "primera" de "a primera hora" se leyo como el ordinal
+# "la primera"; "viernes... perfecto" habria cerrado el viernes
+# tambien). Familia: pedir otro horario (mas temprano/tarde,
+# primera hora, medio dia, condicional, cota "antes de las")
+# nunca es elegir un hueco ofrecido; un ordinal solo cierra si
+# refiere a una opcion ("la primera"), nunca "primera vez",
+# "la ultima vez", "segunda sesion" ni "first thing"; la
+# busqueda alternativa responde con huecos reales en el mismo
+# mensaje, sin re-ofrecer los mismos ni devolver la pregunta.
+bot._docfav_day_slots = _mock_slots_valeria
+bot._docfav_is_start_free = lambda d, t, dur=30: True
+_AZU_SLOTS = [{"date": "2027-01-05", "time": "12:30"},
+              {"date": "2027-01-07", "time": "19:00"},
+              {"date": "2027-01-08", "time": "16:30"}]
+_AZU_ST = {"stage": "slots", "topic": "reserva", "greeted": True,
+           "booking_slots": _AZU_SLOTS,
+           "booking_date": "2027-01-05", "history": ["x"]}
+_r, _st = bot.generate_replies(
+    "A primera hora no tienes ningún hueco ningún día? O medio "
+    "día? Viernes si fuese antes perfecto",
+    _copy.deepcopy(_AZU_ST), sender=None)
+check("Azucena primera hora no reserva, busca manana",
+      _st.get("stage") == "slots"
+      and not _st.get("booking_time")
+      and bool(_st.get("booking_slots"))
+      and all(s["time"] < "14:00" for s in _st["booking_slots"])
+      and "tengo hueco" in _join(_r)
+      and "Tu cita es" not in _join(_r)
+      and "te lo apunto" not in _join(_r))
+for _m in ["a primera hora", "es mi primera vez",
+           "la última vez me lo hice hace un año",
+           "segunda sesión sería",
+           "first thing in the morning, any slot?",
+           "¿la primera qué día es?",
+           "antes de las 16:30 no tienes nada?",
+           "si fuese antes, perfecto",
+           "medio día no tienes nada?",
+           "¿tienes algo más temprano?"]:
+    _r, _st = bot.generate_replies(
+        _m, _copy.deepcopy(_AZU_ST), sender=None)
+    check("Azucena variante no reserva: " + _m,
+          _st.get("stage") == "slots"
+          and not _st.get("booking_time")
+          and "te lo apunto" not in _join(_r))
+_r, _st = bot.generate_replies(
+    "el viernes si fuese antes perfecto",
+    _copy.deepcopy(_AZU_ST), sender=None)
+check("Azucena viernes antes busca ese viernes",
+      _st.get("stage") == "slots"
+      and not _st.get("booking_time")
+      and bool(_st.get("booking_slots"))
+      and all(s["date"] == "2027-01-08" and s["time"] < "16:30"
+              for s in _st["booking_slots"]))
+_r, _st = bot.generate_replies(
+    "anything later?", _copy.deepcopy(_AZU_ST), sender=None)
+check("Azucena later busca tarde",
+      _st.get("stage") == "slots"
+      and not _st.get("booking_time")
+      and bool(_st.get("booking_slots"))
+      and all(s["time"] >= "14:00" for s in _st["booking_slots"]))
+for _m, _d, _t in [("la primera", "2027-01-05", "12:30"),
+                   ("primera", "2027-01-05", "12:30"),
+                   ("la última", "2027-01-08", "16:30"),
+                   ("the first one", "2027-01-05", "12:30"),
+                   ("la primera no, la segunda sí",
+                    "2027-01-07", "19:00"),
+                   ("quiero la primera", "2027-01-05", "12:30")]:
+    _r, _st = bot.generate_replies(
+        _m, _copy.deepcopy(_AZU_ST), sender=None)
+    check("Azucena ordinal real cierra: " + _m,
+          _st.get("stage") == "name"
+          and _st.get("booking_date") == _d
+          and _st.get("booking_time") == _t)
+check("Azucena eleccion unidad no es eleccion",
+      bot._offered_slot_choice(
+          bot._norm("a primera hora no tienes ningun hueco?"),
+          "a primera hora", _AZU_SLOTS) is None
+      and bot._offered_slot_choice(
+          bot._norm("la primera"), "la primera",
+          _AZU_SLOTS) == ("slot", _AZU_SLOTS[0]))
+check("Azucena medio dia es manana",
+      bot._part_of_day(bot._norm("medio día")) == "mañana"
+      and bot._availability_question(
+          bot._norm("no tienes ningún hueco?")))
 
 
 sys.exit(1 if fails else 0)

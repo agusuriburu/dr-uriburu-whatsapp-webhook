@@ -4209,6 +4209,12 @@ def _availability_question(norm):
         "tienes algo el", "teneis algo el", "tienen algo el",
         "hay algo el", "tienes algo para el",
         "disponibilidad hay", "alguna cita", "algun hueco",
+        # Azucena, 31 Dec 2026: "no tienes ningún hueco" (tú
+        # form + ningún) was not an availability question.
+        "tienes hueco", "tienes algun hueco",
+        "tienes ningun hueco", "no tienes hueco",
+        "hay algo mas temprano", "hay algo mas tarde",
+        "tienes algo mas temprano", "tienes algo mas tarde",
         # Bea Ivanow, 30 Dec 2026: "Dia y hora para que Bea y
         # hablamos YA" is an explicit booking request, not
         # information. Whole family, ES/EN.
@@ -6015,7 +6021,9 @@ def _part_of_day(norm):
                             "a ultima hora", "ultima hora del dia")):
         return "tarde"
     if _contains_any(norm, ("temprano", "a primera hora",
-                            "primera hora del dia")):
+                            "primera hora del dia",
+                            "medio dia", "mediodia", "midday",
+                            "noon", "first thing")):
         return "mañana"
     if "no por la tarde" in norm or "tardes no" in norm:
         return "mañana"
@@ -7191,6 +7199,146 @@ def _finish_booking(state, sender):
     return (text, state)
 
 
+def _alternative_time_request(norm):
+    """True when she asks for a DIFFERENT time instead of choosing
+    one of the offered slots: earlier/later, first thing, midday,
+    another slot, a conditional ("si fuese antes...") or a time
+    bound ("antes de las 16:30"). Azucena, 31 Dec 2026: offered
+    Tue 5 Jan 12:30 / Thu 7 19:00 / Fri 8 16:30, she answered
+    "A primera hora no tienes ningún hueco ningún día? O medio
+    día? Viernes si fuese antes perfecto" and Alba booked and
+    confirmed the Tuesday - "primera" was read as the ordinal
+    "la primera", and "viernes... perfecto" would have closed
+    the Friday too. A request for another time is never a
+    choice of an offered slot, however it is written."""
+    if _contains_any(norm, (
+            "a primera hora", "primera hora del dia",
+            "de primera hora", "mas temprano", "mas tarde",
+            "medio dia", "mediodia", "midday", "first thing",
+            "ningun hueco", "ningun dia", "algun hueco mas",
+            "algo mas temprano", "algo mas tarde",
+            "otro hueco", "otra hora", "otro horario",
+            "otro dia", "si fuese", "si fuera", "si hubiera",
+            "antes de las", "despues de las", "a partir de las",
+            "earlier", "any later", "another slot",
+            "another time", "another day")):
+        return True
+    # Bare "antes" with an availability/day context ("viernes si
+    # fuese antes" is above; "¿antes no hay nada?") - but never
+    # a period bound ("antes de Reyes/enero"), which the period
+    # route already handles as a restriction, not a choice.
+    if re.search(r"\bantes\b", norm) and not _contains_any(
+            norm, ("antes de reyes", "antes de enero",
+                   "antes de febrero", "antes de marzo",
+                   "antes de abril", "antes de mayo",
+                   "antes de junio", "antes de julio",
+                   "antes de agosto", "antes de septiembre",
+                   "antes de octubre", "antes de noviembre",
+                   "antes de diciembre", "antes de la cita",
+                   "antes del tratamiento")):
+        return True
+    return False
+
+
+def _alternative_search_part(norm):
+    """Part to search for an alternative-time request, or None
+    for a mixed search. Earlier/first thing/midday is the
+    morning part (split 14:00, so midday starts are inside it);
+    later/last thing is the afternoon part."""
+    if _contains_any(norm, ("mas tarde", "a ultima hora",
+                            "ultima hora del dia", "any later",
+                            "anything later", "later slot",
+                            "later time", "algo mas tarde")):
+        return "tarde"
+    if _contains_any(norm, (
+            "a primera hora", "primera hora", "mas temprano",
+            "temprano", "medio dia", "mediodia", "midday",
+            "first thing", "earlier", "si fuese antes",
+            "si fuera antes", "si hubiera antes")):
+        return "mañana"
+    return None
+
+
+_ORDINAL_WORDS = {
+    "primera": 0, "primero": 0, "segunda": 1, "segundo": 1,
+    "tercera": 2, "tercero": 2, "cuarta": 3, "cuarto": 3,
+    "first": 0, "second": 1, "third": 2, "fourth": 3,
+}
+# An ordinal modifying one of these nouns is not a slot choice:
+# "a primera hora", "mi primera vez", "la última vez",
+# "segunda sesión", "first time", "last appointment"...
+_ORDINAL_NON_SLOT_NOUNS = {
+    "hora", "vez", "sesion", "tratamiento", "dia", "semana",
+    "mes", "parte", "zona", "time", "session", "appointment",
+    "treatment", "day", "week", "month", "morning",
+}
+
+
+def _ordinal_choice_index(norm, offered_count):
+    """Index of the offered slot chosen by ordinal, or None.
+
+    Only an ordinal that actually refers to an offered option
+    counts: "la primera", "el segundo", "la primera opción",
+    "the first one", a bare "primera" / "primera, por favor".
+    Azucena, 31 Dec 2026: the bare word "primera" inside "a
+    primera hora" booked the first offered slot; the same class
+    is "es mi primera vez", "la última vez me lo hice...",
+    "segunda sesión" and "first thing in the morning". A
+    negated ordinal ("la primera no, la segunda sí") never
+    closes the negated slot, and asking about an ordinal slot
+    ("¿la primera qué día es?") is a question, not a choice."""
+    words = norm.split()
+    if not words or not offered_count:
+        return None
+    if _contains_any(norm, ("que dia es", "cuando es",
+                            "a que hora es", "what day is",
+                            "when is the")):
+        return None
+    # "la última" / "el último" / "the last one", never
+    # "la última vez/hora/sesión" or "last time/appointment".
+    for i, word in enumerate(words):
+        if word in ("ultima", "ultimo", "last"):
+            nxt = words[i + 1] if i + 1 < len(words) else ""
+            prv = words[i - 1] if i else ""
+            if nxt in _ORDINAL_NON_SLOT_NOUNS or prv == "mi":
+                continue
+            if prv in ("la", "el", "the") or nxt == "one" or \
+                    len(words) <= 2:
+                if i + 1 < len(words) and words[i + 1] == "no":
+                    continue
+                return offered_count - 1
+    for i, word in enumerate(words):
+        idx = _ORDINAL_WORDS.get(word)
+        if idx is None or idx >= offered_count:
+            continue
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        prv = words[i - 1] if i else ""
+        prv2 = words[i - 2] if i >= 2 else ""
+        if nxt in _ORDINAL_NON_SLOT_NOUNS:
+            continue
+        if prv == "mi" or prv2 == "mi":
+            continue
+        # Negated: "la primera no", "no la primera". In "la
+        # primera no, la segunda sí" the "no" belongs to the
+        # first ordinal, never to the second.
+        if nxt == "no" or prv == "no" or (prv2 == "no" and not (
+                i >= 3 and words[i - 3] in _ORDINAL_WORDS)):
+            continue
+        if prv in ("la", "el", "the") or nxt in (
+                "opcion", "option", "one") or prv == "opcion":
+            return idx
+        # Bare ordinal answer: "primera", "primera por favor",
+        # "segunda perfecto" - short, with nothing else in it.
+        if len(words) <= 3 and all(
+                w in _ORDINAL_WORDS or w in (
+                    "por", "favor", "perfecto", "perfecta",
+                    "gracias", "please", "thanks", "si", "vale",
+                    "opcion", "option", "one")
+                for w in words):
+            return idx
+    return None
+
+
 def _offered_slot_choice(norm, text, offered, pending_time=None):
     """The offered slot the patient just chose, however she wrote
     it, or None when this message is not a choice.
@@ -7220,17 +7368,24 @@ def _offered_slot_choice(norm, text, offered, pending_time=None):
         "no me viene", "no me va", "no puedo", "otro dia",
         "otra hora", "otro horario", "ninguno", "ninguna",
         "antes de", "despues de", "a partir de"))
-    # Ordinal / last.
-    for word, idx in (("primera", 0), ("primero", 0),
-                      ("segunda", 1), ("segundo", 1),
-                      ("tercera", 2), ("tercero", 2),
-                      ("cuarta", 3), ("cuarto", 3),
-                      ("first", 0), ("second", 1), ("third", 2)):
-        if word in words and len(offered) > idx and not _reject:
-            return ("slot", offered[idx])
-    if _contains_any(norm, ("la ultima", "el ultimo", "la ultimo",
-                            "the last", "last one")) and not _reject:
-        return ("slot", offered[-1])
+    # Asking for a different time is never a choice (Azucena,
+    # 31 Dec 2026): "a primera hora... ¿ningún hueco? ¿medio
+    # día? Viernes si fuese antes perfecto" booked the first
+    # offered slot. Only an explicit choice verb aimed at an
+    # offered option ("quiero la primera", "me quedo con el
+    # martes") overrides the alternative reading.
+    if _alternative_time_request(norm) and not _contains_any(
+            norm, ("quiero la", "quiero el", "elijo", "me quedo",
+                   "reservame", "apuntame", "dejame la",
+                   "dejame el", "i choose", "i ll take",
+                   "book me")):
+        return None
+    # Ordinal / last, only when it refers to an offered option
+    # ("la primera"), never "a primera hora" / "primera vez" /
+    # "la última vez" (Azucena family, 31 Dec 2026).
+    _ord = _ordinal_choice_index(norm, len(offered))
+    if _ord is not None and not _reject:
+        return ("slot", offered[_ord])
     time_str = _parse_time_in_text(norm)
     # Bare number: offered hour first (never a day of month),
     # then an offered day number.
@@ -7469,6 +7624,31 @@ def _slots_reply(norm, state, text, sender):
                      % _want)
             return (_price_msgs + [reply] if _price_msgs
                     else reply, state)
+    # Alternative time / time bound, never a choice (Azucena,
+    # 31 Dec 2026): "antes de las 16:30" must search earlier
+    # real options, never close the offered 16:30 slot that the
+    # bound merely names. Same for "a primera hora", "medio
+    # día", "si fuese antes", "más temprano/tarde".
+    if _alternative_time_request(norm) and (
+            _alternative_search_part(norm) is not None
+            or _contains_any(norm, (
+                "ningun hueco", "otro hueco", "otra hora",
+                "otro dia", "antes de las", "despues de las",
+                "a partir de las", "another slot",
+                "another time", "another day"))):
+        _alt_part = _alternative_search_part(norm)
+        _tc_alt = _temporal_constraints(state)
+        _per_alt = _tc_alt.get("period")
+        if _per_alt and _per_alt.get("end") == _per_alt.get("start"):
+            _tc_alt["period"] = None
+            state = _store_temporal(state, _tc_alt)
+        return _offer_period_slots(
+            state, sender,
+            _stored_period(state) or {
+                "start": _madrid_now().date(), "end": None,
+                "label": None},
+            part=_alt_part, depends=_alt_part is None,
+            exclude=offered)
     # Pending clarification (Agustin test 16 Dec 2026): bot asked
     # "de que dia?" for 14:30 offered on two days, patient answered
     # "El 22" and the bot looped instead of closing. Day answer +
@@ -7646,26 +7826,37 @@ def _slots_reply(norm, state, text, sender):
             return ("A las %s no queda hueco. Dime si quieres "
                     "que mire otra fecha u horario." % want, state)
     # "la primera" / "la segunda" / yes to a single offered slot.
-    for word, idx in (("primera", 0), ("primero", 0),
-                      ("segunda", 1), ("segundo", 1),
-                      ("tercera", 2), ("tercero", 2),
-                      ("first", 0), ("second", 1), ("third", 2)):
-        if word in norm.split() and len(offered) > idx:
-            return _after_slot_chosen(state, offered[idx], sender)
-    if len(offered) == 1 and _contains_any(
+    # Same strict ordinal as _offered_slot_choice: "a primera
+    # hora" / "primera vez" / "la última vez" never close a slot
+    # (Azucena, 31 Dec 2026).
+    _ord = _ordinal_choice_index(norm, len(offered))
+    if _ord is not None and not _alternative_time_request(norm):
+        return _after_slot_chosen(state, offered[_ord], sender)
+    if len(offered) == 1 and not _alternative_time_request(norm) \
+            and _contains_any(
             norm, ("si", "vale", "perfecto", "de acuerdo", "genial",
                    "me viene bien", "me va bien",
                    "yes", "perfect", "that works", "sounds good")):
         return _after_slot_chosen(state, offered[0], sender)
     if _contains_any(norm, ("no me viene", "no puedo", "otro dia",
                             "otra hora", "mas tarde", "mas temprano",
+                            "a primera hora", "medio dia", "mediodia",
+                            "ningun hueco", "otro hueco",
                             "doesn't work", "doesnt work",
                             "another day", "another time",
-                            "later", "earlier")):
-        state["stage"] = "day"
-        return ("Okay, what other day would suit you?"
-                if _lang_en(state) else
-                "Vale, ¿qué otro día te vendría bien?", state)
+                            "later", "earlier", "first thing")):
+        # A different time is searched in Docfav and answered
+        # with real options in the same message, never by
+        # returning the question ("¿qué otro día?") and never
+        # by re-offering the same slots (Azucena, 31 Dec 2026).
+        _alt_part = _alternative_search_part(norm)
+        return _offer_period_slots(
+            state, sender,
+            _stored_period(state) or {
+                "start": _madrid_now().date(), "end": None,
+                "label": None},
+            part=_alt_part, depends=_alt_part is None,
+            exclude=offered)
     # Unclear: clarify with the offered times, but never repeat the
     # same line twice (Agustin, 12 December 2026: the bot repeated
     # "¿Cuál te viene mejor de esos huecos?" four times). After two
@@ -8314,6 +8505,88 @@ def _reserva_reply(norm, state, text, sender=None):
                     else state.get("part"),
                     depends=bool(state.get(
                         "availability_depends_on_day")))
+        # Alternative time while choosing (Azucena, 31 Dec 2026:
+        # "A primera hora no tienes ningún hueco ningún día? O
+        # medio día? Viernes si fuese antes perfecto" - Alba
+        # booked the first offered slot instead of searching).
+        # A choice already returned above; here she wants a
+        # different time, so search Docfav for earlier/midday
+        # (or later) real options, excluding the ones already
+        # offered, and answer with them in the same message.
+        if stage == "slots" and state.get("booking_slots") and (
+                _alternative_search_part(norm) is not None
+                or _contains_any(norm, (
+                    "ningun hueco", "otro hueco", "otra hora",
+                    "otro dia", "another slot", "another time",
+                    "another day", "antes de las",
+                    "despues de las", "a partir de las"))):
+            _alt_part = _alternative_search_part(norm)
+            _offered_alt = list(state.get("booking_slots") or [])
+            # A bare weekday in this message ("viernes si fuese
+            # antes") refers to the OFFERED Friday, never to the
+            # nearest Friday on the calendar, and "ningún día"
+            # means any day: a single-day period the temporal
+            # reader derived from that weekday must not narrow
+            # the search to the wrong date (Azucena, 31 Dec).
+            _tc_alt = _temporal_constraints(state)
+            _per_alt = _tc_alt.get("period")
+            if _per_alt and _per_alt.get("end") == \
+                    _per_alt.get("start"):
+                _wd_alt = [w for w in norm.split()
+                           if w in _WEEKDAYS_ES
+                           or w in _WEEKDAYS_EN_LOWER]
+                if _wd_alt or _contains_any(norm, (
+                        "ningun dia", "cualquier dia", "any day")):
+                    _tc_alt["period"] = None
+                    state = _store_temporal(state, _tc_alt)
+                    _period = None
+            # Only that offered day, earlier: "el viernes si
+            # fuese antes" with no any-day/midday alternative
+            # searches the offered Friday before its slot time.
+            _wd_only = [w for w in norm.split()
+                        if w in _WEEKDAYS_ES
+                        or w in _WEEKDAYS_EN_LOWER]
+            if len(set(_wd_only)) == 1 and not _contains_any(
+                    norm, ("ningun dia", "cualquier dia",
+                           "medio dia", "mediodia",
+                           "a primera hora", "any day")):
+                _wd_idx = (_WEEKDAYS_ES.index(_wd_only[0])
+                           if _wd_only[0] in _WEEKDAYS_ES else
+                           _WEEKDAYS_EN_LOWER.index(_wd_only[0]))
+                _day_alt = [s for s in _offered_alt
+                            if date.fromisoformat(
+                                s["date"]).weekday() == _wd_idx]
+                if len(_day_alt) == 1 and _contains_any(norm, (
+                        "antes", "mas temprano", "earlier")):
+                    _tc_day = _temporal_constraints(state)
+                    _tc_day["part"] = None
+                    _hh, _mm = _day_alt[0]["time"].split(":")
+                    _mins = int(_hh) * 60 + int(_mm) - 1
+                    _tc_day["time_max"] = "%02d:%02d" % (
+                        _mins // 60, _mins % 60)
+                    _tc_day["time"] = None
+                    state = _store_temporal(state, _tc_day)
+                    state["part"] = None
+                    _alt_reply, state = _offer_day_slots(
+                        state,
+                        date.fromisoformat(_day_alt[0]["date"]),
+                        sender)
+                    if _price_words:
+                        return (
+                            _multi_intent_price_messages(norm, state)
+                            + [_alt_reply], state)
+                    return (_alt_reply, state)
+            _alt_reply, state = _offer_period_slots(
+                state, sender,
+                _period or _stored_period(state) or {
+                    "start": _madrid_now().date(), "end": None,
+                    "label": None},
+                part=_alt_part, depends=_alt_part is None,
+                exclude=_offered_alt)
+            if _price_words:
+                return (_multi_intent_price_messages(norm, state)
+                        + [_alt_reply], state)
+            return (_alt_reply, state)
         # Preference change while choosing ("mejor por la tarde"):
         # re-offer real options in the new part, inside the stored
         # period when there is one - never keep filtering by the old

@@ -2753,6 +2753,13 @@ check("martes habitual cerrado en Docfav no se ofrece",
 # Integracion combinada (auditoria final 27 dic): disponibilidad
 # Docfav -> reserva verificada completa -> recordatorios ->
 # movimiento verificado -> recordatorios actualizados.
+# _now tambien se simula: los recordatorios leen _now (no
+# _madrid_now) y sin esto el caso caducaba al pasar el 31 dic
+# (la cita del 2 ene quedaba dentro de la ventana de 48h y su
+# recordatorio nacia expirado, no pendiente/cancelable).
+_orig_now_utc_int = bot._now
+bot._now = lambda: datetime(2026, 12, 27, 16, 15,
+                            tzinfo=timezone.utc)
 bot._madrid_now = lambda: datetime(2026, 12, 27, 17, 15,
                                    tzinfo=bot.MADRID_TZ)
 bot._docfav_day_slots = lambda day: _slots_at(
@@ -2826,6 +2833,7 @@ check("integracion discrepante no confirma ni recordatorio",
 bot._pending_approvals[:] = _saved_pend_int
 bot._reminders.clear(); bot._save_reminders()
 bot._madrid_now = _orig_now
+bot._now = _orig_now_utc_int
 bot._docfav_day_slots = _orig_day_slots
 
 # --- Riesgos criticos 27 dic: confirmaciones del modelo y
@@ -5094,6 +5102,299 @@ check("Azucena medio dia es manana",
       bot._part_of_day(bot._norm("medio día")) == "mañana"
       and bot._availability_question(
           bot._norm("no tienes ningún hueco?")))
+
+
+# --- Laura, 1 Jan 2027 17:07 Madrid: formulario Labios con
+# disponibilidad "Viernes por la tarde", primera vez, preocupacion
+# boca de pato. Quiso valorarlo junto con el doctor y Alba
+# repregunto si el viernes por la tarde seguia viniendole bien en
+# vez de ofrecer huecos reales de viernes tarde; "Si" + "Que
+# precio tiene??" recibio solo el precio 290 (afirmacion/reserva
+# pendiente perdida) y "Vale" cerro el hilo con un acuse pelado.
+# Familia: dia de semana+franja ya dados (formulario o
+# conversacion) + querer valoracion/cita, afirmacion, o
+# afirmacion+precio/info en cualquier orden avanza a huecos
+# reales Docfav de ese dia+franja en el mismo mensaje, sin
+# repreguntar; vale/ok con reserva pendiente retoma con huecos.
+# Guardas: postergar/comparar sin empuje, info/precio puros sin
+# huecos, con cita no recibe otra, sin hueco dentro de lo pedido
+# informa y espera sin ampliar, Docfav caido no inventa.
+# Horarios realistas: agenda desde 10:30, viernes tarde
+# 15:30-20:00; el viernes 1 ene festivo sin huecos en Docfav.
+_saved_now_laura = bot._madrid_now
+_saved_slots_laura = bot._docfav_day_slots
+_saved_claude_laura = bot._claude_call
+bot._madrid_now = lambda: datetime(2027, 1, 1, 17, 7,
+                                   tzinfo=bot.MADRID_TZ)
+def _mock_slots_laura(day):
+    if day.isoformat() in ("2027-01-08", "2027-01-15"):
+        # Viernes: manana libre en Docfav (la franja tarde debe
+        # filtrarla) y tarde 15:30-20:00.
+        return _slots_at(day, ["10:30", "10:45", "11:00",
+                               "11:15", "15:30", "15:45",
+                               "16:00", "16:15", "16:30",
+                               "16:45", "17:00", "17:15"])
+    if day.isoformat() == "2027-01-05":
+        return _slots_at(day, ["10:30", "10:45", "11:00",
+                               "11:15", "11:30", "11:45"])
+    return []
+bot._docfav_day_slots = _mock_slots_laura
+_FORM_LAURA = (
+    "¡Hola! Completé el formulario y me gustaría obtener más "
+    "información sobre el negocio.\n\n"
+    "Phone number: +34600000000\nFull name: Laura Ejemplo\n"
+    "Estamos en Barcelona ¿Vives cerca o puedes acercarte sin "
+    "problemas a nuestro centro?: Sí, estoy cerca\n"
+    "¿Te has realizado algún tratamiento de medicina estética "
+    "anteriormente?: No, es mi primera vez\n"
+    "¿Cuándo te gustaría hacerte el tratamiento?: Viernes por "
+    "la tarde\n"
+    "¿Que zona te gustaría tratar mas específicamente?: Labios")
+def _laura_turn(state, message):
+    _r, _st = bot.generate_replies(message, state,
+                                   sender="34603382675")
+    _r = bot._validate_replies(_r, message, _st,
+                               sender="34603382675")
+    bot._history_append(_st, "patient", message)
+    for _x in _r:
+        bot._history_append(_st, "bot", _x)
+    return _r, _st
+def _laura_form_state():
+    return _laura_turn({}, _FORM_LAURA)
+def _viernes_tarde_slots(state):
+    return bool(state.get("booking_slots")) and all(
+        bot.date.fromisoformat(s["date"]).weekday() == 4
+        and s["time"] >= "15:30"
+        for s in state["booking_slots"])
+_r, _st = _laura_form_state()
+check("Laura formulario pregunta resultado sin repreguntar franja",
+      "resultado" in _join(_r)
+      and "mañanas o por las tardes" not in _join(_r)
+      and not _st.get("booking_slots"))
+_r, _st = _laura_turn(
+    _st, "Que diferencia hay entre altura o volumen?")
+check("Laura info pura sin huecos todavia",
+      "tengo hueco" not in _join(_r)
+      and not _st.get("booking_slots"))
+_r, _st = _laura_turn(
+    _st, "Creo que hacia la altura, pero me gustaría valorarlo "
+         "junto con el doctor para que me de su opinión "
+         "profesional\nE hidratarlos eso si, en cualquiera de "
+         "los dos casos, porque los noto muy secos siempre y "
+         "sin color")
+check("Laura valorarlo con doctor ofrece viernes tarde real",
+      "tengo hueco" in _join(_r)
+      and "viernes 8 de enero" in _join(_r)
+      and "sigue siendo" not in _join(_r)
+      and "mañanas o por las tardes" not in _join(_r)
+      and _st.get("stage") == "slots"
+      and _viernes_tarde_slots(_st))
+_slots_laura = list(_st["booking_slots"])
+_r, _st = _laura_turn(_st, "Si\nQue precio tiene??")
+check("Laura si+precio da precio y retoma huecos",
+      "290" in _join(_r) and "huecos que te pasé" in _join(_r)
+      and "cuál te viene mejor" in _join(_r)
+      and _st.get("booking_slots") == _slots_laura)
+_r, _st = _laura_turn(_st, "Vale")
+check("Laura vale con huecos no cierra el hilo",
+      "Me alegro" not in _join(_r)
+      and "cuál te viene mejor" in _join(_r).lower()
+      and _st.get("stage") == "slots")
+# Afirmacion+precio y precio+afirmacion, cualquier orden.
+for _m in ("Si\nQue precio tiene??", "Que precio tiene??\nSi",
+           "Vale, ¿cuánto cuesta?", "¿Cuánto cuesta? Vale"):
+    _r0, _st0 = _laura_form_state()
+    _r, _st = _laura_turn(_st0, _m)
+    check("Laura afirmacion+precio huecos: " + _m.replace("\n", " / "),
+          "290" in _join(_r) and "tengo hueco" in _join(_r)
+          and "viernes 8 de enero" in _join(_r)
+          and _viernes_tarde_slots(_st))
+# Afirmacion+info (duracion) tambien avanza con la info.
+_r0, _st0 = _laura_form_state()
+_r, _st = _laura_turn(_st0, "Vale, ¿cuánto dura?")
+check("Laura vale+duracion da info y huecos viernes tarde",
+      "año y medio" in _join(_r)
+      and "tengo hueco" in _join(_r)
+      and _viernes_tarde_slots(_st))
+# Estado produccion tras el error: repregunta + Si + precio solo;
+# el vale siguiente retoma con huecos, nunca acuse pelado.
+_st_prod = {
+    "greeted": True, "topic": "labios", "stage": "priced",
+    "known_facts": {"timeframe": "Viernes por la tarde",
+                    "topics": ["labios"], "zone": "labios"},
+    "history": [
+        {"role": "patient", "text": _FORM_LAURA},
+        {"role": "bot", "text": "En el formulario me indicaste "
+         "el viernes por la tarde. ¿Sigue siendo el momento "
+         "que mejor te viene?"},
+        {"role": "patient", "text": "Si"},
+        {"role": "bot", "text": "El tratamiento de labios "
+         "tiene un valor de 290 euros e incluye una cita de "
+         "revisión a los 15 o 20 días."}]}
+_r, _st = _laura_turn(dict(_st_prod), "Vale")
+check("Laura vale tras precio solo retoma huecos reales",
+      "Me alegro" not in _join(_r)
+      and "tengo hueco" in _join(_r)
+      and "viernes 8 de enero" in _join(_r)
+      and _viernes_tarde_slots(_st))
+_r, _st = _laura_turn(
+    dict(_st_prod, history=_st_prod["history"][:2]), "Si")
+check("Laura si a repregunta dia franja ofrece huecos",
+      "tengo hueco" in _join(_r)
+      and _viernes_tarde_slots(_st))
+# Dia+franja en conversacion (sin formulario).
+_st_conv = {
+    "greeted": True, "topic": "labios", "stage": "informed",
+    "history": [
+        {"role": "patient",
+         "text": "Puedo los viernes por la tarde"},
+        {"role": "bot", "text": "Trabajamos con ácido "
+         "hialurónico, buscando un resultado natural."}]}
+_r, _st = _laura_turn(
+    dict(_st_conv), "Me gustaría valorarlo con el doctor")
+check("Laura dia franja conversacion valoracion huecos",
+      "tengo hueco" in _join(_r)
+      and _viernes_tarde_slots(_st))
+# Formulario con resultado ya dado: orientacion sin repreguntar
+# franja, y el vale ofrece huecos de ese dia+franja.
+_FORM_LAURA_RES = _FORM_LAURA + \
+    "\n¿Qué resultado buscas?: Altura e hidratación"
+_r, _st = _laura_turn({}, _FORM_LAURA_RES)
+check("Laura formulario resultado orienta sin repreguntar franja",
+      "busque un hueco el viernes por la tarde" in _join(_r)
+      and "mañanas o por las tardes" not in _join(_r)
+      and not _st.get("booking_slots"))
+_r, _st = _laura_turn(_st, "Vale")
+check("Laura vale a orientacion dia franja ofrece huecos",
+      "tengo hueco" in _join(_r)
+      and _viernes_tarde_slots(_st))
+# EN: Friday afternoon form + yes/how much + ok.
+_FORM_LAURA_EN = (
+    "Hello! I completed the form and I would like more "
+    "information.\n\n"
+    "Phone number: +34600000001\nFull name: Laura Example\n"
+    "Do you live near Barcelona?: Yes, I am near\n"
+    "Have you had any previous treatment?: No, first time\n"
+    "When would you like to have the treatment?: Friday "
+    "afternoon\n"
+    "Which area would you like to treat?: Lips")
+_r, _st = _laura_turn({}, _FORM_LAURA_EN)
+_r, _st = _laura_turn(_st, "Yes, how much is it?")
+check("Laura EN yes+price gives price and Friday slots",
+      "290" in _join(_r)
+      and "I have availability on Friday 8 January"
+      in _join(_r)
+      and _viernes_tarde_slots(_st))
+_r, _st = _laura_turn(_st, "Ok")
+check("Laura EN ok with slots does not close thread",
+      "Let me know if you need anything" not in _join(_r)
+      and "suits you best" in _join(_r).lower())
+_r0, _st0 = _laura_turn({}, _FORM_LAURA_EN)
+_r, _st = _laura_turn(
+    _st0, "I would like to assess it with the doctor")
+check("Laura EN assess with doctor offers Friday afternoon",
+      "I have availability on Friday 8 January" in _join(_r)
+      and _viernes_tarde_slots(_st))
+# Guardas.
+_r0, _st0 = _laura_form_state()
+_r, _st = _laura_turn(_st0, "¿Qué precio tiene?")
+check("Laura precio puro sin afirmacion no dispara huecos",
+      "290" in _join(_r) and "tengo hueco" not in _join(_r)
+      and not _st.get("booking_slots"))
+for _m in ("Vale, lo pienso y te aviso",
+           "Sí, estoy comparando precios",
+           "Vale, me lo pienso"):
+    _r0, _st0 = _laura_form_state()
+    _r, _st = _laura_turn(_st0, _m)
+    check("Laura postergar/comparar sin empuje: " + _m,
+          "tengo hueco" not in _join(_r)
+          and not _st.get("booking_slots"))
+_r, _st = _laura_turn(
+    dict(_st_prod, next_date="2027-01-05"), "Vale")
+check("Laura con cita vale no recibe otra",
+      "tengo hueco" not in _join(_r)
+      and not _st.get("booking_slots"))
+_r0, _st0 = _laura_form_state()
+_r, _st = _laura_turn(_st0, "Si fuese antes, perfecto")
+check("Laura condicional si fuese no es afirmacion",
+      "tengo hueco" not in _join(_r)
+      and not _st.get("booking_slots"))
+# Sin hueco viernes tarde: informa y espera, sin ampliar a
+# martes manana ni a viernes manana; vale no amplia.
+bot._docfav_day_slots = lambda day: _slots_at(
+    day, ["10:30", "10:45", "11:00", "11:15"]) \
+    if day.isoformat() in ("2027-01-05", "2027-01-08") else []
+_r0, _st0 = _laura_form_state()
+_r, _st = _laura_turn(
+    _st0, "Me gustaría valorarlo junto con el doctor")
+check("Laura sin hueco viernes tarde informa sin ampliar",
+      "no hay huecos libres" in _join(_r)
+      and "viernes" in _join(_r)
+      and "martes" not in _join(_r)
+      and not _st.get("booking_slots"))
+_r, _st = _laura_turn(_st, "Vale")
+check("Laura vale sin hueco espera sin ampliar",
+      "otra fecha" in _join(_r)
+      and "tengo hueco" not in _join(_r)
+      and not _st.get("booking_slots"))
+# Docfav caido: no inventa horarios.
+bot._docfav_day_slots = lambda day: None
+_r0, _st0 = _laura_form_state()
+_r, _st = _laura_turn(
+    _st0, "Me gustaría valorarlo junto con el doctor")
+check("Laura Docfav caido no inventa huecos",
+      "no puedo verificar la agenda" in _join(_r)
+      and "15:30" not in _join(_r)
+      and not _st.get("booking_slots"))
+bot._docfav_day_slots = _mock_slots_laura
+# Validador: respuesta del modelo solo precio, o repregunta de
+# dia+franja, se cumple con huecos reales en el mismo batch.
+_st_v = dict(_st_prod)
+_out = bot._validate_replies(
+    ["El tratamiento de labios tiene un valor de 290 euros "
+     "e incluye una cita de revisión a los 15 o 20 días."],
+    "Si\nQue precio tiene??", _st_v, sender="34603382675")
+check("Laura validador precio solo anade huecos viernes tarde",
+      "290" in _join(_out) and "tengo hueco" in _join(_out)
+      and "viernes 8 de enero" in _join(_out))
+_st_v = dict(_st_prod)
+_out = bot._validate_replies(
+    ["Perfecto, eso lo valora el doctor contigo en persona.",
+     "En el formulario me indicaste el viernes por la tarde. "
+     "¿Sigue siendo el momento que mejor te viene?"],
+    "Me gustaría valorarlo junto con el doctor", _st_v,
+    sender="34603382675")
+check("Laura validador repregunta dia franja ofrece huecos",
+      "sigue siendo" not in _join(_out)
+      and "tengo hueco" in _join(_out)
+      and "viernes 8 de enero" in _join(_out))
+# Motor Claude: el handler determinista precede al modelo.
+bot._claude_call = lambda system, user: (
+    "El tratamiento de labios tiene un valor de 290 euros.")
+_r0, _st0 = _laura_form_state()
+_r, _st, _eng = bot.generate_replies_claude(
+    "Si\nQue precio tiene??", _st0, sender="34603382675")
+_r = bot._validate_replies(_r, "Si\nQue precio tiene??", _st,
+                           sender="34603382675")
+check("Laura claude si+precio precio y huecos deterministas",
+      _eng == "script-booking" and "290" in _join(_r)
+      and "tengo hueco" in _join(_r)
+      and _viernes_tarde_slots(_st))
+_r0, _st0 = _laura_form_state()
+_r, _st = _laura_turn(
+    _st0, "Sí, el viernes 8 por la tarde. ¿Qué precio tiene?")
+check("Laura fecha concreta viernes 8 precio y huecos ese dia",
+      "290" in _join(_r) and "hueco el viernes 8 de enero"
+      in _join(_r)
+      and bool(_st.get("booking_slots"))
+      and all(s["date"] == "2027-01-08"
+              for s in _st["booking_slots"]))
+check("prompt Laura dia franja reserva pendiente",
+      "DÍA+FRANJA YA DADOS, RESERVA PENDIENTE"
+      in bot._claude_system_prompt({}, "vale"))
+bot._claude_call = _saved_claude_laura
+bot._madrid_now = _saved_now_laura
+bot._docfav_day_slots = _saved_slots_laura
 
 
 sys.exit(1 if fails else 0)

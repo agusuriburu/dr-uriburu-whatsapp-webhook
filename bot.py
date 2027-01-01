@@ -3048,7 +3048,42 @@ def _form_context_reply(norm, state, text):
         state["stage"] = "informed"
         if not (state.get("next_appointment")
                 or state.get("next_date")):
-            if timeframe:
+            _tf_constraints, _tf_day = _weekday_part_in_norm(
+                _norm(str(timeframe or "")))
+            if _tf_constraints:
+                # Laura, 1 Jan 2027: the form timeframe already
+                # IS a weekday+part ("Viernes por la tarde");
+                # asking mornings/afternoons re-asks it. Orient
+                # by confirming the search in exactly that
+                # weekday+part; her affirmation then offers
+                # real Docfav slots (_pending_booking_reply).
+                _tf_part = next(iter(next(iter(
+                    _tf_constraints.values()))))
+                _tc = _temporal_constraints(state)
+                _tc["weekdays"] = sorted(_tf_constraints.keys())
+                _tc["part"] = _tf_part
+                if _tf_day is not None:
+                    _tc["period"] = {
+                        "start": _tf_day, "end": _tf_day,
+                        "label": _format_day_es(_tf_day)}
+                state = _store_temporal(state, _tc)
+                if english:
+                    _when = _join_en([
+                        "%s %s" % (_WEEKDAYS_EN[wd],
+                                   _part_en(_tf_part))
+                        for wd in sorted(_tf_constraints)])
+                    replies.append(
+                        "Shall I look for a slot on %s for the "
+                        "assessment?" % _when)
+                else:
+                    _when = _join_es([
+                        "el %s por la %s" % (
+                            _WEEKDAYS_ES_ACCENTED[wd], _tf_part)
+                        for wd in sorted(_tf_constraints)])
+                    replies.append(
+                        "¿Quieres que te busque un hueco %s "
+                        "para la valoración?" % _when)
+            elif timeframe:
                 replies.append(
                     "Would mornings or afternoons suit you "
                     "better for the appointment?" if english else
@@ -6954,6 +6989,10 @@ def _offer_pattern_slots(state, sender, constraints, norm=""):
     state["booking_date"] = offered[0]["date"]
     state["stage"] = "slots"
     state["topic"] = "reserva"
+    if _lang_en(state):
+        return ("Perfect, I have availability on %s. Which one "
+                "suits you best?"
+                % _format_slot_options_en(offered), state)
     by_day = {}
     for slot in offered:
         by_day.setdefault(slot["date"], []).append(slot["time"])
@@ -7953,6 +7992,12 @@ def _agreement_close_reply(norm, state):
                               "motive", "motive_part", "motive_day",
                               "asked", "switch"):
         return None
+    # Laura, 1 Jan 2027: a bare vale/ok with a weekday+part
+    # booking still pending is not a closing; it advances to
+    # real slots in _booking_in_progress.
+    _spec, _interest = _pending_daypart_booking(norm, state)
+    if _spec and _interest:
+        return None
     if _contains_any(norm, ("no lo hago", "no la hago", "siempre lo hago")):
         return None
     # Cierre con cita ya acordada (Paula Salmini 26 dic, auditoria
@@ -8021,6 +8066,14 @@ def _pure_closing_ack_reply(norm, state, text=""):
                               "motive", "motive_part", "motive_day",
                               "asked", "switch", "change_slots",
                               "change_part"):
+        return None
+    # Laura, 1 Jan 2027: vale/ok/perfecto with a weekday+part
+    # booking pending retakes it with real slots, never a bare
+    # closing ack. No pending booking (Mireia, with cita):
+    # the brief ack below is unchanged.
+    _spec, _interest = _pending_daypart_booking(
+        norm, state, text)
+    if _spec and _interest:
         return None
     if "?" in (text or "") or "¿" in (text or ""):
         return None
@@ -8703,6 +8756,16 @@ def _reserva_reply(norm, state, text, sender=None):
                         state, state["booking_slots"]))
             return (messages, state)
         part = _part_of_day(norm) or state.get("part")
+        if stage in ("part", "day") and not part:
+            # Laura, 1 Jan 2027: weekday+part given in the form
+            # is known data even before it reaches state["part"];
+            # price+affirmation must not re-ask mornings/
+            # afternoons. Offer that weekday+part instead.
+            _spec = _pending_daypart_spec(norm, state, text)
+            if _spec:
+                reply, state = _offer_pending_daypart_slots(
+                    state, sender, _spec, norm)
+                return (messages + [reply], state)
         if stage in ("part", "day") and part:
             reply, state = _offer_preferred_part_slots(
                 state, sender, part)
@@ -8833,6 +8896,21 @@ def _reserva_reply(norm, state, text, sender=None):
                     state["part"] = part
                 return _offer_day_slots(state, week_start, sender,
                                         _prefers_last(norm))
+            if state.get("pending_daypart_no_slots") and \
+                    norm.strip() in ("vale", "ok", "okay",
+                                     "perfecto", "perfect",
+                                     "si", "yes", "claro",
+                                     "vale gracias",
+                                     "de acuerdo"):
+                # No slot inside her restrictions was already
+                # reported: a bare vale acknowledges it and
+                # waits for her instructions, never widens the
+                # search to other days/parts (Laura family).
+                return ("Perfect, let me know if you'd like me "
+                        "to look at another date or time."
+                        if _lang_en(state) else
+                        "Perfecto, dime si quieres que mire otra "
+                        "fecha u horario.", state)
             part = _part_of_day(norm) or state.get("part")
             if part:
                 return _offer_preferred_part_slots(
@@ -9354,6 +9432,503 @@ def _postpone_or_comparing_reply(norm, state):
             "y lo vemos.", new_state)
 
 
+# --- Laura, 1 Jan 2027: weekday+part already given, booking lost ---
+# Form Labios with availability "Viernes por la tarde"; she then
+# said she would like to assess it with the doctor ("me gustaria
+# valorarlo junto con el doctor") and Alba re-asked whether Friday
+# afternoon still suited her instead of offering real Friday
+# afternoon Docfav slots. She answered "Si" + "Que precio tiene??"
+# and got ONLY the 290 EUR price (the affirmation / pending
+# booking was dropped), then "Vale" got a bare closing ack with
+# the booking still unadvanced. Root causes: the form timeframe
+# weekday+part was stored only as text (never converted into
+# booking weekdays+part; _availability_pattern needs >=2 days and
+# _orientation_answer_reply only converted period timeframes),
+# "valorarlo con el doctor" matched no deterministic booking
+# route (_wants_valoracion needs the word "valoracion"), so the
+# turn fell to the model; the affirmation+price batch matched no
+# multi-intention route outside an open reserva stage; and the
+# bare-closing ack ran before any pending-booking check.
+# Family fix: a stored/stated weekday+part (form timeframe,
+# temporal constraints, conversation, or the bot's own day/part
+# confirmation question) plus booking interest (wants the
+# doctor's assessment / a cita, affirmation answering the
+# day/part or orientation question, affirmation+price/info in
+# any order, or a bare vale/ok while that booking is pending)
+# enters the deterministic booking machine in the SAME message:
+# price/info asked is answered AND real Docfav slots inside
+# exactly that weekday+part are offered, never re-asking the
+# day or part. Guards unchanged: postpone/closing/comparing
+# prices never push, pure information/price with no affirmation
+# or booking interest triggers no slots, a patient who already
+# has a cita gets no other, no slot inside the restrictions is
+# reported and waited on (never widened), and Docfav down
+# invents nothing (team reply from the offer functions).
+_AFFIRMATION_START = (
+    "si", "yes", "vale", "ok", "okay", "perfecto", "perfect",
+    "claro", "de acuerdo", "genial", "great", "dale", "hecho",
+    "sounds good", "me parece bien", "me viene bien",
+    "that works", "works for me", "sure")
+_CONDITIONAL_SI = (
+    "si fuese", "si fuera", "si hay", "si tienes", "si tiene",
+    "si puede", "si es posible", "si se puede", "si no",
+    "if possible", "if you have", "if there is")
+
+
+def _affirmation_in(norm, text=""):
+    """Brief affirmation as its own clause (start/end of the
+    batch or a whole short line), ES/EN. Conditional "si fuese
+    antes, perfecto" (Azucena) and price "cuanto vale" are NOT
+    affirmations."""
+    norm = (norm or "").strip()
+    if not norm or _contains_any(norm, _CONDITIONAL_SI):
+        return False
+    # Clauses come from the original text when available:
+    # _norm strips punctuation, so "Que precio tiene?? Si"
+    # would otherwise lose the final affirmation clause.
+    if text:
+        clauses = [_norm(c) for c in re.split(
+            r"[\n.!?;]+", str(text)) if _norm(c)]
+    else:
+        clauses = [norm]
+    for clause in clauses:
+        if clause in _AFFIRMATION_START:
+            return True
+        for aff in _AFFIRMATION_START:
+            if clause == aff or clause.startswith(aff + " "):
+                # Affirmation opening a clause that then asks
+                # price/info or confirms the day/part counts;
+                # a long descriptive sentence does not.
+                rest = clause[len(aff):].strip()
+                if not rest or _contains_any(rest, (
+                        "precio", "cuesta", "cuanto", "que precio",
+                        "how much", "price", "cost", "duracion",
+                        "cuanto dura", "how long", "gracias",
+                        "thanks", "por favor", "please",
+                        "lunes", "martes", "miercoles", "jueves",
+                        "viernes", "sabado", "domingo", "monday",
+                        "tuesday", "wednesday", "thursday",
+                        "friday", "saturday", "sunday", "tarde",
+                        "manana", "afternoon", "morning")) or \
+                        len(clause.split()) <= 3:
+                    return True
+                break
+    return False
+
+
+def _wants_doctor_assessment(norm):
+    """Wants to assess it with the doctor / a valoración, in her
+    own words (not only the noun "valoración")."""
+    if _wants_valoracion(norm):
+        return True
+    return _contains_any(norm, (
+        "valorarlo junto", "valorarla junto", "valorarlos junto",
+        "valorarlo con el doctor", "valorarla con el doctor",
+        "valorarlo con doctor", "que me valore el doctor",
+        "que lo valore el doctor", "que la valore el doctor",
+        "opinion profesional", "opinion del doctor",
+        "valoracion con el doctor", "valoracion presencial",
+        "quiero una valoracion", "quiero valoracion",
+        "pedir valoracion", "una cita de valoracion",
+        "cita de valoracion", "verlo con el doctor",
+        "verla con el doctor", "hablarlo con el doctor",
+        "assess it with the doctor", "assess with the doctor",
+        "doctor to assess", "doctor assess", "doctor s opinion",
+        "doctors opinion", "professional opinion",
+        "in person assessment", "assessment with the doctor",
+        "want an assessment", "like an assessment"))
+
+
+def _wants_cita_explicit(norm):
+    return _contains_any(norm, (
+        "quiero una cita", "quiero cita", "pedir cita",
+        "pedir una cita", "quiero reservar", "reservar una cita",
+        "quiero agendar", "agendar una cita", "necesito una cita",
+        "necesito cita", "sacar cita", "sacar una cita",
+        "book an appointment", "book appointment",
+        "make an appointment", "schedule an appointment",
+        "i would like to book", "id like to book",
+        "quiero turno", "necesito turno"))
+
+
+def _weekday_part_in_norm(norm):
+    """(constraints {weekday: [part]}, concrete_day_or_None) for
+    a weekday+part stated in one norm text, ES/EN, or (None,
+    None). A negated weekday ("viernes no puedo") never counts.
+    A concrete date marker ("viernes 8", "el 8 de enero",
+    "proximo viernes") resolves to that one day; a bare weekday
+    is her availability pattern for that weekday+part."""
+    if not norm:
+        return None, None
+    pattern = None
+    try:
+        pattern = _availability_pattern(norm)
+    except Exception:
+        pattern = None
+    if pattern:
+        return pattern, None
+    words = norm.split()
+    weekdays = []
+    for w in words:
+        if w in _WEEKDAYS_ES:
+            wd = _WEEKDAYS_ES.index(w)
+        elif w in _WEEKDAYS_EN_LOWER:
+            wd = _WEEKDAYS_EN_LOWER.index(w)
+        else:
+            continue
+        idx = words.index(w)
+        around = " ".join(words[max(0, idx - 3):idx + 4])
+        if _contains_any(around, ("no puedo", "no podre",
+                                  "cannot", "can t", "cant",
+                                  "not available")):
+            continue
+        if wd not in weekdays:
+            weekdays.append(wd)
+    part = _part_of_day(norm)
+    if not weekdays or not part:
+        return None, None
+    concrete = bool(re.search(
+        r"\b(?:proximo|proxima|siguiente|next|este|esta|this)\s+"
+        r"(?:lunes|martes|miercoles|jueves|viernes|sabado|"
+        r"domingo|monday|tuesday|wednesday|thursday|friday|"
+        r"saturday|sunday)\b", norm)) or bool(re.search(
+        r"\b(?:lunes|martes|miercoles|jueves|viernes|sabado|"
+        r"domingo|monday|tuesday|wednesday|thursday|friday|"
+        r"saturday|sunday)\s+\d{1,2}\b", norm)) or bool(re.search(
+        r"\b\d{1,2}\s+de\s+[a-z]+\b", norm))
+    if concrete and len(weekdays) == 1:
+        day = _resolve_day("", norm)
+        if day is not None:
+            return {weekdays[0]: [part]}, day
+    return {wd: [part] for wd in weekdays}, None
+
+
+def _pending_daypart_spec(norm, state, text=""):
+    """Weekday+part already given and still pending, from the
+    current message, stored temporal constraints, the form
+    timeframe, or the open history (her availability statement
+    or Alba's own day/part confirmation question). Returns
+    {"constraints": {...}, "day": date|None} or None."""
+    _current_norm = norm
+    if text and _parse_form_context(text):
+        # Form field values ("Si, estoy cerca", the timeframe
+        # itself) are not a current affirmation/statement; the
+        # form source below reads the timeframe as known data.
+        _current_norm = _norm(_non_form_text(text))
+    constraints, day = _weekday_part_in_norm(_current_norm)
+    if constraints:
+        return {"constraints": constraints, "day": day,
+                "source": "current"}
+    tc = _temporal_constraints(state)
+    if tc.get("weekdays") and tc.get("part"):
+        return {"constraints": {wd: [tc["part"]]
+                                for wd in tc["weekdays"]},
+                "day": None, "source": "temporal"}
+    period = tc.get("period")
+    if period and period.get("end") == period.get("start") \
+            and tc.get("part") and state.get("topic") == "reserva":
+        return {"constraints": {period["start"].weekday():
+                                [tc["part"]]},
+                "day": period["start"], "source": "temporal"}
+    facts = state.get("known_facts") or {}
+    for key in ("timeframe_norm", "timeframe"):
+        value = facts.get(key)
+        if value:
+            constraints, day = _weekday_part_in_norm(
+                _norm(str(value)))
+            if constraints:
+                return {"constraints": constraints, "day": day,
+                        "source": "form"}
+    # History, newest first: her own availability statement, a
+    # form in the history, or Alba asking her to confirm the
+    # day/part she had already given (Laura: "En el formulario
+    # me indicaste el viernes por la tarde. Sigue siendo...?").
+    for entry in reversed(state.get("history") or []):
+        if not isinstance(entry, dict):
+            continue
+        entry_norm = _norm(entry.get("text") or "")
+        if entry.get("role") == "patient":
+            form = _parse_form_context(entry.get("text") or "")
+            if form.get("timeframe"):
+                constraints, day = _weekday_part_in_norm(
+                    _norm(str(form["timeframe"])))
+                if constraints:
+                    return {"constraints": constraints,
+                            "day": day, "source": "form"}
+            if _contains_any(entry_norm, (
+                    "puedo", "me viene bien", "prefiero",
+                    "disponibilidad", "available", "suits me",
+                    "i can", "los viernes", "los lunes",
+                    "los martes", "los miercoles", "los jueves",
+                    "los sabados", "fridays", "mondays",
+                    "tuesdays", "wednesdays", "thursdays")):
+                constraints, day = _weekday_part_in_norm(entry_norm)
+                if constraints:
+                    return {"constraints": constraints,
+                            "day": day, "source": "history"}
+        elif entry.get("role") == "bot":
+            if _contains_any(entry_norm, (
+                    "sigue siendo", "te sigue viniendo",
+                    "mejor te viene", "te viene mejor",
+                    "quieres que te busque un hueco",
+                    "busque un hueco", "still suit",
+                    "does that still", "shall i look for")):
+                constraints, day = _weekday_part_in_norm(entry_norm)
+                if constraints:
+                    return {"constraints": constraints,
+                            "day": day, "source": "history"}
+    return None
+
+
+def _pending_booking_interest(norm, state, text="", spec=None):
+    """True when the pending weekday+part booking should advance
+    now. Pure information/price alone, with no affirmation and
+    no booking interest anywhere, is False."""
+    if state.get("pending_booking_interest"):
+        return True
+    if text and _parse_form_context(text):
+        text = _non_form_text(text)
+        norm = _norm(text)
+        if not norm.strip():
+            return False
+    if _wants_doctor_assessment(norm) or \
+            _wants_cita_explicit(norm):
+        return True
+    price = _price_intents(norm, state)["asks_money"]
+    duration = _asks_duration(norm) or _contains_any(norm, (
+        "how long does it last", "how long will it last",
+        "how long does the effect last"))
+    affirm = _affirmation_in(norm, text)
+    if affirm and (price or duration):
+        return True
+    if affirm and spec and spec.get("source") == "current":
+        return True
+    # Result detail + want, explanation already given (labios
+    # steer family): advance with the known day/part instead of
+    # asking mornings/afternoons again.
+    if state.get("stage") in ("informed", "priced") and \
+            _contains_any(norm, ("quiero", "prefiero", "me gusta",
+                                 "busco", "i want", "i prefer",
+                                 "i would like", "id like")) and \
+            not _contains_any(norm, ("informacion", "information",
+                                     "precio", "price")) and \
+            (_contains_any(norm, _LABIOS_RESULT_DETAIL)
+             or _detect_topics(norm)):
+        return True
+    # History: she already wanted the assessment/cita, or Alba
+    # asked the day/part (or orientation) question and she
+    # affirmed then or affirms now. A later postpone or slots
+    # already offered resolves the pending booking.
+    interest = False
+    awaiting = bool(state.get("booking_orientation_asked"))
+    for entry in state.get("history") or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_norm = _norm(entry.get("text") or "")
+        if entry.get("role") == "patient":
+            if _parse_form_context(entry.get("text") or ""):
+                continue
+            if _postpone_or_comparing_reply(entry_norm, state):
+                interest = False
+                awaiting = False
+            elif _wants_doctor_assessment(entry_norm) or \
+                    _wants_cita_explicit(entry_norm):
+                interest = True
+            elif awaiting and _affirmation_in(
+                    entry_norm, entry.get("text") or ""):
+                interest = True
+                awaiting = False
+        elif entry.get("role") == "bot":
+            if _is_orientation_question(entry_norm) or \
+                    _contains_any(entry_norm, (
+                        "sigue siendo", "mejor te viene",
+                        "quieres que te busque un hueco",
+                        "still suit", "shall i look for")):
+                awaiting = True
+            if "tengo hueco" in entry_norm or \
+                    "i have availability" in entry_norm:
+                interest = False
+                awaiting = False
+    if interest:
+        return True
+    if affirm and awaiting:
+        return True
+    # Part/weekday answer to the orientation question, matching
+    # the stored day/part ("Por las tardes" after the form said
+    # viernes por la tarde): advance, never re-ask.
+    if awaiting and spec:
+        part = _part_of_day(norm)
+        parts = {p for ps in spec["constraints"].values()
+                 for p in ps}
+        if part and part in parts:
+            return True
+        if _stated_weekdays(norm) and set(
+                _stated_weekdays(norm)) & set(
+                    spec["constraints"]):
+            return True
+    return False
+
+
+def _pending_daypart_booking(norm, state, text=""):
+    """(spec, interest) or (None, False), with every guard:
+    postpone/comparing, already has a cita (unless she explicitly
+    asks for another/revision), already choosing/booked stages,
+    slots already on the table, and the no-slot wait."""
+    if state.get("stage") in ("slots", "name", "done",
+                              "escalated", "switch",
+                              "change_slots", "change_part",
+                              "motive", "motive_part",
+                              "motive_day"):
+        return None, False
+    if state.get("booking_slots"):
+        return None, False
+    if _postpone_or_comparing_reply(norm, state):
+        return None, False
+    if (state.get("next_appointment") or state.get("next_date")) \
+            and not _contains_any(norm, (
+                "otra cita", "otra valoracion", "revision",
+                "retoque", "another appointment")):
+        return None, False
+    spec = _pending_daypart_spec(norm, state, text)
+    if not spec:
+        return None, False
+    if state.get("pending_daypart_no_slots") and \
+            _affirmation_in(norm, text) and not (
+                _wants_doctor_assessment(norm)
+                or _wants_cita_explicit(norm)):
+        return None, False
+    return spec, _pending_booking_interest(
+        norm, state, text, spec)
+
+
+def _offer_pending_daypart_slots(state, sender, spec, norm=""):
+    """Real Docfav slots inside exactly the pending weekday+part
+    (pattern search over that weekday, or that concrete day).
+    Stored period restrictions (form timeframe period included)
+    bound the search; nothing outside is ever offered."""
+    state = dict(state)
+    facts = state.get("known_facts") or {}
+    topics = _context_treatment_topics(norm, state)
+    if topics:
+        state["booking_for"] = topics[0]
+        state["topics"] = topics
+    elif state.get("topic") not in (None, "reserva"):
+        state["booking_for"] = state["topic"]
+    elif facts.get("zone"):
+        state["booking_for"] = facts["zone"]
+    if _is_english(norm) or (state.get("form_context") or {}
+                             ).get("english"):
+        state["lang"] = "en"
+    constraints = spec["constraints"]
+    part = next(iter(next(iter(constraints.values()))), None)
+    tc = _temporal_constraints(state)
+    tc["weekdays"] = sorted(constraints.keys())
+    if part:
+        tc["part"] = part
+    # A period timeframe ("en enero, viernes por la tarde")
+    # bounds the pattern; an exact-day spec is that day only.
+    if spec.get("day") is not None:
+        tc["period"] = {"start": spec["day"], "end": spec["day"],
+                        "label": _format_day_es(spec["day"])}
+    elif not tc.get("period") and facts.get("timeframe"):
+        tf_period = _period_constraint(
+            _norm(str(facts["timeframe"])))
+        if tf_period:
+            tc["period"] = tf_period
+    elif tc.get("period") and tc["period"].get("end") == \
+            tc["period"].get("start") and \
+            spec.get("source") in ("form", "history", "current"):
+        # Stale exact day from an earlier offer must not narrow
+        # or widen a bare weekday pattern.
+        tc["period"] = None
+    state = _store_temporal(state, tc)
+    state["pending_booking_interest"] = False
+    if spec.get("day") is not None:
+        reply, state = _offer_day_slots(
+            state, spec["day"], sender)
+    else:
+        reply, state = _offer_pattern_slots(
+            state, sender, constraints, norm)
+    if not state.get("booking_slots"):
+        # No slot inside her restrictions (or Docfav down):
+        # inform and wait, never widen on a later bare vale.
+        state["pending_daypart_no_slots"] = True
+    else:
+        state.pop("pending_daypart_no_slots", None)
+    return reply, state
+
+
+def _pending_booking_reply(norm, state, text, sender, topics):
+    """Laura family handler, shared by both engines through
+    _booking_in_progress. Returns (reply|list|None, state);
+    None leaves the message to its normal route (pure info,
+    other info question first), with the pending interest
+    remembered so a later vale/affirmation still advances."""
+    spec, interest = _pending_daypart_booking(norm, state, text)
+    if not spec or not interest:
+        return None, state
+    state = dict(state)
+    state["pending_booking_interest"] = True
+    if _is_english(norm) or (state.get("form_context") or {}
+                             ).get("english"):
+        state["lang"] = "en"
+    price = _price_intents(norm, state)["asks_money"]
+    duration = _asks_duration(norm) or _contains_any(norm, (
+        "how long does it last", "how long will it last",
+        "how long does the effect last"))
+    # Another information/clinical question riding along is
+    # answered first (never dropped, never force the cita);
+    # price/duration are answered below together with the slots.
+    if "?" in str(text or "") and not price and not duration \
+            and _contains_any(norm, (
+                "duele", "dolor", "diferencia", "que es",
+                "como funciona", "en que consiste", "riesgo",
+                "alergia", "embaraz", "medicacion", "efecto",
+                "does it hurt", "difference", "what is",
+                "how does it work", "risk", "allergy",
+                "pregnan", "medication")):
+        return None, state
+    # "Vale, cuanto dura?" contains "vale cuanto", which the
+    # price reader misreads as a price question; an explicit
+    # duration question with no explicit price word is duration.
+    if duration and not _contains_any(norm, (
+            "precio", "precios", "cuesta", "cuestan",
+            "cuanto vale", "que vale", "how much", "price",
+            "cost", "coste", "costo", "presupuesto")):
+        price = False
+    messages = []
+    if price:
+        messages.extend(_multi_intent_price_messages(norm, state))
+    elif duration:
+        topic = (topics or _context_treatment_topics(
+            norm, state) or [None])[0]
+        if topic == "labios":
+            messages.append(
+                "It lasts at least a year, a year and a half; "
+                "from around month eight it settles slightly as "
+                "the acid accommodates."
+                if _lang_en(state) or _is_english(norm)
+                else LABIOS_DURATION_REPLY)
+        elif topic == "botox":
+            messages.append(_botox_explanation(norm))
+    elif _wants_doctor_assessment(norm):
+        # Acknowledge her choice briefly; the doctor assesses it
+        # with her in person. No price unasked, no re-ask.
+        if _lang_en(state) or _is_english(norm):
+            messages.append(
+                "Perfect, the doctor will assess that with you "
+                "in person and give you his professional "
+                "opinion.")
+        else:
+            messages.append(
+                "Perfecto, eso lo valora el doctor contigo en "
+                "persona y te da su opinión profesional.")
+    reply, state = _offer_pending_daypart_slots(
+        state, sender, spec, norm)
+    messages.append(reply)
+    return messages, state
+
+
 def _promise_followup_reply(norm, state, text, sender):
     """ "Vale" after Alba promised slots (27 Dec 2026): deliver
     real options for the day/part already named, never derive as
@@ -9497,6 +10072,15 @@ def _booking_in_progress(norm, state, text, sender, topics):
     and the caller should answer it another way. Shared by the
     script engine and the Claude engine so both behave the same."""
     state = dict(state)
+    # Laura, 1 Jan 2027: weekday+part already given (form or
+    # conversation) + assessment/cita interest, affirmation, or
+    # affirmation+price/info advances to real slots for that
+    # weekday+part before any re-ask, price-only reply or bare
+    # closing can lose the pending booking.
+    _pending, state = _pending_booking_reply(
+        norm, state, text, sender, topics)
+    if _pending is not None:
+        return _pending, state
     _promise = _promise_followup_reply(norm, state, text, sender)
     if _promise is not None:
         return _promise
@@ -11537,6 +12121,7 @@ def _claude_system_prompt(state, text):
         "- Ejemplo de humanidad al dar disponibilidad (Brenda): si la paciente ya te dio sus horarios posibles (por ejemplo, después de las 17:00, o el viernes después de las 15:30), no le preguntes mañana o tarde como si no hubiera dicho nada: trabaja con lo que te dio y ofrécele opciones concretas que encajen con eso, agrupadas por día, en lenguaje simple (\"Puede ser el jueves a las 15:30, 16:00 o 16:30. Luego el viernes a las 17:00.\").\n"
         "- Paciente directa (ejemplo Natalia Ferreiro): si viene sabiendo que quiere una cita y pregunta por disponibilidad, no le expliques el tratamiento; primero contextualiza con una pregunta breve para qué lo quiere. Si dice botox o neuromoduladores, indaga para qué: bruxismo, tercio superior o hiperhidrosis. Si dice ácido hialurónico, pregunta para qué zona: labios, mentón, ojeras, pómulos, o si buscaba una armonización facial. En cuanto te lo dice, pasa directamente a ponerle disponibilidad real con huecos concretos para cerrar la cita.\n"
         "- DISPONIBILIDAD REAL, CONTEXTO COMPLETO Y DÍA+FRANJA SIN HUECO (Agustin, 27 de diciembre de 2026, caso real 27 dic; se SUMA a todo lo anterior): antes de CADA respuesta relee y contextualiza TODA la conversación abierta: qué tratamiento se habló, qué día nombró la paciente, qué franja mañana/tarde eligió, qué ya se le preguntó y qué quedó pendiente. Nunca respondas a la última frase aislada ni pierdas un dato ya dado. Nunca ofrezcas una cita, un día, una hora ni una opción que no exista realmente libre en Docfav en ese momento: la disponibilidad se chequea en Docfav ANTES de responder, y solo se ofrecen huecos que Docfav muestra libres para la duración de esa cita. Nunca digas que un día 'atendemos con normalidad', que 'hay hueco' o que 'te paso los huecos' sin haber chequeado Docfav y sin dar las opciones reales en el mismo mensaje; prometer huecos sin darlos está prohibido. Día puntual: ofrece citas reales de ese día puntual directamente. Franja o periodo abierto (ejemplo 'de aquí al miércoles'): puedes preguntar primero mañana o tarde una vez y dar 3-4 opciones reales disponibles dentro del periodo; dependiendo del día o un periodo con límite festivo o de fecha (antes de Reyes) sigue con opciones directas sin repreguntar. Si la paciente nombra un día concreto y elige mañana o tarde, esa franja es PARA ESE DÍA: si ese día en esa franja no hay agenda o no queda hueco (ejemplo real del 27 dic: ese miércoles Docfav solo devolvía tarde, libres 17:30 y 18:15, y ella eligió mañana; no es una regla fija de los miércoles), dilo claramente en el mismo mensaje ('El miércoles por la mañana no hay hueco libre') y espera sus instrucciones, sin ofrecer otra franja ni otros días por iniciativa propia. Nunca la derives como pregunta desconocida ni le digas que lo confirmas con el doctor por un tema de disponibilidad que Docfav ya responde. Una disponibilidad mal escrita ('diaponibislidae hay?') sigue siendo una pregunta de disponibilidad y se responde igual, con el día que nombró. Un 'vale' después de prometerle huecos se responde cumpliendo la promesa con las opciones reales de su día y franja, sin repreguntar mañana/tarde ni el día. Si Docfav no responde, no inventes disponibilidad ni derives al doctor por agenda: comunica que no puedes verificar los horarios en ese momento y que se le escribirá al comprobarlo. Información pura sigue siendo información primero; postergar/cerrar/comparar sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un día.\n"
+        "- DÍA+FRANJA YA DADOS, RESERVA PENDIENTE (Laura, 1 de enero de 2027; se SUMA): si el formulario o la conversación ya dieron día de semana y franja (ejemplo: formulario labios, disponibilidad 'Viernes por la tarde') y la paciente quiere valorarlo con el doctor / una valoración / cita, afirma ese día+franja, o afirma y pregunta precio o información en cualquier orden ('Sí' + '¿Qué precio tiene??', 'Vale, ¿cuánto cuesta?'), la reserva está pendiente y avanza en el mismo mensaje: responde el precio/información pedido Y el sistema ofrece huecos reales de Docfav solo de ese día+franja. Nunca repreguntes si ese día+franja sigue viniéndole bien, ni mañanas/tardes, ni respondas solo el precio perdiendo la afirmación. Un 'vale/ok' pelado con esa reserva pendiente tampoco cierra el hilo con un acuse: retoma con los huecos reales de su día+franja. En inglés igual (Friday afternoon, 'yes, how much is it?', 'ok'). Guardas intactas: postergar/cerrar/comparar precios sin empuje, información o precio puros sin afirmación ni interés de cita no disparan huecos, quien ya tiene cita no recibe otra, sin hueco dentro de lo pedido se informa y se espera sin ampliar a otro día/franja, y Docfav caído no se inventa.\n"
         "- Disponibilidad por días (Agustin, 16 de diciembre de 2026, caso Sofía revisión): si la paciente dice los días y franjas que puede (por ejemplo, mañanas lunes, martes o miércoles, o tardes jueves o viernes), se le envían directamente las horas disponibles según esos días y franjas para que elija. Nunca se le devuelve otra pregunta para confirmar el día. El sistema calcula esos huecos reales en Docfav.\n"
         "- INTENCIÓN Y CONTEXTO / DISPONIBILIDAD POR PERIODO (Agustin, 25 de diciembre de 2026, caso Maritza; se SUMA a todo lo anterior, no lo reemplaza): antes de formular una pregunta, revisa el historial reciente y lo que la paciente ya dijo; nunca repitas una pregunta ya respondida ni una que el nuevo contexto volvió innecesaria, y no la obligues a seguir un cuestionario rígido: conversa como una recepcionista humana que escucha, comprende y adapta. Si introduce una pregunta o condición nueva, identifica qué necesita resolver EN ESE MOMENTO y avanza hacia eso. Caso exacto: preguntas mañanas o tardes, ella responde 'Dependiendo del día' y luego '¿Tenéis citas antes de Reyes?'. Eso NO es falta de respuesta: es una solicitud de disponibilidad en un periodo concreto, sin preferencia fija de mañana/tarde. Incorrecto: volver a preguntar mañanas o tardes, o responder solo 'Dime tú qué día y a qué hora te viene bien y miro qué huecos libres hay' devolviéndole la pregunta. Correcto: consultar Docfav y ofrecer directamente dos o tres alternativas reales con fecha y hora dentro del periodo, mezclando mañana y tarde según el hueco de cada día, y cerrar con '¿Cuál te viene mejor?'. Recuerda durante toda la conversación que su disponibilidad depende del día. Lo mismo si pregunta antes/después de una fecha, semana, festivo o periodo concreto ('antes de Reyes' es hasta el 5 de enero, 'después de Reyes' desde el 7, 'a partir de Reyes' incluye el 6, 'antes del 6' hasta el 5, 'hasta el 6' incluye el 6), si pide disponibilidad sin indicar día ni hora, si cambia de preferencia de mañana a tarde (se reofrecen opciones reales en la nueva franja), si solicita un día concreto, o si cambia de tema y luego retoma la reserva (se continúa desde el punto y las preferencias guardadas, sin repreguntar). Decir 'miro qué huecos hay' no está mal en sí mismo, pero solo si en el mismo mensaje ya van las opciones reales; nunca como promesa sola ni para devolver la pregunta. Si no hay hueco dentro de todas las restricciones temporales que pidió, dilo claramente y espera sus instrucciones: nunca amplíes, desplaces ni sustituyas fechas, periodos ni franjas por iniciativa propia. Nunca inventes disponibilidad, nunca confirmes una cita sin que el sistema la cree y verifique en Docfav, y no modifiques precios ni protocolos médicos por esta regla. Información pura sigue siendo información primero; postergar/cerrar/comparar precios sigue sin empuje de cita; quien ya tiene cita no recibe otra por mencionar un periodo.\n"
         "- RESTRICCIONES TEMPORALES GENERALES (Agustin, 28 de diciembre de 2026; se SUMA a todo lo anterior): cualquier determinante temporal que exprese la paciente se conserva durante todo el flujo de reserva o modificación: día o fecha concretos, mes, semana, rango de fechas, antes/después/a partir de una fecha, próxima semana, semana siguiente, mes que viene, mañana, pasado mañana, día de la semana, franja horaria y hora concreta. Las respuestas posteriores ACUMULAN condiciones, nunca las sustituyen: «el próximo martes» + «por la tarde» significa buscar únicamente el próximo martes por la tarde, y «para enero» + «tardes» únicamente enero por la tarde. Si cambia explícitamente una condición, se actualiza solo esa condición y se conservan las demás. Si no hay disponibilidad dentro de TODAS las restricciones solicitadas, informa de que no hay huecos y espera instrucciones: no amplíes, desplaces ni sustituyas fechas, periodos, franjas ni horas por iniciativa propia, ni siquiera etiquetando la alternativa como fuera de lo pedido. Aplica en reserva y en modificación, en español e inglés, también con mensajes cortos.\n"
@@ -12413,6 +12998,20 @@ def _validate_replies(texts, text, state, sender=None):
                 "cuando quieres hacerte",
                 "when would you like to do")):
             return True
+        # Laura, 1 Jan 2027: weekday+part timeframe re-asked as
+        # a confirmation ("En el formulario me indicaste el
+        # viernes por la tarde. Sigue siendo el momento que
+        # mejor te viene?") is a known-datum re-ask; the
+        # pending-booking fulfilment below offers real slots
+        # for that weekday+part instead.
+        if _facts_v.get("timeframe") and \
+                _weekday_part_in_norm(_norm(str(
+                    _facts_v["timeframe"])))[0] and \
+                _contains_any(pn, (
+                    "sigue siendo", "te sigue viniendo",
+                    "mejor te viene", "still suit",
+                    "does that still")):
+            return True
         if (state.get("part") or _part_of_day(norm)) and \
                 _contains_any(pn, (
                     "mananas o por las tardes",
@@ -12843,7 +13442,11 @@ def _validate_replies(texts, text, state, sender=None):
                        "¿Cuándo tenías planeado realizarte el "
                        "tratamiento?")
         elif _facts_v.get("timeframe") and not state.get("part") \
-                and not _part_of_day(norm):
+                and not _part_of_day(norm) and not \
+                _weekday_part_in_norm(_norm(str(
+                    _facts_v["timeframe"])))[0]:
+            # Weekday+part timeframe (Laura): the part is
+            # already given, never re-ask mornings/afternoons.
             _orient = ("Would mornings or afternoons suit you "
                        "better for the appointment?"
                        if _english_o else
@@ -12892,6 +13495,32 @@ def _validate_replies(texts, text, state, sender=None):
         state.update(_state_v)
         cleaned = [_reply_v] if isinstance(_reply_v, str) \
             else list(_reply_v)
+    # Laura, 1 Jan 2027, defence in depth: the model answered
+    # only the price/info (or re-asked the weekday+part, now
+    # stripped) while a weekday+part booking was pending.
+    # Append real Docfav slots for exactly that weekday+part in
+    # the same batch, so affirmation+price never loses the
+    # booking. Already-offered slots, postpone/comparing, an
+    # existing cita and pure information never reach here
+    # (_pending_daypart_booking guards).
+    if cleaned and not _blocked_confirmation \
+            and not _pc_validator:
+        _spec_v, _interest_v = _pending_daypart_booking(
+            norm, state, text)
+        _joined_clean = _norm(" ".join(cleaned))
+        if _spec_v and _interest_v and not (
+                "tengo hueco" in _joined_clean
+                or "i have availability" in _joined_clean
+                or "no hay huecos libres" in _joined_clean
+                or "no tengo ningun hueco" in _joined_clean
+                or "don t have any free slots" in _joined_clean
+                or "no puedo verificar la agenda"
+                in _joined_clean
+                or "can t verify the agenda" in _joined_clean):
+            _reply_v, _state_v = _offer_pending_daypart_slots(
+                state, sender, _spec_v, norm)
+            state.update(_state_v)
+            cleaned = cleaned + [_reply_v]
     # Authorization is single-batch and never persisted.
     state.pop("_confirmation_authorized", None)
     if _blocked_confirmation and not cleaned:

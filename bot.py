@@ -115,7 +115,17 @@ Endpoints:
   GET  /webhook  - Meta verification: hub.mode=subscribe,
                    hub.verify_token must match WEBHOOK_VERIFY_TOKEN,
                    hub.challenge is echoed back on success.
-  GET  /health   - returns ok.
+  GET  /health   - liveness only: 200 ok while the process serves
+                   HTTP. Operational degradation never fails it,
+                   so Render does not restart a recoverable Alba.
+  GET  /health/operativo?key=<QUEUE_KEY>
+                 - protected operational status: quarantines,
+                   watchdog, unknown batches, configuration,
+                   drain mode and deploy/rollback gate.
+  POST /drain?key=<QUEUE_KEY> {"enabled": bool}
+                 - operator drain toggle: durable intake is
+                   retained, no new batch claims or reminder
+                   sends, active work finishes/classifies.
   POST /webhook  - Meta delivers incoming messages and status updates.
                    Text messages from patients get an automatic reply
                    (after the human delay). Status updates, non-text
@@ -308,6 +318,641 @@ def _state_dir():
 STATE_DIR = _state_dir()
 LOG_FILE = os.path.join(STATE_DIR, "incoming-messages.jsonl")
 PENDING_BATCHES_FILE = os.path.join(STATE_DIR, "pending-batches.json")
+# --- Cross-process safety / deadlines (audit 1 Jan 2027) -------------
+_BOOT_ID = secrets.token_hex(6)
+_THREAD_CTX = threading.local()
+_QUARANTINED_PATHS = {}
+_QUARANTINE_LOCK = threading.Lock()
+_PATIENT_LOCKS = {}
+_PATIENT_LOCKS_LOCK = threading.Lock()
+_WATCHDOG_ALERTED = set()
+_RECOVERED_INCIDENTS = set()
+
+def _patient_lock(sender):
+    """Per-patient send/generation lock: one conversation is
+    sequential, different patients never block each other."""
+    key = str(sender or "")
+    with _PATIENT_LOCKS_LOCK:
+        lock = _PATIENT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock(); _PATIENT_LOCKS[key] = lock
+        return lock
+
+def _message_deadline_seconds():
+    try:
+        return max(5.0, float(os.environ.get(
+            "MESSAGE_DEADLINE_SECONDS") or 120))
+    except ValueError:
+        return 120.0
+
+def _deadline_remaining():
+    deadline = getattr(_THREAD_CTX, "deadline", None)
+    return None if deadline is None else deadline - time.time()
+
+def _deadline_exceeded():
+    remaining = _deadline_remaining()
+    return remaining is not None and remaining <= 0
+
+def _capped_timeout(default):
+    remaining = _deadline_remaining()
+    if remaining is None:
+        return default
+    return max(0.1, min(float(default), remaining))
+
+def _audit_persistence(path, event, detail=""):
+    try:
+        audit = os.path.join(os.path.dirname(path) or ".",
+                             "persistence-audit.jsonl")
+        with open(audit, "a") as f:
+            f.write(json.dumps({
+                "at": datetime.now(timezone.utc).isoformat(),
+                "path": os.path.basename(path), "event": event,
+                "detail": str(detail)[:500], "pid": os.getpid(),
+                "boot": _BOOT_ID}, ensure_ascii=False) + "\n")
+            f.flush(); os.fsync(f.fileno())
+    except OSError:
+        pass
+
+def _quarantine_malformed(path, raw, reason):
+    """Preserve malformed state byte-for-byte, once per content,
+    with an audit record. The original is never overwritten by a
+    loader; sensitive processing depending on it fails closed."""
+    digest = hashlib.sha256(raw or b"").hexdigest()
+    with _QUARANTINE_LOCK:
+        if _QUARANTINED_PATHS.get(path) == digest:
+            return _QUARANTINED_PATHS.get(path + ":file")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        qpath = "%s.quarantine-%s-%d-%s" % (
+            path, stamp, os.getpid(), digest[:12])
+        try:
+            with open(qpath, "wb") as f:
+                f.write(raw or b""); f.flush(); os.fsync(f.fileno())
+        except OSError:
+            qpath = None
+        _QUARANTINED_PATHS[path] = digest
+        _QUARANTINED_PATHS[path + ":file"] = qpath
+    _audit_persistence(path, "quarantined",
+                       "%s digest=%s -> %s" % (reason, digest, qpath))
+    return qpath
+
+_BATCH_STATUSES = {"pendiente", "procesando", "generado", "enviando",
+                   "completado", "fallido_desconocido"}
+_REMINDER_STATUSES = {"pendiente", "enviando", "enviado", "entregado",
+                      "fallido", "desconocido", "cancelado", "expirado"}
+
+def _valid_batch_record(rec):
+    if not isinstance(rec, dict):
+        return False
+    if not isinstance(rec.get("texts"), list) or not rec["texts"] or \
+            not all(isinstance(x, str) for x in rec["texts"]):
+        return False
+    if rec.get("status", "pendiente") not in _BATCH_STATUSES:
+        return False
+    for field in ("msg_ids", "reply_texts", "message_ids"):
+        value = rec.get(field) or []
+        if not isinstance(value, list) or not all(
+                isinstance(x, str) for x in value):
+            return False
+    sent = rec.get("sent_count") or 0
+    if not isinstance(sent, int) or sent < 0 or \
+            sent > len(rec.get("reply_texts") or []):
+        return False
+    nxt = rec.get("next")
+    if nxt is not None and (not isinstance(nxt, dict) or
+            not isinstance(nxt.get("texts") or [], list) or
+            not all(isinstance(x, str)
+                    for x in (nxt.get("texts") or []))):
+        return False
+    intents = rec.get("send_intents") or []
+    return isinstance(intents, list) and all(
+        isinstance(x, dict) and x.get("status") in (
+            "intent", "accepted", "failed", "unknown")
+        for x in intents)
+
+def _valid_reminder_record(rec):
+    return isinstance(rec, dict) and \
+        rec.get("status", "pendiente") in _REMINDER_STATUSES
+
+def _valid_state_record(rec):
+    if not isinstance(rec, dict):
+        return False
+    history = rec.get("history") or []
+    return isinstance(history, list) and all(
+        isinstance(x, dict) for x in history)
+
+def _valid_journal_record(rec):
+    return isinstance(rec, dict) and \
+        rec.get("status") in _BATCH_STATUSES
+
+def _read_state_json(path, kind):
+    """(status, data): missing/ok/partial/malformed. Partial means
+    some entries failed schema validation: valid entries are
+    returned, invalid ones stay preserved in the quarantine copy
+    and in merge output; they never authorize anything."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return "missing", {}
+    except OSError as exc:
+        _audit_persistence(path, "read_failed", repr(exc))
+        return "malformed", {}
+    if not raw.strip():
+        _quarantine_malformed(path, raw, "empty file")
+        return "malformed", {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        _quarantine_malformed(path, raw, "invalid json: %r" % exc)
+        return "malformed", {}
+    if kind == "journal" and isinstance(data, list):
+        if all(isinstance(k, str) for k in data):
+            return "ok", {k: {"status": "completado"} for k in data}
+        _quarantine_malformed(path, raw, "legacy journal schema")
+        return "malformed", {}
+    if not isinstance(data, dict):
+        _quarantine_malformed(path, raw, "top level is not an object")
+        return "malformed", {}
+    validator = {"pending": _valid_batch_record,
+                 "reminders": _valid_reminder_record,
+                 "states": _valid_state_record,
+                 "journal": _valid_journal_record}.get(kind)
+    if validator is None:
+        return "ok", data
+    valid = {k: v for k, v in data.items() if validator(v)}
+    if len(valid) != len(data):
+        _quarantine_malformed(
+            path, raw, "schema-invalid entries: %s" % ",".join(
+                sorted(set(data) - set(valid))[:20]))
+        return "partial", valid
+    return "ok", data
+
+# --- Legacy-safe projection + drain mode (Agustin, 1 Jan 2027) ---
+# Candidate-authoritative state lives in *-v2.json files that the
+# previous production code (9863c7f) ignores. The files that code
+# reads contain only a projection it can process without
+# duplicating: untouched pendiente batches, reminder tombstones
+# for enviando/desconocido, and conversation fields it understands.
+# Active/generated/sending/unknown/next/orphaned work stays only
+# in authoritative state, blocked and visible for review. Write
+# order is authoritative, projection, manifest (hashes) last; any
+# failure or divergence fails closed at the drain/deploy gate.
+_LEGACY_STATE_FIELDS = {
+    "greeted", "topic", "stage", "gender", "zones", "result",
+    "pending_topic", "booking_for", "part", "last_activity",
+    "takeover_until", "patient_checked", "is_patient",
+    "patient_name", "last_service", "last_date", "client_id",
+    "booking_date", "booking_time", "booking_slots",
+    "booking_service_id", "booking_service_name",
+    "booking_duration", "booking_fullname", "booking_firstname",
+    "booking_lastname", "booking_client_id", "change_appointment",
+    "known_facts", "form_context", "context_questions_asked",
+    "booking_orientation_asked", "history", "profile_name",
+}
+
+def _compat_atomic_write_json(path, data):
+    tmp = "%s.%d.%d.%s.tmp" % (path, os.getpid(),
+                              threading.get_ident(),
+                              secrets.token_hex(6))
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+def _authoritative_path(legacy_path):
+    directory = os.path.dirname(legacy_path)
+    base = os.path.basename(legacy_path)
+    canonical = {"pending-batches.json": "batches-v2.json",
+                 "reminders.json": "reminders-v2.json",
+                 "conversations.json": "conversations-v2.json"}
+    if base in canonical:
+        return os.path.join(directory, canonical[base])
+    stem = base[:-5] if base.endswith(".json") else base
+    return os.path.join(directory, stem + "-v2.json")
+
+def _compat_manifest_path():
+    return os.path.join(os.path.dirname(PENDING_BATCHES_FILE),
+                        "state-compat.json")
+
+def _drain_state_path():
+    return os.path.join(os.path.dirname(PENDING_BATCHES_FILE),
+                        "drain-state.json")
+
+class _CompatNullLock:
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+
+def _compat_lock():
+    lock_cls = globals().get("_FileLock")
+    return lock_cls() if lock_cls is not None else _CompatNullLock()
+
+def _file_sha256(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+def _legacy_pending_projection(authoritative):
+    out = {}
+    for sender, batch in (authoritative or {}).items():
+        if not isinstance(batch, dict):
+            continue
+        if (batch.get("status") or "pendiente") != "pendiente":
+            continue
+        if batch.get("owner") or batch.get("reply_texts") or \
+                batch.get("send_intents") or \
+                batch.get("sent_count") or batch.get("next") or \
+                batch.get("orphaned_batches") or \
+                int(batch.get("attempts") or 0):
+            continue
+        if not _valid_batch_record(batch):
+            continue
+        out[sender] = {
+            "texts": list(batch.get("texts") or []),
+            "is_new": bool(batch.get("is_new")),
+            "last_at": batch.get("last_at"),
+            "urgent": bool(batch.get("urgent")),
+        }
+    return out
+
+def _legacy_reminders_projection(authoritative):
+    out = {}
+    for key, task in (authoritative or {}).items():
+        if not isinstance(task, dict):
+            continue
+        item = copy.deepcopy(task)
+        if item.get("status") in ("enviando", "desconocido"):
+            item["candidate_status"] = item["status"]
+            item["status"] = "fallido"
+            item["error"] = ("REVISAR: resultado desconocido; "
+                             "bloqueado para rollback")
+        out[key] = item
+    return out
+
+def _legacy_states_projection(authoritative):
+    out = {}
+    for sender, state in (authoritative or {}).items():
+        if not isinstance(state, dict):
+            continue
+        out[sender] = {
+            k: copy.deepcopy(v) for k, v in state.items()
+            if k in _LEGACY_STATE_FIELDS}
+    return out
+
+def _compat_file_specs():
+    return [
+        ("batches_authoritative",
+         _authoritative_path(PENDING_BATCHES_FILE), "pending"),
+        ("batches_legacy", PENDING_BATCHES_FILE, "pending"),
+        ("journal", globals().get("_PROCESSED_BATCHES_FILE")
+         or os.path.join(os.path.dirname(PENDING_BATCHES_FILE),
+                         "processed-batches.json"), "journal"),
+        ("reminders_authoritative",
+         _authoritative_path(globals().get("REMINDERS_FILE")
+                             or os.path.join(
+                                 os.path.dirname(
+                                     PENDING_BATCHES_FILE),
+                                 "reminders.json")), "reminders"),
+        ("reminders_legacy",
+         globals().get("REMINDERS_FILE")
+         or os.path.join(os.path.dirname(PENDING_BATCHES_FILE),
+                         "reminders.json"), "reminders"),
+        ("conversations_authoritative",
+         _authoritative_path(globals().get("STATE_FILE")
+                             or os.path.join(
+                                 os.path.dirname(
+                                     PENDING_BATCHES_FILE),
+                                 "conversations.json")), "states"),
+        ("conversations_legacy",
+         globals().get("STATE_FILE")
+         or os.path.join(os.path.dirname(PENDING_BATCHES_FILE),
+                         "conversations.json"), "states"),
+    ]
+
+def _write_compat_manifest_locked():
+    """Manifest last: hashes/counts/unsafe ids. Caller holds the
+    cross-process lock (or is single-threaded startup)."""
+    path = _compat_manifest_path()
+    generation = 0
+    try:
+        with open(path) as f:
+            old = json.load(f)
+        if isinstance(old, dict):
+            generation = int(old.get("generation") or 0)
+    except (OSError, ValueError):
+        pass
+    files, counts, unsafe = {}, {}, {"batch_ids": [],
+                                     "reminder_keys": []}
+    for name, fpath, kind in _compat_file_specs():
+        files[name] = {"path": os.path.basename(fpath),
+                       "sha256": _file_sha256(fpath)}
+        status, data = _read_state_json(fpath, kind)
+        counts[name] = len(data) if isinstance(data, dict) else 0
+        if name == "batches_authoritative":
+            unsafe["batch_ids"] = sorted(
+                str(rec.get("batch_id") or sender)
+                for sender, rec in data.items()
+                if isinstance(rec, dict) and (
+                    rec.get("status") in (
+                        "procesando", "generado", "enviando",
+                        "fallido_desconocido")
+                    or rec.get("next")
+                    or rec.get("orphaned_batches")))
+        if name == "reminders_authoritative":
+            unsafe["reminder_keys"] = sorted(
+                key for key, rec in data.items()
+                if isinstance(rec, dict) and rec.get("status") in
+                ("enviando", "desconocido"))
+    manifest = {
+        "version": 2,
+        "generation": generation + 1,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "files": files,
+        "counts": counts,
+        "unsafe": unsafe,
+    }
+    return _compat_atomic_write_json(path, manifest)
+
+def _write_authoritative_projection(auth_path, authoritative,
+                                    legacy_path, projection):
+    """Authoritative first, legacy projection second, manifest
+    last. False anywhere: caller fails closed; the gate reports
+    the divergence instead of hiding it."""
+    if not _atomic_write_json(auth_path, authoritative) \
+            if "_atomic_write_json" in globals() else \
+            not _compat_atomic_write_json(auth_path, authoritative):
+        return False
+    if not _compat_atomic_write_json(legacy_path, projection):
+        _audit_persistence(legacy_path, "projection_write_failed",
+                           "authoritative advanced; legacy stale")
+        return False
+    if not _write_compat_manifest_locked():
+        _audit_persistence(_compat_manifest_path(),
+                           "manifest_write_failed",
+                           "hashes stale; gate closed")
+        return False
+    return True
+
+def _read_compat_pair(legacy_path, kind, projection_fn):
+    """(status, authoritative, legacy, diverged).
+
+    status malformed means authoritative (or, with no
+    authoritative file, legacy) cannot be trusted: preserve and
+    fail closed. Migration: no authoritative file yet, legacy is
+    the truth. Divergence: legacy is not the projection of
+    authoritative (rollback-period writes or manual repair);
+    the caller reconciles domain-specifically, never by
+    overwriting authoritative with legacy wholesale."""
+    auth_path = _authoritative_path(legacy_path)
+    auth_status, auth = _read_state_json(auth_path, kind)
+    legacy_status, legacy = _read_state_json(legacy_path, kind)
+    if auth_status == "malformed":
+        return "malformed", {}, legacy, True
+    if auth_status == "missing":
+        if legacy_status == "malformed":
+            return "malformed", {}, legacy, True
+        migrated = copy.deepcopy(legacy)
+        if kind == "reminders":
+            for item in migrated.values():
+                if isinstance(item, dict) and \
+                        item.get("status") == "fallido" and \
+                        item.get("candidate_status") in (
+                            "enviando", "desconocido"):
+                    item["status"] = item["candidate_status"]
+        return legacy_status, migrated, legacy, True
+    if legacy_status == "malformed":
+        return "legacy_malformed", auth, legacy, True
+    diverged = legacy_status == "missing" or \
+        legacy != projection_fn(auth)
+    status = "partial" if "partial" in (auth_status,
+                                        legacy_status) else "ok"
+    return status, auth, legacy, diverged
+
+def _drain_mode():
+    """(enabled, source, error). Env forces drain; otherwise the
+    persisted operator toggle. A malformed toggle fails closed
+    into drain (intake retained, no new claims/sends)."""
+    if os.environ.get("ALBA_DRAIN_MODE") == "1":
+        return True, "env", None
+    path = _drain_state_path()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return False, "off", None
+    except (OSError, ValueError) as exc:
+        return True, "file_malformed_fail_closed", repr(exc)
+    if not isinstance(data, dict) or \
+            not isinstance(data.get("enabled"), bool):
+        return True, "file_malformed_fail_closed", "bad schema"
+    return data["enabled"], "file", None
+
+def _drain_enabled():
+    return _drain_mode()[0]
+
+def _set_drain_mode(enabled, by="operator"):
+    if os.environ.get("ALBA_DRAIN_MODE") == "1" and not enabled:
+        return False, "ALBA_DRAIN_MODE=1 forces drain"
+    try:
+        with _compat_lock():
+            ok = _compat_atomic_write_json(_drain_state_path(), {
+                "enabled": bool(enabled),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "by": by})
+            if ok:
+                _audit_persistence(_drain_state_path(),
+                                   "drain_on" if enabled
+                                   else "drain_off", by)
+            return ok, None if ok else "write failed"
+    except Exception as exc:
+        return False, repr(exc)
+
+def _drain_gate_snapshot(now=None, reminder_window_seconds=900):
+    """One consistent gate reading. Ready only with no active or
+    unknown batches, no enviando/desconocido reminders (or due
+    in the deploy window), readable journal/pending/reminders,
+    projection equality, manifest hashes matching, no active
+    quarantine and no persistence divergence. Safe pendiente
+    batches are retained carry-over, listed, not blockers."""
+    now = time.time() if now is None else now
+    blockers = []
+    specs = {name: (path, kind)
+             for name, path, kind in _compat_file_specs()}
+    data, statuses = {}, {}
+    try:
+        lock = _compat_lock()
+        lock.__enter__()
+    except Exception as exc:
+        return {"ready": False,
+                "blockers": ["persistence_lock_unavailable:%r"
+                             % (exc,)],
+                "counts": {}, "retained_pendiente": [],
+                "unsafe_batch_ids": [], "unsafe_reminder_keys": [],
+                "manifest_generation": None, "hashes": {}}
+    try:
+        for name, (path, kind) in specs.items():
+            statuses[name], data[name] = _read_state_json(path, kind)
+            if statuses[name] == "malformed":
+                blockers.append("%s_malformed" % name)
+            elif statuses[name] == "partial":
+                blockers.append("%s_partial_quarantine" % name)
+            elif statuses[name] == "missing":
+                blockers.append("%s_missing" % name)
+        journal = data.get("journal") or {}
+        batches = data.get("batches_authoritative") or {}
+        reminders = data.get("reminders_authoritative") or {}
+        for batch_id, rec in journal.items():
+            if not isinstance(rec, dict):
+                blockers.append("journal_entry_malformed:%s"
+                                % batch_id)
+            elif rec.get("status") in ("procesando", "generado",
+                                       "enviando",
+                                       "fallido_desconocido"):
+                blockers.append("journal_%s:%s"
+                                % (rec.get("status"), batch_id))
+        retained, unsafe_batches = [], []
+        for sender, batch in batches.items():
+            if not isinstance(batch, dict):
+                blockers.append("batch_malformed:%s" % sender)
+                continue
+            status = batch.get("status") or "pendiente"
+            if status == "pendiente" and sender in \
+                    _legacy_pending_projection({sender: batch}):
+                retained.append(sender)
+            elif status != "completado":
+                unsafe_batches.append(
+                    str(batch.get("batch_id") or sender))
+                blockers.append("batch_%s:%s" % (status, sender))
+            if batch.get("next"):
+                blockers.append("batch_next:%s" % sender)
+                unsafe_batches.append(
+                    str(batch.get("batch_id") or sender))
+            if batch.get("orphaned_batches"):
+                blockers.append("batch_orphaned:%s" % sender)
+                unsafe_batches.append(
+                    str(batch.get("batch_id") or sender))
+            if any(isinstance(i, dict) and i.get("status") in
+                   ("intent", "unknown")
+                   for i in (batch.get("send_intents") or [])):
+                blockers.append("batch_send_intent_open:%s" % sender)
+        unsafe_reminders = []
+        for key, task in reminders.items():
+            if not isinstance(task, dict):
+                blockers.append("reminder_malformed:%s" % key)
+                continue
+            if task.get("status") in ("enviando", "desconocido"):
+                unsafe_reminders.append(key)
+                blockers.append("reminder_%s:%s"
+                                % (task.get("status"), key))
+            if task.get("status") == "pendiente":
+                try:
+                    send_at = datetime.fromisoformat(
+                        str(task.get("send_at")).replace(
+                            "Z", "+00:00")).timestamp()
+                except (TypeError, ValueError):
+                    blockers.append(
+                        "reminder_send_at_unreadable:%s" % key)
+                else:
+                    if send_at <= now + reminder_window_seconds:
+                        blockers.append(
+                            "reminder_due_window:%s" % key)
+        if (data.get("batches_legacy") or {}) != \
+                _legacy_pending_projection(batches):
+            blockers.append("batches_projection_diverged")
+        if (data.get("reminders_legacy") or {}) != \
+                _legacy_reminders_projection(reminders):
+            blockers.append("reminders_projection_diverged")
+        if (data.get("conversations_legacy") or {}) != \
+                _legacy_states_projection(
+                    data.get("conversations_authoritative") or {}):
+            blockers.append("conversations_projection_diverged")
+        hashes = {name: _file_sha256(path)
+                  for name, (path, _kind) in specs.items()}
+        manifest_generation = None
+        try:
+            with open(_compat_manifest_path()) as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            manifest = None
+            blockers.append("manifest_missing_or_malformed")
+        if isinstance(manifest, dict):
+            manifest_generation = manifest.get("generation")
+            recorded = manifest.get("files") or {}
+            for name, digest in hashes.items():
+                if (recorded.get(name) or {}).get("sha256") != digest:
+                    blockers.append("manifest_hash_diverged:%s"
+                                    % name)
+        with _QUARANTINE_LOCK:
+            qpaths = {k: v for k, v in _QUARANTINED_PATHS.items()
+                      if not k.endswith(":file")}
+        for path, digest in qpaths.items():
+            if _file_sha256(path) == digest:
+                blockers.append("quarantine_active:%s"
+                                % os.path.basename(path))
+        drain_enabled, drain_source, drain_error = _drain_mode()
+        if drain_error:
+            blockers.append("drain_state_malformed")
+        return {
+            "ready": not blockers,
+            "blockers": sorted(set(blockers)),
+            "counts": {name: len(value)
+                       for name, value in data.items()
+                       if isinstance(value, dict)},
+            "statuses": statuses,
+            "retained_pendiente": sorted(retained),
+            "unsafe_batch_ids": sorted(set(unsafe_batches)),
+            "unsafe_reminder_keys": sorted(set(unsafe_reminders)),
+            "manifest_generation": manifest_generation,
+            "hashes": hashes,
+            "drain_enabled": drain_enabled,
+            "drain_source": drain_source,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    finally:
+        lock.__exit__(None, None, None)
+
+def _drain_gate_two_readings(interval_seconds=0, now=None):
+    """Two consecutive readings must coincide. The operator
+    procedure separates them by at least the batch wait; tests
+    may use interval 0 with state held still."""
+    first = _drain_gate_snapshot(now=now)
+    if interval_seconds:
+        time.sleep(interval_seconds)
+    second = _drain_gate_snapshot(now=now)
+    def fingerprint(snap):
+        return (snap.get("hashes"), snap.get("blockers"),
+                snap.get("counts"),
+                snap.get("retained_pendiente"),
+                snap.get("unsafe_batch_ids"),
+                snap.get("unsafe_reminder_keys"))
+    match = fingerprint(first) == fingerprint(second)
+    return {"ready": bool(match and first["ready"]
+                          and second["ready"]),
+            "readings_match": match,
+            "interval_seconds": interval_seconds,
+            "first": first, "second": second,
+            "blockers": sorted(set(first["blockers"]
+                                   + second["blockers"]
+                                   + ([] if match else
+                                      ["readings_diverged"])))}
+
 GRAPH_BASE = "https://graph.facebook.com/v21.0"
 BUSINESS_NUMBER = "34684733362"
 RESET_AFTER = timedelta(hours=24)
@@ -1229,19 +1874,66 @@ def _weekday_hours_reply(norm, state):
     return ([_no_temporal_slots_reply(state) + suffix], state)
 
 
-# Usual informative schedule (Agustin, 27 December 2026): ONLY
-# for a general days/hours question, never to decide opening or
-# offer slots. Availability/booking always checks Docfav and
-# offers only real free slots Docfav returns.
-GENERAL_HOURS_REPLY_ES = (
-    "El horario habitual de atención es martes de 10:30 a 20:00 "
-    "y miércoles, jueves y viernes de 15:30 a 20:00. Si me dices "
-    "qué día pensabas venir, te confirmo si ese día tiene agenda.")
-GENERAL_HOURS_REPLY_EN = (
-    "The usual opening hours are Tuesdays from 10:30 to 20:00 "
-    "and Wednesdays, Thursdays and Fridays from 15:30 to 20:00. "
-    "If you tell me which day you were thinking of coming, I'll "
-    "confirm whether he has agenda that day.")
+# General days/hours (Agustin, 1 Jan 2027): NO fixed schedule in
+# code, not even as an informative fallback. Docfav is the only
+# source of truth for the agenda: a general hours answer is built
+# from the agenda Docfav returns for concrete upcoming dates, and
+# when Docfav cannot be read reliably Alba says she cannot
+# confirm it instead of reciting a coded schedule.
+def _docfav_hours_reply(state):
+    """General hours answer derived ONLY from Docfav agenda for
+    the next 14 concrete dates (days with agenda + first/last
+    agenda slot Docfav returns that day). None when Docfav cannot
+    be read reliably: caller must not invent a schedule."""
+    en = _lang_en(state or {})
+    today = _madrid_now().date()
+    days = []
+    for offset in range(14):
+        day = today + timedelta(days=offset)
+        slots = _docfav_day_slots(day)
+        if slots is None:
+            return None
+        times = sorted({
+            x.get("time") or (
+                _parse_utc(x.get("from_utc")).astimezone(MADRID_TZ)
+                .strftime("%H:%M")
+                if _parse_utc(x.get("from_utc")) else None)
+            for x in slots if isinstance(x, dict)} - {None})
+        if times:
+            days.append((day, times[0], times[-1]))
+    if not days:
+        return ("Docfav shows no agenda in the next two weeks, so "
+                "I can't confirm opening hours. If you tell me "
+                "which day you were thinking of coming, I'll "
+                "check that date." if en else
+                "En Docfav no figura agenda en las próximas dos "
+                "semanas, así que no puedo confirmarte un "
+                "horario. Si me dices qué día pensabas venir, "
+                "te confirmo si ese día tiene agenda.")
+    if en:
+        detail = _join_en(["%s %s-%s" % (_format_day_en(d), a, b)
+                           for d, a, b in days[:7]])
+        return ("According to Docfav, the agenda in the coming "
+                "days is: %s. If you tell me which day you were "
+                "thinking of coming, I'll confirm the free slots "
+                "for that date." % detail)
+    detail = _join_es(["%s de %s a %s" % (_format_day_es(d), a, b)
+                       for d, a, b in days[:7]])
+    return ("Según Docfav, la agenda de los próximos días es: %s. "
+            "Si me dices qué día pensabas venir, te confirmo los "
+            "huecos libres de esa fecha." % detail)
+
+
+def _hours_unconfirmed_reply(state):
+    return ("I can't confirm the opening hours right now because "
+            "I can't check the agenda reliably. If you tell me "
+            "which day you were thinking of coming, I'll check "
+            "that date in Docfav."
+            if _lang_en(state or {}) else
+            "Ahora mismo no puedo confirmarte el horario porque "
+            "no puedo comprobar la agenda de forma fiable. Si me "
+            "dices qué día pensabas venir, te confirmo si ese "
+            "día tiene agenda en Docfav.")
 _GENERAL_HOURS_PATTERNS = (
     # ES: general days/hours the doctor/clinic attends, or what
     # time the patient can find the doctor. Information only.
@@ -1268,9 +1960,7 @@ def _agenda_days_info_reply(norm, state):
     """Informative "¿qué días hay agenda?" (Agustin, 27 Dec
     2026): consult Docfav and answer which upcoming days have
     agenda, WITHOUT starting a slot offer. Slots are offered
-    only with booking intention. Distinct from the general
-    usual-hours question, which keeps its approved informative
-    schedule. Returns (replies, state) or None."""
+    only with booking intention. Returns (replies, state) or None."""
     if not re.search(
             r"\b(que dias|dias)\b.*\b(hay|tiene|tienen|con)\b.*"
             r"\bagenda\b|\bwhat days\b.*\b(agenda|schedule)\b|"
@@ -1316,16 +2006,15 @@ def _agenda_days_info_reply(norm, state):
 
 
 def _general_hours_info_reply(norm, state):
-    """General days/hours question = information, not availability
-    (Agustin, 27 December 2026, approved concept): "¿qué días y a
-    qué hora atiende el médico?", "¿a qué hora lo encuentro?" and
-    EN equivalents get no slots; Alba answers only the usual
-    informative schedule Agustin approved and asks
-    which concrete day the patient was thinking of; only when the
-    patient then names a day (or explicitly asks for a slot) are
-    real Docfav slots offered. Explicit availability/booking and
-    a named weekday keep their existing Docfav-only routes.
-    Returns (replies, state) or None."""
+    """General days/hours question = information, not availability:
+    "¿qué días y a qué hora atiende el médico?", "¿a qué hora lo
+    encuentro?" and EN equivalents get no slot offer; Alba answers
+    only from the agenda Docfav returns for concrete upcoming
+    dates (never a fixed coded schedule) and asks which concrete
+    day the patient was thinking of; only when the patient then
+    names a day (or explicitly asks for a slot) are real Docfav
+    slots offered. If Docfav cannot be read, she says she cannot
+    confirm the hours. Returns (replies, state) or None."""
     state = dict(state or {})
     weekdays_es = ("lunes", "martes", "miercoles", "jueves",
                    "viernes", "sabado", "domingo")
@@ -1423,8 +2112,8 @@ def _general_hours_info_reply(norm, state):
     state.pop("booking_slots", None)
     if matched_en or _is_english(norm) or _lang_en(state):
         state["lang"] = "en"
-        return ([GENERAL_HOURS_REPLY_EN], state)
-    return ([GENERAL_HOURS_REPLY_ES], state)
+    reply = _docfav_hours_reply(state)
+    return ([reply or _hours_unconfirmed_reply(state)], state)
 
 
 def _find_service(norm):
@@ -2243,41 +2932,115 @@ def _fresh_state():
             "known_facts": {}, "form_context": None,
             "context_questions_asked": 0,
             "booking_orientation_asked": False,
+            "context": {"version": 1, "pending_intents": [], "pending_questions": [], "provided_info": {}, "decisions": [], "temporal": {"excluded_weekdays": [], "not_before": None, "not_after": None, "windows": []}, "last_alba_question": None, "booking_status": None, "change_status": None},
             "history": []}
 
 
 _save_lock = threading.Lock()
 def _save_states():
-    """Persist all conversation states atomically."""
+    """Persist conversations: authoritative conversations-v2.json
+    (full context) first, legacy conversations.json projection
+    (only fields 9863c7f understands) second, manifest last.
+    Read-merge-write under the cross-process lock against the
+    authoritative file; a stale process never overwrites a newer
+    state, invalid disk entries are preserved in authoritative
+    state, and a malformed authoritative or legacy file is
+    quarantined and never overwritten by this save."""
     with _save_lock:
         with _lock:
             snapshot = {
                 snd: {k: copy.deepcopy(v) for k, v in st.items()
                       if not k.startswith("_")}
                 for snd, st in _states.items()}
-        tmp = "%s.%d.tmp" % (STATE_FILE, threading.get_ident())
+        auth_path = _authoritative_path(STATE_FILE)
         try:
-            with open(tmp, "w") as f:
-                json.dump(snapshot, f, ensure_ascii=False)
-            os.replace(tmp, STATE_FILE)
-        except (OSError, TypeError, ValueError):
-            pass
+            with _FileLock():
+                status, disk, legacy, _diverged = _read_compat_pair(
+                    STATE_FILE, "states", _legacy_states_projection)
+                if status in ("malformed", "legacy_malformed"):
+                    _atomic_write_json(auth_path + ".recovery.json",
+                                       snapshot)
+                    return False
+                merged = {}
+                for path in (auth_path, STATE_FILE):
+                    try:
+                        with open(path) as f:
+                            raw_disk = json.load(f)
+                        if isinstance(raw_disk, dict):
+                            for k, v in raw_disk.items():
+                                if k not in disk and k not in merged:
+                                    merged[k] = v
+                    except (OSError, ValueError):
+                        pass
+                def rank(st):
+                    return (int(st.get("state_version") or 0),
+                            len(st.get("history") or []),
+                            str(st.get("last_activity") or ""))
+                for sender in set(disk) | set(snapshot):
+                    local, remote = snapshot.get(sender), disk.get(sender)
+                    if local is None:
+                        merged[sender] = remote
+                    elif remote is None or rank(local) >= rank(remote):
+                        merged[sender] = local
+                    else:
+                        merged[sender] = remote
+                        with _lock:
+                            adopted = _fresh_state()
+                            adopted.update(copy.deepcopy(remote))
+                            _states[sender] = adopted
+                return _write_authoritative_projection(
+                    auth_path, merged, STATE_FILE,
+                    _legacy_states_projection(merged))
+        except _BatchLockUnavailable:
+            return False
+
 
 
 def _load_states():
-    try:
-        with open(STATE_FILE) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+    """Load authoritative conversations; reconcile legacy writes
+    from a rollback period without letting the old code destroy
+    candidate context: newer/longer legacy history and legacy
+    fields are adopted, candidate-only context is preserved."""
+    status, data, legacy, diverged = _read_compat_pair(
+        STATE_FILE, "states", _legacy_states_projection)
+    if status in ("malformed", "legacy_malformed"):
         return
-    if isinstance(data, dict):
-        with _lock:
-            for sender, st in data.items():
-                if isinstance(st, dict):
-                    merged = _fresh_state()
-                    merged.update({k: v for k, v in st.items()
-                                   if not k.startswith("_")})
-                    _states[sender] = merged
+    if diverged and legacy != _legacy_states_projection(data):
+        for sender, old in legacy.items():
+            if not isinstance(old, dict):
+                continue
+            current = data.get(sender)
+            if current is None:
+                data[sender] = copy.deepcopy(old)
+                continue
+            old_hist = old.get("history") or []
+            cur_hist = current.get("history") or []
+            if len(old_hist) > len(cur_hist) or \
+                    str(old.get("last_activity") or "") > \
+                    str(current.get("last_activity") or ""):
+                merged = copy.deepcopy(current)
+                for key in _LEGACY_STATE_FIELDS:
+                    if key in old:
+                        merged[key] = copy.deepcopy(old[key])
+                merged["state_version"] = int(
+                    current.get("state_version") or 0) + 1
+                data[sender] = merged
+    with _lock:
+        for sender, st in data.items():
+            merged = _fresh_state()
+            merged.update({k: v for k, v in st.items()
+                           if not k.startswith("_")})
+            _states[sender] = merged
+    if diverged:
+        # Migration / rollback reconciliation: persist the
+        # authoritative truth and a fresh legacy projection.
+        try:
+            with _compat_lock():
+                _write_authoritative_projection(
+                    _authoritative_path(STATE_FILE), data,
+                    STATE_FILE, _legacy_states_projection(data))
+        except Exception:
+            pass
 
 
 def _state_expired(state):
@@ -2322,6 +3085,10 @@ def _set_state(sender, state):
     state = {k: v for k, v in state.items()
              if not k.startswith("_")}
     with _lock:
+        current = _states.get(sender) or {}
+        state["state_version"] = max(
+            int(state.get("state_version") or 0),
+            int(current.get("state_version") or 0)) + 1
         _states[sender] = copy.deepcopy(state)
     _save_states()
 
@@ -3286,7 +4053,7 @@ def _docfav_get_status(path):
         "User-Agent": "Muse-Docfav-Connector/1.0",
         "X-Api-Key": key})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=_capped_timeout(10)) as resp:
             return (resp.status,
                     json.loads(resp.read().decode("utf-8",
                                                    errors="replace")))
@@ -3307,10 +4074,15 @@ def _docfav_get(path):
 
 
 def _phone_key(value):
-    """Normalized phone for matching: last 9 digits, so +34..., 0034...
-    and the bare 9-digit number are the same patient."""
-    digits = re.sub(r"\D", "", value or "")
-    return digits[-9:] if len(digits) >= 9 else ""
+    """Canonical phone: full international digits. Only a bare
+    9-digit number is read as Spanish (34+9); +52... never
+    collides with +34... on the last 9 digits."""
+    digits = re.sub(r"\D", "", str(value or ""))
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) == 9:
+        digits = "34" + digits
+    return digits if len(digits) >= 9 else ""
 
 
 def _client_sort_key(client):
@@ -3366,25 +4138,44 @@ def _docfav_find_client(sender, fullname=None):
         data = _docfav_get(
             "/backofficeclinics/{clinic}/clients?limit=100&offset=%d"
             % offset)
-        if not data:
+        if not isinstance(data, dict):
             return None
-        return data.get("data") or {}
+        inner = data.get("data")
+        if not isinstance(inner, dict):
+            return None
+        clients = inner.get("clients")
+        meta = inner.get("meta")
+        if not isinstance(clients, list) or not all(
+                isinstance(c, dict) and c.get("id")
+                for c in clients):
+            return None
+        if not isinstance(meta, dict) or not isinstance(
+                meta.get("total"), int) or meta["total"] < 0:
+            return None
+        return inner
 
     first = fetch(0)
     if first is None:
         return "LOOKUP_FAILED"
     pages = [first]
-    total = ((first.get("meta") or {}).get("total")
-             or len(first.get("clients") or []))
+    total = first["meta"]["total"]
     offsets = list(range(100, max(total, 1), 100))
     failed = False
     if offsets:
         with ThreadPoolExecutor(max_workers=8) as pool:
             for page in pool.map(fetch, offsets):
-                if page is None:
+                if page is None or page["meta"]["total"] != total:
                     failed = True
                 else:
                     pages.append(page)
+    collected = [c for page in pages
+                 for c in (page.get("clients") or [])]
+    # Absence/identity is proved only by a complete, consistent
+    # listing: every page present, count matching meta.total,
+    # no duplicate ids. Anything else is unknown, never "none".
+    if failed or len(collected) != total or len(
+            {c["id"] for c in collected}) != len(collected):
+        return "LOOKUP_FAILED"
     phone_matches, name_matches = [], []
     for page in pages:
         for client in page.get("clients") or []:
@@ -3404,6 +4195,12 @@ def _docfav_find_client(sender, fullname=None):
             for c in name_matches):
         return "IDENTITY_MISMATCH"
     if phone_matches:
+        identities = {(_phone_key(c.get("phone")),
+                       _client_fullname(c),
+                       c.get("client_number"))
+                      for c in phone_matches}
+        if len(identities) > 1:
+            return "AMBIGUOUS_CLIENT"
         return sorted(phone_matches, key=_client_sort_key)[0]
     if len(name_matches) == 1:
         return name_matches[0]
@@ -3423,11 +4220,13 @@ def _docfav_get_client(client_id):
         return None
     if not (200 <= status < 300) or not data:
         return "LOOKUP_FAILED"
-    client = data.get("data") or {}
+    client = data.get("data") if isinstance(data, dict) else None
     if isinstance(client, dict) and isinstance(client.get("client"),
                                                dict):
         client = client["client"]
-    return client or None
+    if not isinstance(client, dict) or not client.get("id"):
+        return "LOOKUP_FAILED"
+    return client
 
 
 def _docfav_appointments_range(chunks):
@@ -3624,18 +4423,18 @@ def _ensure_docfav_checked(sender, state):
         budget = float(_env("DOCFAV_LOOKUP_SECONDS") or 8)
     except ValueError:
         budget = 8.0
-    result = {}
-
-    def run():
-        try:
-            result["info"] = _docfav_patient_lookup(sender)
-        except Exception:
-            result["info"] = None
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(timeout=max(0.0, budget))
-    info = result.get("info")
+    # Synchronous with a capped deadline: no orphan lookup thread
+    # stacking up behind a slow Docfav.
+    _prev_deadline = getattr(_THREAD_CTX, "deadline", None)
+    _cap = time.time() + max(0.0, budget)
+    _THREAD_CTX.deadline = min(_prev_deadline, _cap) \
+        if _prev_deadline else _cap
+    try:
+        info = _docfav_patient_lookup(sender)
+    except Exception:
+        info = None
+    finally:
+        _THREAD_CTX.deadline = _prev_deadline
     if info is None:
         # Could not be checked (Docfav unreachable, or the budget ran
         # out): answer as a new patient now, and retry the check on a
@@ -3718,31 +4517,21 @@ def _parse_utc(iso):
         return None
 
 
-def _docfav_post(path, payload):
-    """One Docfav API write (create client / appointment). Returns
-    the parsed JSON, or None on any failure. Never raises."""
+def _docfav_write_outcome(method, path, payload=None):
+    """(outcome, data): ok / rejected (4xx, confirmed not
+    applied) / unknown (timeout, network, 5xx, malformed:
+    may have been applied). Fencing/deadline guard is checked
+    before the write leaves this process."""
+    guard = getattr(_THREAD_CTX, "batch_guard", None)
+    if guard is not None:
+        sender, batch = guard
+        if batch.get("owner") and not _batch_guard_ok(sender, batch):
+            return "rejected", None
+    if _deadline_exceeded():
+        return "rejected", None
     key = _env("DOCFAV_API_KEY")
     if not key:
-        return None
-    url = DOCFAV_BASE + path.replace("{clinic}", DOCFAV_CLINIC_ID)
-    body = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=body, method="POST", headers={
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Muse-Docfav-Connector/1.0",
-        "X-Api-Key": key})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        return None
-
-
-def _docfav_write(method, path, payload=None):
-    """One Docfav API write (PUT/DELETE). Parsed JSON or None."""
-    key = _env("DOCFAV_API_KEY")
-    if not key:
-        return None
+        return "rejected", None
     url = DOCFAV_BASE + path.replace("{clinic}", DOCFAV_CLINIC_ID)
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=body, method=method, headers={
@@ -3750,12 +4539,43 @@ def _docfav_write(method, path, payload=None):
         "Content-Type": "application/json",
         "User-Agent": "Muse-Docfav-Connector/1.0",
         "X-Api-Key": key})
+    _THREAD_CTX.effects = getattr(_THREAD_CTX, "effects", 0) + 1
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(
+                req, timeout=_capped_timeout(10)) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {"data": {}}
+            if not raw.strip():
+                return "unknown", None
+            return "ok", json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = ""
+        if exc.code >= 500:
+            return "unknown", None
+        try:
+            return "rejected", json.loads(detail) if detail else None
+        except ValueError:
+            return "rejected", None
     except Exception:
-        return None
+        return "unknown", None
+
+def _docfav_post(path, payload):
+    """Parsed JSON on success, None on confirmed rejection,
+    "UNKNOWN" when Docfav may have applied it (timeout/5xx/
+    malformed). Callers must not blindly repeat an UNKNOWN."""
+    outcome, data = _docfav_write_outcome("POST", path, payload)
+    if outcome == "ok":
+        return data
+    return "UNKNOWN" if outcome == "unknown" else None
+
+
+def _docfav_write(method, path, payload=None):
+    outcome, data = _docfav_write_outcome(method, path, payload)
+    if outcome == "ok":
+        return data if isinstance(data, dict) else {"data": {}}
+    return "UNKNOWN" if outcome == "unknown" else None
 
 
 def _docfav_appointments_on(day):
@@ -3778,7 +4598,10 @@ def _docfav_appointments_on(day):
     appts = inner.get("appointments")
     if not isinstance(appts, list):
         return None
-    if any(not isinstance(a, dict) for a in appts):
+    if any(not isinstance(a, dict) or not a.get("id")
+           or not a.get("client_id") or not a.get("status")
+           or _parse_utc(a.get("booked_from") or "") is None
+           for a in appts):
         return None
     return appts
 
@@ -3791,7 +4614,7 @@ def _docfav_find_appointment(client_id, start_utc):
     instead of silently picking one."""
     start = _parse_utc(start_utc)
     if start is None:
-        return None
+        return "LOOKUP_FAILED"
     appts = _docfav_appointments_on(start.astimezone(MADRID_TZ).date())
     if appts is None:
         return "LOOKUP_FAILED"
@@ -3940,7 +4763,7 @@ def _docfav_cancel_appointment(appointment_id):
         "/backofficeclinics/{clinic}/appointments/%s/behaviour"
         % appointment_id,
         {"behaviour": "cancelled"})
-    return data is not None
+    return isinstance(data, dict)
 
 
 def _docfav_day_slots(day):
@@ -5119,7 +5942,8 @@ def _slot_matches_temporal(slot, state):
 
 def _filter_temporal_slots(offered, state):
     return [s for s in (offered or [])
-            if _slot_matches_temporal(s, state)]
+            if _slot_matches_temporal(s, state)
+            and _ctx_slot_allowed(s, state)]
 
 
 def _clear_temporal(state):
@@ -5286,12 +6110,13 @@ def _docfav_create_client(firstname, lastname, phone):
         return existing["id"]
     if existing == "IDENTITY_MISMATCH":
         return "IDENTITY_MISMATCH"
-    if existing in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
+    if existing in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT") or \
+            existing is not None:
         return None
     body = {"firstname": firstname, "lastname": lastname,
             "phone": phone, "country_code": "ES"}
     data = _docfav_post("/backofficeclinics/{clinic}/clients", body)
-    if not data:
+    if not data or data == "UNKNOWN":
         # The POST may have created it and timed out: search before
         # declaring failure, so no retry ever creates a duplicate.
         existing = _docfav_find_client(phone, fullname)
@@ -5320,22 +6145,37 @@ def _docfav_create_client(firstname, lastname, phone):
 
 def _docfav_create_appointment_retry(client_id, service_id,
                                      start_iso, end_iso):
-    """Create the appointment, retrying ONLY the appointment with
-    the SAME client id (never a new client) when Docfav answers
-    client_not_found for a just-created client. Returns the
-    appointment id, an existing appointment dict, or None."""
+    """Create once; before any repeat, prove by re-reading that
+    no cita exists for this client/start. Unknown lookup or
+    duplicates stop immediately (returned for verification /
+    derivation) instead of creating another cita."""
     for attempt in range(3):
         appt_id = _docfav_create_appointment(client_id, service_id,
                                              start_iso, end_iso)
-        if appt_id:
+        if appt_id and appt_id != "UNKNOWN":
             return appt_id
         existing = _docfav_find_appointment(client_id, start_iso)
-        if isinstance(existing, dict):
+        if isinstance(existing, (dict, list)):
             return existing
+        if existing == "LOOKUP_FAILED" or appt_id == "UNKNOWN":
+            # Unknown creation: grace re-read once, then stop.
+            # No second POST in this generation, even if absence
+            # looks proved (eventual visibility).
+            if appt_id == "UNKNOWN":
+                time.sleep(min(2.0, max(0.0,
+                    (_deadline_remaining() or 2.0))))
+                existing = _docfav_find_appointment(
+                    client_id, start_iso)
+                if isinstance(existing, (dict, list)):
+                    return existing
+            return "LOOKUP_FAILED"
+        # Absence proved on a complete re-read: a repeat cannot
+        # duplicate a cita that demonstrably does not exist.
         if attempt < 2:
-            _docfav_get_client(client_id)  # re-read only, no creation
+            _docfav_get_client(client_id)
             time.sleep(2)
     return None
+
 
 
 def _docfav_create_appointment(client_id, service_id, start_utc,
@@ -5351,6 +6191,8 @@ def _docfav_create_appointment(client_id, service_id, start_utc,
             "send_reminder": True, "behaviour": "confirmed"}
     data = _docfav_post("/backofficeclinics/{clinic}/appointments",
                         body)
+    if data == "UNKNOWN":
+        return "UNKNOWN"
     if not data:
         return None
     created = data.get("data") or {}
@@ -5412,6 +6254,14 @@ def _book_appointment(state, sender):
                  confirmed, the reply passes it to the team.
     Never claims a booking that did not happen."""
     state = dict(state)
+    # Specific single-use book token, bound to this sender and
+    # this exact slot, consumed atomically here. A choice token,
+    # a name, or an old/foreign token never books.
+    _slot_target = {"date": state.get("booking_date"),
+                    "time": state.get("booking_time")}
+    if not _ctx_authorized(state, "book", sender=sender,
+                           target=_slot_target, consume=True):
+        return ("failed", _team_booking_reply(state), state)
     service_id, service_name, duration = _booking_service_for(state)
     day_iso = state.get("booking_date")
     time_str = state.get("booking_time")
@@ -5446,14 +6296,23 @@ def _book_appointment(state, sender):
         identity = _docfav_find_client(sender, booking_fullname)
         if identity == "IDENTITY_MISMATCH":
             return _identity_mismatch_reply(state, sender)
+        if identity in ("LOOKUP_FAILED", "AMBIGUOUS_CLIENT"):
+            # Concordance unknown/ambiguous: block and derive,
+            # never reserve or confirm on unproved identity.
+            return _identity_mismatch_reply(state, sender)
+        known_id = (state.get("booking_client_id")
+                    or state.get("client_id"))
+        if known_id and isinstance(identity, dict) and \
+                identity.get("id") != known_id:
+            return _identity_mismatch_reply(state, sender)
+        if known_id and identity is None:
+            return _identity_mismatch_reply(state, sender)
     elif state.get("booking_client_id") or state.get("client_id"):
-        # Known client: the sender phone must be that client's
-        # registered phone, not another patient's.
         by_phone = _docfav_find_client(sender)
         known_id = (state.get("booking_client_id")
                     or state.get("client_id"))
-        if (isinstance(by_phone, dict) and by_phone.get("id")
-                and by_phone["id"] != known_id):
+        if not (isinstance(by_phone, dict)
+                and by_phone.get("id") == known_id):
             return _identity_mismatch_reply(state, sender)
     # Final availability check right before creating: the slot may
     # have been taken between the offer and the confirmation.
@@ -5576,9 +6435,14 @@ def _book_appointment(state, sender):
     # another client. If it persists, derive to Agustin.
     created_appt = _docfav_create_appointment_retry(
         client_id, service_id, start_iso, end_iso)
-    appt_id = created_appt if isinstance(created_appt, str) else None
+    appt_id = created_appt if isinstance(created_appt, str) \
+        and created_appt != "LOOKUP_FAILED" else None
     if isinstance(created_appt, (dict, list)):
         existing = created_appt
+    if created_appt == "LOOKUP_FAILED":
+        return _verify_failed_booking(
+            state, sender, day_iso, time_str,
+            "create_outcome_unknown")
     if not appt_id and not isinstance(existing, (dict, list)):
         if sender:
             _queue_unknown(
@@ -5943,13 +6807,77 @@ def _event_question_text(event):
 
 
 
+
+def _pending_status_rank(status):
+    return {"pending": 0, "approved_send_failed": 1,
+            "enviando": 2, "approved_send_unknown": 3,
+            "sent": 4}.get(status, 0)
+
+
+def _reload_pending_approvals_locked():
+    """Merge disk pending-approvals into memory (caller holds
+    _lock). Disk records from another process are adopted; a
+    more advanced status wins, so a stale process cannot
+    resurrect a sent/enviando approval as pending."""
+    try:
+        with open(PENDING_FILE) as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    by_id = {r.get("id"): r for r in _pending_approvals}
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("id") is None:
+            continue
+        cur = by_id.get(rec.get("id"))
+        if cur is None:
+            _pending_approvals.append(rec)
+            by_id[rec.get("id")] = rec
+        elif _pending_status_rank(rec.get("status")) > \
+                _pending_status_rank(cur.get("status")):
+            cur.update(rec)
+
+
+def _persist_pending_approvals_locked():
+    """Atomic read-merge rewrite of pending-approvals.jsonl
+    (caller holds _lock). Returns True only when durable."""
+    _reload_pending_approvals_locked()
+    tmp = "%s.%d.%s.tmp" % (PENDING_FILE, os.getpid(),
+                            secrets.token_hex(6))
+    try:
+        with open(tmp, "w") as f:
+            for r in _pending_approvals:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, PENDING_FILE)
+        dir_fd = os.open(os.path.dirname(PENDING_FILE) or ".",
+                         os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
 def _queue_unknown(sender, text):
+    _THREAD_CTX.effects = getattr(_THREAD_CTX, "effects", 0) + 1
     event = _structured_event(sender, text)
     if event.get("event_type") == "confirmo_cita":
         _mark_reminder_confirmed(sender)
     question = _event_question_text(event)
     now = _now()
-    for rec in _pending_approvals:
+    with _lock:
+        _reload_pending_approvals_locked()
+    for rec in list(_pending_approvals):
         if rec.get("patient") != sender:
             continue
         if rec.get("status") == "pending" and \
@@ -5969,6 +6897,14 @@ def _queue_unknown(sender, text):
             except (ValueError, TypeError):
                 pass
     with _lock:
+        _reload_pending_approvals_locked()
+        # Re-check dedupe under the lock: concurrent derivations
+        # of the same event create exactly one record.
+        for existing in _pending_approvals:
+            if existing.get("patient") == sender and \
+                    existing.get("status") == "pending" and \
+                    existing.get("question") in (text, question):
+                return existing
         nid = max([r.get("id", 0) for r in _pending_approvals],
                   default=0) + 1
         rec = {"id": nid, "patient": sender, "question": question,
@@ -5976,11 +6912,12 @@ def _queue_unknown(sender, text):
                "draft": "", "approved_reply": ""}
         rec.update(event)
         _pending_approvals.append(rec)
-    try:
-        with open(PENDING_FILE, "a") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+        try:
+            with open(PENDING_FILE, "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush(); os.fsync(f.fileno())
+        except OSError:
+            pass
     return rec
 
 
@@ -5995,33 +6932,51 @@ def _approve_pending(rec_id, reply_text):
     """
     rec = None
     with _lock:
+        _reload_pending_approvals_locked()
         for r in _pending_approvals:
             if r.get("id") == rec_id:
                 rec = r
                 break
-    if rec is None or rec.get("status") == "sent":
+    if rec is None or rec.get("status") in (
+            "sent", "enviando", "approved_send_unknown"):
         return rec
-    cleaned = _validate_replies([reply_text], rec["question"],
-                                 {"greeted": True, "history": ["x"]})
+    if _drain_enabled():
+        return dict(rec, drain_blocked=True)
+    _ast = _contextual_interpret(rec["question"], _get_state(rec["patient"]), rec["patient"])
+    cleaned = _validate_replies([reply_text], rec["question"], _ast)
     if not cleaned:
         return rec
     reply_text = cleaned[0]
-    with _send_lock:
-        ok, result = _send_whatsapp(rec["patient"], reply_text)
+    attempt_id = secrets.token_hex(8)
+    with _lock:
+        _reload_pending_approvals_locked()
+        if rec.get("status") in ("sent", "enviando",
+                                 "approved_send_unknown"):
+            return rec
+        rec["status"] = "enviando"
+        rec["attempt_id"] = attempt_id
+        rec["approved_reply"] = reply_text
+        rec["send_intent_at"] = _now_iso()
+        if not _persist_pending_approvals_locked():
+            rec["status"] = "pending"
+            rec.pop("attempt_id", None)
+            return rec
+    with _patient_lock(rec["patient"]):
+        ok, result, outcome = _send_whatsapp_classified(
+            rec["patient"], reply_text)
     if ok and not rec["question"].startswith(
             ("REVISAR", "NUEVA CITA", "URGENTE")):
         _save_learned_answer(rec["question"], reply_text)
     with _lock:
-        rec["approved_reply"] = reply_text
-        rec["status"] = "sent" if ok else "approved_send_failed"
-        rec["send_result"] = result
-        snapshot = list(_pending_approvals)
-    try:
-        with open(PENDING_FILE, "w") as f:
-            for r in snapshot:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+        if rec.get("attempt_id") == attempt_id and \
+                rec.get("status") == "enviando":
+            rec["status"] = ("sent" if outcome == "aceptado"
+                             else "approved_send_unknown"
+                             if outcome == "desconocido"
+                             else "approved_send_failed")
+            rec["send_result"] = result
+            rec["send_outcome"] = outcome
+            _persist_pending_approvals_locked()
     try:
         with open(LOG_FILE, "a") as f:
             f.write(json.dumps(
@@ -7139,10 +8094,18 @@ def _collect_period_slots(start, end, duration, part, exclude=None,
     if end < start or end < today:
         return []
     start = max(start, today)
+    # Bounded scan: a slow/huge period never retains shared
+    # resources indefinitely. Beyond the cap the answer is
+    # incomplete (None = unknown), never "no slot in period".
+    capped = end > start + timedelta(days=45)
+    if capped:
+        end = start + timedelta(days=45)
     exclude = {(s.get("date"), s.get("time")) for s in (exclude or [])}
     per_day = []
     day = start
     while day <= end and len(per_day) < 6:
+        if _deadline_exceeded():
+            return None
         if weekdays and day.weekday() not in weekdays:
             day += timedelta(days=1)
             continue
@@ -7183,6 +8146,8 @@ def _collect_period_slots(start, end, duration, part, exclude=None,
             if slot not in offered:
                 offered.append(slot)
     offered.sort(key=lambda s: (s["date"], s["time"]))
+    if capped and not offered:
+        return None
     return offered
 
 
@@ -7301,12 +8266,43 @@ def _stored_period(state):
 
 
 def _after_slot_chosen(state, slot, sender):
-    """The patient picked a slot: ask the full name when it is not
-    known, otherwise book straight away."""
+    """The patient picked a slot. Selecting a slot is NOT booking
+    authorization by itself (Agustin, 1 Jan 2027): the book token
+    is issued only when a valid explicit booking intention
+    already exists (book-intent token, pending booking intent, or
+    an open booking flow), bound to this exact slot. Without it,
+    Alba asks one explicit reserve confirmation instead of
+    booking. With it, no artificial re-confirmation is added."""
     state = dict(state)
     state["booking_date"] = slot["date"]
     state["booking_time"] = slot["time"]
     state["booking_slots"] = []
+    _slot_target = {"date": slot["date"], "time": slot["time"]}
+    _choice_ok = _ctx_authorized(state, "choice", sender=sender,
+                                 target=_slot_target, consume=True)
+    _choice_mismatch = bool(
+        (state.get("_ctx_auth") or {}).get("choice")
+        and not _choice_ok)
+    _pending_booking = any(
+        i.get("kind") == "booking" and i.get("status") == "pending"
+        for i in ((state.get("context") or {}).get("pending_intents")
+                  or []) if isinstance(i, dict))
+    _authorized = (
+        not _choice_mismatch and (
+            _ctx_authorized(state, "book_intent", sender=sender)
+            or _pending_booking
+            or state.get("topic") == "reserva"))
+    if not _authorized:
+        state["stage"] = "confirm_booking"
+        if _lang_en(state):
+            return ("Shall I book that for %s?"
+                    % _format_slot_en(slot), state)
+        return ("¿Te lo reservo para %s?"
+                % _format_slot_es(slot), state)
+    _ctx_authorized(state, "book_intent", sender=sender, consume=True)
+    _ctx_issue_auth(state, "book", sender,
+                    state.get("_ctx_done_text") or "booking",
+                    target=_slot_target)
     # Known Docfav patient (checked when the conversation starts):
     # never ask their data again, book straight away. Only a new
     # patient is asked nombre y apellidos (Agustin, 12 Dec 2026).
@@ -7325,7 +8321,23 @@ def _after_slot_chosen(state, slot, sender):
 
 
 def _finish_booking(state, sender):
-    """Create the appointment in Docfav and confirm it."""
+    """Create the appointment in Docfav and confirm it. Without a
+    valid book token for this slot (e.g. name given without ever
+    authorizing the booking, or token expired after a restart),
+    ask one explicit reserve confirmation; never book and never
+    derive just for missing authorization."""
+    _slot_target = {"date": state.get("booking_date"),
+                    "time": state.get("booking_time")}
+    if not _ctx_authorized(state, "book", sender=sender,
+                           target=_slot_target):
+        state = dict(state, stage="confirm_booking")
+        slot = {"date": state.get("booking_date"),
+                "time": state.get("booking_time")}
+        if _lang_en(state):
+            return ("Shall I book that for %s?"
+                    % _format_slot_en(slot), state)
+        return ("¿Te lo reservo para %s?"
+                % _format_slot_es(slot), state)
     status, text, state = _book_appointment(state, sender)
     if status == "booked":
         state["stage"] = "done"
@@ -7571,6 +8583,13 @@ def _semantic_sentence_analysis(norm, text, state, kind, offered):
                 "when is", "how long")):
         result.update(intent="question", confidence=0.9)
         return result
+    if question_clauses and not result["secondary_question"] \
+            and not _contains_any(norm, (
+                "quiero", "elijo", "me quedo", "reservame",
+                "me reservas", "apuntame", "book me", "i choose",
+                "i ll take")):
+        result.update(intent="question", confidence=0.9)
+        return result
     # Explicit choice verb + weekday referent ("me quedo con
     # el del jueves", "el que me dijiste del jueves me
     # encaja"): resolve against the offered list.
@@ -7704,41 +8723,58 @@ def _semantic_model_classify(state, text, kind, offered):
             "secondary_question": secondary, "source": "model"}
 
 
+def _transcript_hash(state, text):
+    history = [[e.get("role"), e.get("text")]
+               for e in ((state or {}).get("history") or [])
+               if isinstance(e, dict)]
+    raw = json.dumps(history + [["current", text]],
+                     ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
 def _semantic_gate(state, text, kind="slots", offered=None):
     """The gate every closing detector must pass.
 
-    Returns the agreed reading. A choice/order/name survives
-    only when the sentence analysis and (when configured) the
-    model agree it is unequivocal; any counterproposal /
-    question / reject / doubt reading from either side, a
-    referent mismatch, low confidence, or model failure on a
-    non-trivial sentence fails closed to a non-booking intent.
-    A trivially unequivocal bare referent ("la primera",
-    "11:00", "ese") still closes on the sentence reading alone
-    if the model is down, so an outage does not freeze every
-    booking; anything with negation, conditional, question or
-    new determinants never does."""
+    Consensus (Agustin, 1 Jan 2027): when Claude is enabled, a
+    choice/order survives only when the deterministic sentence
+    analysis AND the model agree it is unequivocal, including
+    the referent. Model failure, invalid/ambiguous/hallucinated
+    output, disagreement, or a model-only paraphrase the
+    deterministic reading cannot confirm all fail closed to a
+    non-booking intent: no sensitive operation is authorized by
+    one reading alone. Only when Claude is not configured at
+    all (local/test mode) does the deterministic reading decide
+    alone, and then only its unequivocal readings may act."""
     state = state or {}
     norm = _norm(text)
     offered = [s for s in (offered if offered is not None
                            else state.get("booking_slots") or [])
                if isinstance(s, dict)]
-    cache_key = (kind, norm, tuple(
+    cache_key = (state.get("_ctx_sender"), kind,
+                 _transcript_hash(state, text), tuple(
         (s.get("date"), s.get("time")) for s in offered),
-        len(state.get("history") or []),
-        state.get("stage"))
-    if cache_key in _SEMANTIC_CACHE:
+        state.get("stage"),
+        hashlib.sha256(json.dumps(
+            state.get("known_facts") or {}, sort_keys=True,
+            default=str).encode()).hexdigest(),
+        state.get("pending_slot_time"),
+        _claude_model() if _claude_enabled() else None)
+    if state.get("_ctx_sender") and cache_key in _SEMANTIC_CACHE:
         return dict(_SEMANTIC_CACHE[cache_key])
     sentence = _semantic_sentence_analysis(
         norm, text, state, kind, offered)
     model = _semantic_model_classify(state, text, kind, offered)
     if model is None:
-        # No model (not configured, down, invalid JSON):
-        # sentence reading alone, but only its unequivocal
-        # readings may act; the rest clarifies/re-offers.
         result = dict(sentence)
-        if result["intent"] in ("choice", "cancel_order",
-                                "move_order", "name") and \
+        if _claude_enabled():
+            # Claude enabled but failed / timed out / invalid:
+            # fail closed, even for a bare referent. One reading
+            # alone never authorizes a sensitive decision.
+            if result["intent"] in ("choice", "cancel_order",
+                                    "move_order"):
+                result["intent"] = "ambiguous"
+                result["slot_index"] = None
+        elif result["intent"] in ("choice", "cancel_order",
+                                  "move_order", "name") and \
                 result["confidence"] < 0.9:
             result["intent"] = "ambiguous"
         result["model"] = "unavailable"
@@ -7762,14 +8798,14 @@ def _semantic_gate(state, text, kind="slots", offered=None):
             result["slot_index"] = None
         elif sentence["intent"] == "ambiguous" and \
                 model["intent"] in ("choice", "cancel_order",
-                                    "move_order", "name") and \
-                model["confidence"] >= 0.9:
-            # Paraphrase only the model resolved; the sentence
-            # reader found nothing contrary. Referent already
-            # validated inside the offered list.
-            result.update(intent=model["intent"],
-                          slot_index=model.get("slot_index"),
-                          confidence=model["confidence"])
+                                    "move_order", "name"):
+            # Model-only reading: no consensus, no authorization.
+            # A paraphrase the deterministic analysis cannot
+            # confirm clarifies/re-offers instead of operating.
+            result["intent"] = "ambiguous"
+            result["slot_index"] = None
+            result["confidence"] = min(
+                model["confidence"], sentence["confidence"])
         elif model["intent"] != sentence["intent"]:
             result["intent"] = "ambiguous"
             result["slot_index"] = None
@@ -7780,10 +8816,11 @@ def _semantic_gate(state, text, kind="slots", offered=None):
             result["intent"] = "ambiguous"
             result["slot_index"] = None
         else:
-            # Agreement: referent must agree too when both name
-            # one; a model-only referent (paraphrase the
-            # sentence reader could not resolve) is accepted
-            # only inside the offered list (validated above).
+            # Agreement on intent: referent must agree too when
+            # both name one; a model referent is accepted only
+            # inside the offered list (validated above) and only
+            # because the deterministic reading already agreed
+            # this is an unequivocal choice/order.
             s_idx = sentence.get("slot_index")
             m_idx = model.get("slot_index")
             if s_idx is not None and m_idx is not None and \
@@ -7799,9 +8836,11 @@ def _semantic_gate(state, text, kind="slots", offered=None):
                 model["secondary_question"]
         if model.get("part") and not result.get("part"):
             result["part"] = model["part"]
-    if len(_SEMANTIC_CACHE) > 200:
-        _SEMANTIC_CACHE.clear()
-    _SEMANTIC_CACHE[cache_key] = dict(result)
+    if state.get("_ctx_sender") and \
+            result.get("model") != "unavailable":
+        if len(_SEMANTIC_CACHE) > 200:
+            _SEMANTIC_CACHE.pop(next(iter(_SEMANTIC_CACHE)))
+        _SEMANTIC_CACHE[cache_key] = dict(result)
     return result
 
 
@@ -8153,6 +9192,8 @@ def _slots_reply(norm, state, text, sender):
     answered first, then the pending choice is resumed once - the
     same question is never repeated verbatim."""
     state = dict(state)
+    if sender:
+        state["_ctx_sender"] = sender
     offered = state.get("booking_slots") or []
     service_id, service_name, duration = _booking_service_for(state)
     # Semantic gate (Agustin, 31 Dec 2026): read the whole
@@ -9151,6 +10192,32 @@ def _reserva_reply(norm, state, text, sender=None):
     _pc = _postpone_or_comparing_reply(norm, state)
     if _pc:
         return _pc
+    if stage == "confirm_booking":
+        # Explicit reserve confirmation (or its absence). Only a
+        # valid book-intent token issued by the contextual
+        # interpretation of THIS answer advances to booking.
+        if _ctx_authorized(state, "book_intent", sender=sender):
+            _ctx_authorized(state, "book_intent", sender=sender,
+                            consume=True)
+            _ctx_issue_auth(
+                state, "book", sender, text,
+                target={"date": state.get("booking_date"),
+                        "time": state.get("booking_time")})
+            state = _ensure_docfav_checked(sender, state)
+            if state.get("client_id") or state.get("booking_fullname"):
+                return _finish_booking(state, sender)
+            state["stage"] = "name"
+            slot = {"date": state.get("booking_date"),
+                    "time": state.get("booking_time")}
+            if _lang_en(state):
+                return ("Perfect, I'll book that for %s. Could you "
+                        "tell me your full name, first name and "
+                        "surname, so I can put the appointment in "
+                        "your name?" % _format_slot_en(slot), state)
+            return ("Perfecto, te lo apunto para %s. ¿Me dices tu "
+                    "nombre y apellidos para dejar la cita a tu "
+                    "nombre?" % _format_slot_es(slot), state)
+        return (None, state)
     # Choice already given closes BEFORE the temporal re-reading
     # below can turn it into a new restriction/search (Valeria,
     # 29 Dec 2026: "Martes 5 de Enero a las 11:00am es perfecto"
@@ -11256,6 +12323,14 @@ def _change_fail(state, sender, text, reason):
 
 def _execute_cancel(state, sender, text, appt):
     """Cancel the cita in Docfav, verify, notify Agustin."""
+    _st = dict(state)
+    _st["change_appointment"] = appt
+    state = _contextual_interpret(text, _st, sender)
+    if not _ctx_authorized(
+            state, "cancel", sender=sender,
+            target={"appointment_id": appt.get("id")}):
+        return _change_fail(state, sender, text,
+                            "cancelacion sin intencion inequivoca contextual")
     old_day = date.fromisoformat(appt["date"])
     if not _docfav_cancel_appointment(appt["id"]):
         # May have cancelled and timed out: verify before failing.
@@ -11267,6 +12342,9 @@ def _execute_cancel(state, sender, text, appt):
     if status not in ("cancelled", "gone"):
         return _change_fail(state, sender, text,
                             "cancelación sin verificar en Docfav")
+    _ctx_authorized(state, "cancel", sender=sender,
+                    target={"appointment_id": appt.get("id")},
+                    consume=True)
     _cancel_reminders_for(appt["id"])
     if sender:
         _queue_unknown(
@@ -11293,6 +12371,27 @@ def _execute_cancel(state, sender, text, appt):
 def _execute_move(state, sender, text, appt, day, time_str):
     """Move: create new (idempotent) + verify, cancel old + verify,
     notify Agustin. Occupied -> real alternatives, old cita kept."""
+    _st = dict(state)
+    _st["change_appointment"] = appt
+    state = _contextual_interpret(text, _st, sender)
+    # Specific move authorization: a move-intent token bound to
+    # THIS cita plus a choice token for the NEW slot. A generic
+    # choice alone never moves; a move order naming the new
+    # day/time in the same message carries both readings.
+    _new_target = {"date": day.isoformat(), "time": time_str}
+    _has_move = _ctx_authorized(
+        state, "move_intent", sender=sender,
+        target={"appointment_id": appt.get("id")})
+    _has_choice = _ctx_authorized(state, "choice", sender=sender,
+                                  target=_new_target)
+    # No text fallback: a move order naming the exact new
+    # day/time gets its slot-bound choice token in
+    # _contextual_interpret. Without that specific token for
+    # this new slot, the move does not execute.
+    if not (_has_move and _has_choice):
+        return _change_fail(state, sender, text,
+                            "movimiento sin autorizacion especifica "
+                            "contextual (intent+eleccion)")
     duration = int(appt.get("duration") or 30)
     client_id = appt.get("client_id") or state.get("client_id")
     service_id = appt.get("service_id")
@@ -11315,9 +12414,11 @@ def _execute_move(state, sender, text, appt, day, time_str):
                       % _format_fecha_larga(day.isoformat(), time_str)],
                      dict(state, stage="done", change_appointment=None))
     existing = _docfav_find_appointment(client_id, start_iso)
-    if existing == "LOOKUP_FAILED":
+    if existing == "LOOKUP_FAILED" or isinstance(existing, list):
         return _change_fail(state, sender, text,
                             "Docfav no responde al mover la cita")
+    pre_existing = bool(existing)
+    created_new_id = None
     if not existing:
         free = _docfav_is_start_free(day, time_str, duration)
         if free is None:
@@ -11346,12 +12447,51 @@ def _execute_move(state, sender, text, appt, day, time_str):
                 "estaba por ahora."], state)
         new_id = _docfav_create_appointment(client_id, service_id,
                                             start_iso, end_iso)
-        if not new_id:
+        if new_id and new_id != "UNKNOWN":
+            created_new_id = new_id
+        if not new_id or new_id == "UNKNOWN":
             existing = _docfav_find_appointment(client_id, start_iso)
-            if not existing or existing == "LOOKUP_FAILED":
+            if isinstance(existing, dict):
+                created_new_id = existing.get("id")
+            elif not existing or existing == "LOOKUP_FAILED" or \
+                    isinstance(existing, list):
                 return _change_fail(
                     state, sender, text,
-                    "no se pudo crear la nueva cita al moverla")
+                    "posible nueva cita creada sin verificar al "
+                    "moverla; anterior intacta, no recrear "
+                    "old_id=%s" % appt.get("id"))
+    def _rollback_new(reason):
+        """Cancel only a cita this move created, verified, when
+        the original is proved still confirmed. Unknown original:
+        preserve both and record pending_move for reconciliation."""
+        old_day = date.fromisoformat(appt["date"])
+        old_status = _docfav_appointment_status(appt["id"], old_day)
+        if old_status != "confirmed":
+            state["pending_move"] = {
+                "old_id": appt.get("id"), "new_id": created_new_id,
+                "reason": reason, "old_status": old_status}
+            return _change_fail(
+                state, sender, text,
+                "%s; estado anterior desconocido, se preservan "
+                "ambas old_id=%s new_id=%s"
+                % (reason, appt.get("id"), created_new_id))
+        if created_new_id and not pre_existing:
+            _docfav_cancel_appointment(created_new_id)
+            new_status = _docfav_appointment_status(
+                created_new_id, day)
+            if new_status not in ("cancelled", "gone"):
+                state["pending_move"] = {
+                    "old_id": appt.get("id"),
+                    "new_id": created_new_id, "reason": reason}
+                return _change_fail(
+                    state, sender, text,
+                    "%s; rollback sin verificar old_id=%s "
+                    "new_id=%s" % (reason, appt.get("id"),
+                                   created_new_id))
+        return _change_fail(
+            state, sender, text,
+            "%s; anterior verificada intacta old_id=%s new_id=%s"
+            % (reason, appt.get("id"), created_new_id))
     # Complete verification of the NEW cita before cancelling
     # the old one or communicating the change as confirmed.
     expected = _expected_appointment(
@@ -11364,23 +12504,22 @@ def _execute_move(state, sender, text, appt, day, time_str):
             "calendar_id"))
     result = _verify_with_retries(expected)
     if not result.get("ok"):
-        return _change_fail(
-            state, sender, text,
-            "nueva cita sin verificar al moverla; motivo=%s; "
-            "la anterior no se cancelo" % result.get("reason"))
+        return _rollback_new(
+            "nueva cita sin verificar al moverla; motivo=%s"
+            % result.get("reason"))
     verified_appt = result["appointment"]
     old_day = date.fromisoformat(appt["date"])
-    if not _docfav_cancel_appointment(appt["id"]):
-        status = _docfav_appointment_status(appt["id"], old_day)
-        if status not in ("cancelled", "gone"):
-            return _change_fail(
-                state, sender, text,
-                "nueva cita creada pero la anterior no se canceló")
+    _docfav_cancel_appointment(appt["id"])
     status = _docfav_appointment_status(appt["id"], old_day)
     if status not in ("cancelled", "gone"):
-        return _change_fail(
-            state, sender, text,
-            "nueva cita creada pero la anterior sigue activa")
+        return _rollback_new(
+            "nueva cita creada pero la anterior no se canceló "
+            "(estado=%s)" % status)
+    _ctx_authorized(state, "choice", sender=sender,
+                    target=_new_target, consume=True)
+    _ctx_authorized(state, "move_intent", sender=sender,
+                    target={"appointment_id": appt.get("id")},
+                    consume=True)
     _cancel_reminders_for(appt["id"])
     _register_reminder_appointment(
         dict(verified_appt,
@@ -11633,6 +12772,22 @@ def _change_cancel_reply(norm, state, text, sender):
                  takeover_until=_takeover_until_iso()))
     if wants_cancel:
         return _execute_cancel(state, sender, text, appt)
+    if wants_move and not state.get("_ctx_block_destructive"):
+        # The order was read before Docfav resolved which cita
+        # it belongs to, so no target-bound token could be
+        # issued then. Now that the cita is concrete and the
+        # semantic gate above agreed it is a move order (with
+        # model consensus when Claude is enabled), issue the
+        # move-intent token bound to THIS cita. It survives
+        # the part/slot answers; a later blocker revokes it.
+        _target = {"appointment_id": appt.get("id")}
+        _cons = (state.get("_ctx_consensus") or {}).get("move")
+        if appt.get("id") and (not _claude_enabled() or _cons) \
+                and not _ctx_authorized(
+                    state, "move_intent", sender=sender,
+                    target=_target):
+            _ctx_issue_auth(state, "move_intent", sender, text,
+                            target=_target)
     if _is_english(norm):
         state = dict(state, lang="en")
     state = _update_temporal_constraints(norm, text, state)
@@ -11942,10 +13097,11 @@ def _reminder_reply_action(norm):
     if len(lines) == 1:
         words = norm.split()
         lines = lines + [" ".join(words[:i]) for i in range(1, min(4, len(words)))]
+    _extra = _contains_any(norm,(" pero "," but ","llegare","llegaré","tarde","?","¿","precio","cuanto","donde"))
     for line in lines:
         t = line.strip(" .!")
         t = re.sub(r"\s+(gracias|por favor|perdon)$", "", t)
-        if t in ("confirmo", "confirmado", "confirmada", "si confirmo"):
+        if t in ("confirmo", "confirmado", "confirmada", "si confirmo") and not _extra:
             return "CONFIRMO"
         if t in ("movercita", "mover cita", "quiero mover la cita",
                  "mover la cita", "cambiar cita", "cambiar la cita",
@@ -11961,7 +13117,7 @@ def _reminder_reply_action(norm):
     # message whose point is "confirmo" registers silently;
     # "te confirmo mañana/luego" is postponement, not Confirmo.
     _words = norm.split()
-    if "confirmo" in _words and len(_words) <= 5 and \
+    if "confirmo" in _words and len(_words) <= 5 and not _extra and \
             not _contains_any(norm, (
                 "mover", "cancelar", "te confirmo manana",
                 "te confirmo luego", "confirmo manana",
@@ -12000,7 +13156,7 @@ def generate_replies(text, state=None, sender=None):
           tratamiento preguntas?" again; only a truly fresh,
           unclassifiable message gets that question.
     """
-    state = dict(state or _fresh_state())
+    state = _contextual_interpret(text, dict(state or _fresh_state()), sender)
     _remember_patient_name(sender, state)
     norm = _norm(text)
     if _is_male(norm):
@@ -12008,7 +13164,7 @@ def generate_replies(text, state=None, sender=None):
     elif _is_female(norm):
         state["gender"] = "female"
 
-    reminder_action = _reminder_reply_action(norm)
+    reminder_action = None if state.get("_ctx_block_destructive") else _reminder_reply_action(norm)
     if reminder_action == "CONFIRMO":
         if sender:
             _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
@@ -12763,8 +13919,8 @@ def _claude_system_prompt(state, text):
         "se consulta en Docfav y solo se ofrecen los huecos que "
         "Docfav devuelva libres para el tratamiento, la duración "
         "y el profesional correspondientes. Nunca digas que la "
-        "clínica abre o no abre un día, ni un horario habitual "
-        "distinto del informativo aprobado abajo, sin que Docfav "
+        "clínica abre o no abre un día, ni ningún horario, "
+        "sin que Docfav "
         "lo haya devuelto para esa fecha "
         "concreta; si Docfav no devuelve disponibilidad, hay un "
         "error de consulta o la respuesta es ambigua, no "
@@ -12772,15 +13928,15 @@ def _claude_system_prompt(state, text):
         "puedes verificar la agenda en ese momento. Si Agustin "
         "abre un sábado, cierra un miércoles o cambia cualquier "
         "horario en Docfav, te adaptas automáticamente al "
-        "consultarlo, sin reglas fijas. Pregunta general de "
+        "consultarlo, sin reglas fijas. NO existe ningún horario "
+        "fijo ni habitual en tu conocimiento: nunca recites días "
+        "u horas de atención de memoria. Pregunta general de "
         "días/hora en que atiende el médico o a qué hora se lo "
         "encuentra, sin pedir disponibilidad ni cita, es "
-        "información: no ofrezcas huecos; responde solo el "
-        "horario habitual informativo aprobado: martes de 10:30 "
-        "a 20:00 y miércoles, jueves y viernes de 15:30 a 20:00, "
-        "y pide el día concreto para confirmar si ese día tiene "
-        "agenda. Ese horario habitual NUNCA decide apertura ni "
-        "oferta: disponibilidad, cita y huecos se chequean "
+        "información: no ofrezcas huecos; el sistema responde "
+        "desde la agenda que Docfav devuelve para fechas "
+        "concretas y pide el día concreto para confirmar si ese "
+        "día tiene agenda. Disponibilidad, cita y huecos se chequean "
         "siempre en Docfav y solo se ofrecen huecos reales que "
         "Docfav devuelva; recién si nombra un día o pide turno "
         "ofrece huecos reales de Docfav. Mañana/tarde es solo la "
@@ -13236,9 +14392,20 @@ def _claude_call(system_prompt, user_text):
     req.add_header("x-api-key", _env("ANTHROPIC_API_KEY"))
     req.add_header("anthropic-version", "2023-06-01")
     try:
-        with urllib.request.urlopen(req,
-                                    timeout=CLAUDE_TIMEOUT_SECONDS) as resp:
-            data = json.loads(resp.read().decode())
+        try:
+            with urllib.request.urlopen(req,
+                                        timeout=_capped_timeout(CLAUDE_TIMEOUT_SECONDS)) as resp:
+                data = json.loads(resp.read().decode())
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            if _deadline_exceeded():
+                raise
+            # One retry of the model call only; never re-run the
+            # whole engine (which may already have effects).
+            with urllib.request.urlopen(req,
+                                        timeout=_capped_timeout(CLAUDE_TIMEOUT_SECONDS)) as resp:
+                data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         try:
             detail = e.read().decode(errors="replace")
@@ -13268,7 +14435,7 @@ def generate_replies_claude(text, state=None, sender=None):
     machine are answered by the script engine before Claude is
     called. Raises RuntimeError when the Claude call fails, so the
     caller falls back to generate_replies."""
-    state = dict(state or _fresh_state())
+    state = _contextual_interpret(text, dict(state or _fresh_state()), sender)
     _remember_patient_name(sender, state)
     norm = _norm(text)
     if _is_male(norm):
@@ -13284,7 +14451,7 @@ def generate_replies_claude(text, state=None, sender=None):
         state["stage"] = "asked"
     _remember_known_facts(state, text)
 
-    reminder_action = _reminder_reply_action(norm)
+    reminder_action = None if state.get("_ctx_block_destructive") else _reminder_reply_action(norm)
     if reminder_action == "CONFIRMO":
         if sender:
             _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
@@ -14024,42 +15191,23 @@ def _validate_replies(texts, text, state, sender=None):
                 _derivation_said_flag = True
             if ongoing and ("soy alba" in pn or "soy rumba" in pn):
                 continue
-            # DOCFAV ONLY (27 Dec 2026): a generic fixed-schedule
-            # claim from the model is blocked - opening days/hours
-            # exist only as slots Docfav returns for a concrete
-            # date. Concrete-date replies ("ese sábado no queda
-            # hueco") do not match these generic patterns. Sole
-            # exception: Agustin's exact usual informative
-            # schedule (Tue 10:30-20:00, Wed/Thu/Fri 15:30-20:00),
-            # and only when no other fixed claim rides along.
-            _approved_hours = (
-                ("martes de 10 30 a 20 00" in pn
-                 and "miercoles jueves y viernes de 15 30 a 20 00"
-                 in pn)
-                or ("tuesdays from 10 30 to 20 00" in pn
-                    and "wednesdays thursdays and fridays from "
-                    "15 30 to 20 00" in pn))
-            _other_fixed = re.search(
-                    r"\bno\s+(?:atendemos|abrimos)\s+"
-                    r"(?:los|las|el|la)\b"
-                    r"|\b(?:abrimos|atendemos|cerramos)\s+"
-                    r"(?:de|a las|los|las)\b"
-                    r"|\bopen\s+(?:monday|tuesday|wednesday|"
-                    r"thursday|friday|saturday|sunday)\b"
-                    r"|\bclosed\s+on\s+(?:mondays|tuesdays|"
-                    r"wednesdays|thursdays|fridays|saturdays|"
-                    r"sundays)\b", pn)
-            if (_approved_hours and not _other_fixed):
-                pass
-            elif re.search(
+            # DOCFAV ONLY: ANY generic fixed-schedule claim from
+            # the model is blocked, with no approved-schedule
+            # exception (Agustin, 1 Jan 2027: no fixed hours in
+            # code or prompt). Opening days/hours exist only as
+            # agenda Docfav returns for concrete dates, answered
+            # by deterministic code. Concrete-date replies ("ese
+            # sábado no queda hueco") do not match these patterns.
+            if re.search(
                     r"\b(?:clinica|consulta)\s+(?:abre|cierra|"
                     r"atiende|no abre|no atiende)\b"
-                    r"|\bno\s+(?:atendemos|abrimos|atendemos)\s+"
+                    r"|\bno\s+(?:atendemos|abrimos)\s+"
                     r"(?:los|las|el|la)\b"
                     r"|\b(?:abrimos|atendemos|cerramos)\s+"
                     r"(?:de|a las|los|las)\b"
                     r"|\bhorario\s+(?:habitual|de atencion)\b"
                     r"|\bopening hours are\b"
+                    r"|\busual (?:opening )?hours\b"
                     r"|\bopen\s+(?:monday|tuesday|wednesday|"
                     r"thursday|friday|saturday|sunday)\b"
                     r"|\bclosed\s+on\s+(?:mondays|tuesdays|"
@@ -14363,9 +15511,733 @@ def _split_long_message(text):
     return chunks or [text]
 
 
+# --- Universal contextual architecture (Agustin, 1 Jan 2027) ---
+# One interpretation before every route. Legacy routes are executors
+# subordinated to this decision; sensitive operations additionally
+# require a contextual authorization token (memory only).
+_CTX_CACHE = {}
+
+def _ctx_state(state):
+    if not isinstance(state, dict): state={}
+    ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
+    ctx=dict(ctx); ctx["version"]=1
+    for k, v in (("pending_intents", []), ("pending_questions", []),
+                 ("provided_info", {}), ("decisions", []),
+                 ("temporal", {"excluded_weekdays": [], "not_before": None,
+                               "not_after": None, "windows": []}),
+                 ("last_alba_question", None), ("booking_status", None),
+                 ("change_status", None)):
+        if not isinstance(ctx.get(k), type(v)): ctx[k]=copy.deepcopy(v)
+    t=ctx["temporal"]
+    if not isinstance(t.get("excluded_weekdays"),list): t["excluded_weekdays"]=[]
+    if not isinstance(t.get("windows"),list): t["windows"]=[]
+    t["windows"]=[w for w in t["windows"] if isinstance(w,dict) and w.get("start") and w.get("end")]
+    ctx["pending_intents"]=[i for i in ctx["pending_intents"] if isinstance(i,dict) and i.get("kind")]
+    state["context"] = ctx
+    return ctx
+
+def _ctx_add_intent(ctx, kind, detail=""):
+    for it in ctx["pending_intents"]:
+        if it.get("kind") == kind and it.get("status") == "pending":
+            if detail and detail not in (it.get("detail") or ""):
+                it["detail"] = ((it.get("detail") or "") + "; " + detail).strip("; ")
+            return it
+    it = {"kind": kind, "detail": detail, "status": "pending"}
+    ctx["pending_intents"].append(it)
+    return it
+
+def _ctx_resolve(ctx, kind):
+    for it in ctx["pending_intents"]:
+        if it.get("kind") == kind and it.get("status") == "pending":
+            it["status"] = "attended"
+
+def _ctx_last_question(state):
+    for item in reversed(state.get("history") or []):
+        if isinstance(item, dict) and item.get("role") == "bot":
+            t = item.get("text") or ""
+            if "?" in t:
+                return t
+        elif isinstance(item, str) and "?" in item:
+            return item
+    return None
+
+def _ctx_question_kind(q, state):
+    n = _norm(q or "")
+    if _contains_any(n, ("mananas o tardes", "mananas o por las tardes", "manana o por la tarde", "manana o tarde",
+                         "mornings or afternoons", "morning or afternoon")):
+        return "daypart"
+    if _contains_any(n, ("nombre y apellido", "full name", "tu nombre")):
+        return "name"
+    if state.get("stage") in ("slots", "change_slots") or _contains_any(
+            n, ("que dia te viene", "cual te viene", "which day", "which one")):
+        return "slots"
+    if _contains_any(n, ("revision", "review")):
+        return "motive"
+    if q:
+        return "yes_no"
+    return None
+
+def _ctx_temporal_exclusions(norm, ctx):
+    """Positive/negative windows accumulate; explicit release only."""
+    t = ctx["temporal"]
+    today = _madrid_now().date()
+    for i,w in enumerate(_WEEKDAYS_ES):
+        if re.search(r"\b(el|los)\s+%s\s+(si|sí)\b"%w,norm) or re.search(r"\b%s\s+(si|sí)\b"%w,norm):
+            if i in t["excluded_weekdays"]: t["excluded_weekdays"].remove(i)
+    for i,w in enumerate(_WEEKDAYS_EN_LOWER):
+        if re.search(r"\b%ss?\s+(is ok|is fine|works)\b"%w,norm):
+            if i in t["excluded_weekdays"]: t["excluded_weekdays"].remove(i)
+    if _contains_any(norm,("sin restriccion","sin restricciones","cualquier dia","any day","no restriction")):
+        t["excluded_weekdays"]=[]; t["windows"]=[]; t["not_before"]=None; t["not_after"]=None
+    # excluded weekdays: "no viernes", "los viernes no", "not fridays"
+    for i, w in enumerate(_WEEKDAYS_ES):
+        if re.search(r"\b(no|nunca|excepto|menos)\s+(los\s+|el\s+)?%s\b" % w, norm) or \
+           re.search(r"\b%s\s+no\b" % w, norm):
+            if i not in t["excluded_weekdays"]:
+                t["excluded_weekdays"].append(i)
+    for i, w in enumerate(_WEEKDAYS_EN_LOWER):
+        if re.search(r"\b(not|no|never|except)\s+(on\s+)?%ss?\b" % w, norm):
+            if i not in t["excluded_weekdays"]:
+                t["excluded_weekdays"].append(i)
+    m = re.search(r"\bno antes del\s+(\d{1,2})(?:\s+de\s+([a-z]+))?", norm) or \
+        re.search(r"\bnot before (?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?(?:\s+([a-z]+))?", norm) or \
+        re.search(r"\ba partir del\s+(\d{1,2})(?:\s+de\s+([a-z]+))?", norm)
+    if m:
+        mon = None
+        if m.group(2) in _MONTHS_ES: mon = _MONTHS_ES.index(m.group(2)) + 1
+        elif m.group(2) in _MONTHS_EN_LOWER: mon = _MONTHS_EN_LOWER.index(m.group(2)) + 1
+        d = _annual_anchor(mon or today.month, int(m.group(1)), today) if mon else None
+        if d is None:
+            try: d = date(today.year, today.month, int(m.group(1)))
+            except ValueError: d = None
+            if d and d < today:
+                d = _annual_anchor((today.month % 12) + 1, int(m.group(1)), today)
+        if d: t["not_before"] = d.isoformat()
+    # windows: segunda quincena / última semana / late <month> / entre X y Y de mes
+    for mon_name, mon in [(w, i+1) for i, w in enumerate(_MONTHS_ES)] + \
+                         [(w, i+1) for i, w in enumerate(_MONTHS_EN_LOWER)]:
+        if mon_name not in norm.split():
+            continue
+        first = _annual_anchor(mon, 1, today)
+        if not first: continue
+        end = _month_end(first)
+        win = None
+        if _contains_any(norm, ("segunda quincena", "second half")):
+            win = (date(first.year, mon, 16), end)
+        elif _contains_any(norm, ("primera quincena", "first half")):
+            win = (first, date(first.year, mon, 15))
+        elif _contains_any(norm, ("ultima semana", "last week", "finales de", "late " + mon_name)):
+            win = (end - timedelta(days=6), end)
+        elif _contains_any(norm, ("principios de", "early " + mon_name, "primera semana")):
+            win = (first, first + timedelta(days=6))
+        if win:
+            wdict = {"start": win[0].isoformat(), "end": win[1].isoformat()}
+            if wdict not in t["windows"]:
+                t["windows"].append(wdict)
+    m = re.search(r"\bentre el\s+(\d{1,2})\s+y el\s+(\d{1,2})(?:\s+de\s+([a-z]+))?", norm) or \
+        re.search(r"\bbetween (?:the\s+)?(\d{1,2})(?:st|nd|rd|th)? and (?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?(?:\s+([a-z]+))?", norm)
+    if m:
+        mon = today.month
+        if m.group(3) in _MONTHS_ES: mon = _MONTHS_ES.index(m.group(3)) + 1
+        elif m.group(3) in _MONTHS_EN_LOWER: mon = _MONTHS_EN_LOWER.index(m.group(3)) + 1
+        a = _annual_anchor(mon, int(m.group(1)), today)
+        b = _annual_anchor(mon, int(m.group(2)), today)
+        if a and b:
+            wdict = {"start": min(a, b).isoformat(), "end": max(a, b).isoformat()}
+            if wdict not in t["windows"]:
+                t["windows"].append(wdict)
+    return t
+
+def _ctx_slot_allowed(slot, state):
+    ctx = (state or {}).get("context") or {}
+    t = ctx.get("temporal") or {}
+    try: day = date.fromisoformat(slot["date"])
+    except (KeyError, TypeError, ValueError): return False
+    if day.weekday() in (t.get("excluded_weekdays") or []):
+        return False
+    if t.get("not_before") and day.isoformat() < t["not_before"]:
+        return False
+    if t.get("not_after") and day.isoformat() > t["not_after"]:
+        return False
+    wins = t.get("windows") or []
+    if wins and not all(w["start"] <= day.isoformat() <= w["end"] for w in wins):
+        return False
+    return True
+
+_CTX_BLOCKERS = ("no canceles", "no la canceles", "no cancelarla", "no quiero cancelar",
+    "no quiero cancelarla", "todavia no", "aun no", "lo pienso", "lo voy a pensar",
+    "me lo pienso", "tengo que pensarlo", "si puedo", "si no mejoro", "si cancelo",
+    "que pasa si", "what if", "dont cancel", "do not cancel", "not yet",
+    "i will think", "let me think", "if i cancel", "maybe", "quizas", "quiza",
+    "no estoy segura", "no estoy seguro", "not sure", "no quiero moverla", "no quiero mover", "if i can", "if it were",
+    "no quiero esa cita","no quiero ese hueco","mejor otro","mejor otra","otro dia","otra hora","a primera hora",
+    "primera hora","medio dia","mediodia","si fuese","si fuera","ningun hueco","no me viene","no me encaja",
+    "no puedo ese dia","ese no","esa no","not that one","another day","another time","first thing","midday")
+_CTX_CANCEL = ("quiero cancelar", "cancela mi cita", "cancelar mi cita", "cancelar la cita",
+    "cancelar cita", "anula mi cita", "anular la cita", "no podre asistir",
+    "no puedo asistir", "no podre ir", "no puedo ir",
+    "cancel my appointment", "please cancel", "i need to cancel")
+_CTX_MOVE = ("quiero mover", "mover mi cita", "mover la cita", "cambiar mi cita",
+    "cambiar la cita", "cambiar cita", "reprogramar", "reschedule",
+    "move my appointment", "change my appointment", "quiero cambiarla",
+    "quiero moverla")
+
+def _ctx_model_interpret(state, text, ctx):
+    if not _claude_enabled():
+        return None
+    key = (state.get("_ctx_sender"), _transcript_hash(state, text),
+           ctx.get("last_alba_question"),
+           json.dumps(ctx.get("pending_intents"), sort_keys=True, default=str),
+           json.dumps(ctx.get("temporal"), sort_keys=True, default=str),
+           state.get("stage"),
+           (state.get("change_appointment") or {}).get("id")
+           if isinstance(state.get("change_appointment"), dict) else None,
+           _claude_model())
+    if state.get("_ctx_sender") and key in _CTX_CACHE:
+        return copy.deepcopy(_CTX_CACHE[key])
+    system = ("Clasificador contextual de Alba. Lee conversación entera, última pregunta, "
+      "intenciones pendientes y restricciones. Interpreta la oración completa, nunca una "
+      "palabra suelta; negación/condicional/duda cambian el sentido. Lista TODAS las "
+      "intenciones simultáneas. Responde SOLO JSON: {\"intents\":[{\"kind\":\"price|info|"
+      "booking|availability|hours|location|duration|cancel|move|postpone|do_not_cancel|"
+      "choice|counterproposal|question|greeting|closing|name|other\",\"detail\":\"\"}],"
+      "\"destructive_unequivocal\":false,\"ambiguous\":false,\"confidence\":0.0}")
+    user = ("ÚLTIMA PREGUNTA ALBA: %s\nPENDIENTES: %s\nRESTRICCIONES: %s\n"
+            "CONVERSACIÓN ENTERA:\n%s" % (ctx.get("last_alba_question"),
+            json.dumps(ctx.get("pending_intents"), ensure_ascii=False, default=str),
+            json.dumps(ctx.get("temporal"), ensure_ascii=False, default=str),
+            _conversation_transcript(state, text)))
+    try:
+        raw = _claude_call(system, user)
+        m = re.search(r"\{.*\}", raw or "", re.S)
+        data = json.loads(m.group(0)) if m else None
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("intents"), list):
+        return None
+    if state.get("_ctx_sender"):
+        if len(_CTX_CACHE) > 200:
+            _CTX_CACHE.pop(next(iter(_CTX_CACHE)))
+        _CTX_CACHE[key] = copy.deepcopy(data)
+    return data
+
+# --- Specific single-use contextual authorizations (1 Jan 2027) ---
+# No boolean auth flags. Every sensitive authorization is a nonce
+# in this in-memory registry, bound to sender/conversation, the
+# originating message fingerprint, the concrete operation and its
+# target (slot date+time or appointment id), with expiry. The
+# state dict only carries the nonce; consumption pops the registry
+# record atomically under the lock, so a token cannot be reused,
+# cannot survive a restart (registry is memory-only: after a
+# restart Alba re-confirms instead of operating), and is revoked
+# when the patient changes intention (blocker/postpone/reject).
+# Choice/cancel tokens live 180s (current message only). A book or
+# move *intent* token lives 30 min so the patient can answer the
+# name / pick the new slot without an artificial re-confirmation,
+# but it is still bound to sender+target and consumed once.
+_CTX_AUTH_REGISTRY = {}
+_CTX_AUTH_LOCK = threading.Lock()
+_CTX_AUTH_TTL = {"choice": 180, "cancel": 180, "book": 1800,
+                 "book_intent": 1800, "move": 1800,
+                 "move_intent": 1800}
+_CTX_NONCE_STATE_KEY = {"book": "booking_auth_nonce",
+                        "book_intent": "booking_auth_nonce",
+                        "move": "move_auth_nonce",
+                        "move_intent": "move_auth_nonce"}
+
+
+def _ctx_msg_fingerprint(sender, text, state):
+    hist = (state or {}).get("history") or []
+    last = ""
+    if hist and isinstance(hist[-1], dict):
+        last = str(hist[-1].get("text") or "")
+    raw = "%s|%s|%d|%s" % (sender, text, len(hist), last)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# Actions that operate on a concrete object: a token for them is
+# only ever issued bound to that exact target. book_intent is the
+# sole pre-slot intention token (it authorizes nothing by itself;
+# it is converted, once, into a slot-bound book token).
+_CTX_TARGET_REQUIRED = ("choice", "cancel", "book", "move",
+                        "move_intent")
+
+
+def _ctx_target_complete(action, target):
+    if not isinstance(target, dict):
+        return False
+    if action in ("cancel", "move_intent"):
+        return bool(target.get("appointment_id"))
+    if action in ("choice", "book"):
+        return bool(target.get("date") and target.get("time"))
+    if action == "move":
+        return bool(target.get("appointment_id")
+                    and target.get("date") and target.get("time"))
+    return True
+
+
+def _ctx_issue_auth(state, action, sender, text, target=None):
+    """Issue a specific single-use token, or None when the action
+    requires a concrete target and none (or an incomplete one)
+    was given: a targetless token must never exist, so it can
+    never authorize an operation on some later object."""
+    if action in _CTX_TARGET_REQUIRED and not \
+            _ctx_target_complete(action, target):
+        return None
+    if not sender:
+        return None
+    nonce = secrets.token_hex(16)
+    record = {"action": action, "sender": str(sender) if sender else None,
+              "msg_fp": _ctx_msg_fingerprint(sender, text, state),
+              "target": target, "issued_at": time.time(),
+              "expires_at": time.time() + _CTX_AUTH_TTL.get(action, 180)}
+    with _CTX_AUTH_LOCK:
+        # one live token per action+sender: issuing replaces old
+        for old_nonce, old in list(_CTX_AUTH_REGISTRY.items()):
+            if old["action"] == action and old["sender"] == record["sender"]:
+                del _CTX_AUTH_REGISTRY[old_nonce]
+        _CTX_AUTH_REGISTRY[nonce] = record
+    state.setdefault("_ctx_auth", {})[action] = nonce
+    key = _CTX_NONCE_STATE_KEY.get(action)
+    if key:
+        state[key] = nonce
+        # Routes may reload the stored state mid-flow; keep the
+        # nonce reference there too so the token is not lost
+        # between turns of the same conversation.
+        if sender:
+            with _lock:
+                stored = _states.get(sender)
+                if isinstance(stored, dict):
+                    stored[key] = nonce
+    return nonce
+
+
+def _ctx_revoke_auth(state, actions=None):
+    auth = (state or {}).get("_ctx_auth") or {}
+    nonces = []
+    for action, nonce in list(auth.items()):
+        if actions is None or action in actions:
+            nonces.append(nonce)
+            auth.pop(action, None)
+    for key in ("booking_auth_nonce", "move_auth_nonce"):
+        if actions is None or key.split("_")[0] in actions:
+            if (state or {}).get(key):
+                nonces.append(state[key])
+            if state is not None:
+                state.pop(key, None)
+    sender = (state or {}).get("_ctx_sender")
+    with _CTX_AUTH_LOCK:
+        for nonce in nonces:
+            _CTX_AUTH_REGISTRY.pop(nonce, None)
+        if sender:
+            for nonce, rec in list(_CTX_AUTH_REGISTRY.items()):
+                if rec["sender"] == str(sender) and (
+                        actions is None or rec["action"] in actions
+                        or rec["action"].split("_")[0] in actions):
+                    _CTX_AUTH_REGISTRY.pop(nonce, None)
+
+
+def _ctx_auth_nonce(state, action):
+    auth = (state or {}).get("_ctx_auth") or {}
+    if auth.get(action):
+        return auth[action]
+    key = _CTX_NONCE_STATE_KEY.get(action)
+    nonce = (state or {}).get(key) if key else None
+    if nonce:
+        return nonce
+    # Intent/book tokens survive route state reloads: fall back
+    # to the live registry token for this sender+action. Choice
+    # and cancel never fall back (current message only).
+    sender = (state or {}).get("_ctx_sender")
+    if sender and action in ("book", "book_intent", "move_intent"):
+        with _CTX_AUTH_LOCK:
+            for nonce, rec in _CTX_AUTH_REGISTRY.items():
+                if rec["action"] == action and \
+                        rec["sender"] == str(sender) and \
+                        time.time() <= rec["expires_at"]:
+                    return nonce
+    return None
+
+
+def _ctx_authorized(state, action, sender=None, target=None,
+                    consume=False):
+    """Validate (and optionally atomically consume) the specific
+    single-use token for `action`. Missing/wrong sender,
+    missing/wrong target (including a token issued with
+    target=None checked against a concrete operation),
+    expired, already consumed, or (for current-message actions
+    choice/cancel) a token issued for a different message: False.
+    Book/move intent tokens may be consumed on a later turn of the
+    same conversation (name / new-slot answer) while unexpired
+    and unrevoked, bound to the same sender and target."""
+    state = state or {}
+    nonce = _ctx_auth_nonce(state, action)
+    if not nonce:
+        return False
+    with _CTX_AUTH_LOCK:
+        record = _CTX_AUTH_REGISTRY.get(nonce)
+        if not record or record["action"] != action:
+            return False
+        want_sender = sender if sender is not None else state.get("_ctx_sender")
+        # Bound to the patient/conversation: both sides must be
+        # present and identical. A token with no sender, or a
+        # check with no sender, never authorizes anything.
+        if not record.get("sender") or not want_sender \
+                or str(want_sender) != record["sender"]:
+            return False
+        if time.time() > record["expires_at"]:
+            _CTX_AUTH_REGISTRY.pop(nonce, None)
+            return False
+        # Bound to the concrete object, exactly, with no implicit
+        # exception: when the operation provides a target, the
+        # token must contain that same target (a record target
+        # of None fails, it does not skip the check). Actions
+        # that operate on an object also fail when the caller
+        # provides no target at all.
+        if action in _CTX_TARGET_REQUIRED:
+            if not _ctx_target_complete(action, target):
+                return False
+            if record.get("target") != target:
+                return False
+        elif target is not None and record.get("target") != target:
+            return False
+        if action in ("choice", "cancel") and state.get("_ctx_msg_fp") \
+                and record["msg_fp"] != state["_ctx_msg_fp"]:
+            return False
+        if consume:
+            _CTX_AUTH_REGISTRY.pop(nonce, None)
+            (state.get("_ctx_auth") or {}).pop(action, None)
+            key = _CTX_NONCE_STATE_KEY.get(action)
+            if key and state.get(key) == nonce:
+                state.pop(key, None)
+        return True
+
+
+def _contextual_interpret(text, state, sender=None):
+    """Universal first step. Idempotent per message+history."""
+    state = dict(state or _fresh_state())
+    _ctx_appt=(state.get("change_appointment")
+               or state.get("next_appointment") or {})
+    _ctx_key=(sender,text,len(state.get("history") or []),
+              state.get("stage"),
+              _ctx_appt.get("id") if isinstance(_ctx_appt,dict)
+              else None)
+    if state.get("_ctx_done_key")==_ctx_key and state.get("_ctx_auth") is not None:
+        return state
+    state["_ctx_sender"] = sender
+    state["_ctx_msg_fp"] = _ctx_msg_fingerprint(sender, text, state)
+    # Tokens from a previous message never carry into this one,
+    # except book/move *intent* nonces referenced from state,
+    # which are revalidated (sender/target/expiry/revocation)
+    # before any operation consumes them.
+    state["_ctx_auth"] = {}
+    ctx = _ctx_state(state)
+    norm = _norm(text)
+    q = _ctx_last_question(state)
+    if q: ctx["last_alba_question"] = q
+    qkind = _ctx_question_kind(q, state)
+    ctx["last_question_kind"] = qkind
+    _ctx_temporal_exclusions(norm, ctx)
+    # provided info / treatment (additive)
+    if state.get("topic"): ctx["provided_info"]["topic"] = state["topic"]
+    if state.get("known_facts"): ctx["provided_info"].update(state["known_facts"])
+    clauses = [c for c in re.split(r"[.!?;\n]+|\bpero\b|\bbut\b|\by\b|\band\b", norm) if c.strip()]
+    intents = []
+    def add(kind, detail=""):
+        if kind not in [i["kind"] for i in intents]:
+            intents.append({"kind": kind, "detail": detail})
+    for c in clauses or [norm]:
+        if _contains_any(c, ("precio", "cuesta", "cuanto es", "cuanto vale", "price", "how much", "cost")): add("price", c)
+        if _contains_any(c, ("donde esta", "donde queda", "donde", "direccion", "ubicacion", "como llegar", "where are you", "address", "location")): add("location", c)
+        if _contains_any(c, ("horario", "que dias", "a que hora abris", "opening hours", "what days", "when are you open")): add("hours", c)
+        if _asks_duration(c) or _contains_any(c, ("how long", "cuanto dura", "cuanto tarda")): add("duration", c)
+        if _availability_question(c) or _mentions_availability(c): add("availability", c)
+        if _contains_any(c, ("quiero una cita", "quiero cita", "pedir cita", "reservar", "agendar", "book an appointment", "book appointment", "quiero turno")): add("booking", c)
+        if _contains_any(c, _CTX_CANCEL): add("cancel", c)
+        if _contains_any(c, _CTX_MOVE): add("move", c)
+        if _contains_any(c, ("no canceles", "no la canceles", "no quiero cancelar", "dont cancel", "do not cancel")): add("do_not_cancel", c)
+        if _contains_any(c, ("lo pienso", "lo voy a pensar", "me lo pienso", "mas adelante", "otro momento", "think about it", "later on")): add("postpone", c)
+        if _detect_topics(c): add("info", c)
+    if _pure_greeting(norm) and not ctx["pending_intents"] and not q:
+        add("greeting")
+    # short answer resolved by last question, not stage alone
+    words = norm.split()
+    if len(words) <= 4 and qkind:
+        add("short_answer", qkind)
+        _dp = _part_of_day(norm) or ("tarde" if norm.strip(" .!") in ("tardes", "tarde", "afternoons", "afternoon") else "mañana" if norm.strip(" .!") in ("mananas", "manana", "mornings", "morning") else None)
+        if qkind == "daypart" and _dp:
+            state["part"] = _dp
+            _ctx_add_intent(ctx, "booking", "daypart:" + state["part"])
+    _complex = ("?" in text or len(clauses)>1 or state.get("stage") in ("slots","change_slots","name","booking_name")
+                or _contains_any(norm,_CTX_BLOCKERS+_CTX_CANCEL+_CTX_MOVE)
+                or len(intents)>1 or len(words)<=4 and qkind)
+    model = _ctx_model_interpret(state, text, ctx) if _complex else None
+    if model:
+        for it in model.get("intents") or []:
+            if isinstance(it, dict) and it.get("kind"):
+                add(str(it["kind"]), str(it.get("detail") or ""))
+    for it in intents:
+        if it["kind"] not in ("greeting", "short_answer"):
+            _ctx_add_intent(ctx, it["kind"], it.get("detail", ""))
+    if norm.strip(" .!") in ("mover", "cambiar", "move", "reschedule",
+                             "movercita", "mover cita", "cancelar",
+                             "cancel", "no podre asistir",
+                             "no puedo asistir"):
+        add("move" if norm.strip(" .!") in (
+            "mover", "cambiar", "move", "reschedule", "movercita",
+            "mover cita") else "cancel", norm)
+        _ctx_add_intent(ctx, intents[-1]["kind"], norm)
+    # Veto: question/doubt/conditional/negation/postpone/counterproposal
+    # in the CURRENT message blocks every sensitive authorization.
+    question = "?" in text or "¿" in text
+    blocked = _contains_any(norm, _CTX_BLOCKERS)
+    if any(i["kind"] in ("do_not_cancel", "postpone", "counterproposal", "question", "doubt", "reject") for i in intents):
+        blocked = True
+    # A pure price/info question in slots stage is not a choice.
+    if question and not _contains_any(norm, ("quiero cancelar","cancela mi cita","quiero mover","mover mi cita")):
+        blocked = True
+    ambiguous = bool(model and model.get("ambiguous"))
+    if ambiguous: blocked = True
+    destructive = [i["kind"] for i in intents if i["kind"] in ("cancel", "move")]
+    # Model intents alone never create destructive intent: require a
+    # deterministic current-message order phrase/button as well.
+    det_destructive=[]
+    if _contains_any(norm,_CTX_CANCEL) or norm.strip(" .!") in ("cancelar","cancel","no podre asistir","no podré asistir"):
+        det_destructive.append("cancel")
+    if _contains_any(norm,_CTX_MOVE) or norm.strip(" .!") in ("mover","cambiar","move","reschedule","movercita","mover cita"):
+        det_destructive.append("move")
+    destructive=[d for d in destructive if d in det_destructive]
+    # Revocation: a blocker in the current message (question,
+    # doubt, conditional, negation, postpone, counterproposal,
+    # "no canceles") kills every live sensitive token. An old
+    # authorization never survives a change of intention.
+    if blocked:
+        _ctx_revoke_auth(state)
+    # Consensus helper: with Claude enabled, a sensitive decision
+    # needs deterministic + model agreement. Model failure,
+    # ambiguity, hallucination or disagreement blocks. Without
+    # Claude configured, the deterministic reading alone decides
+    # (documented local/test mode; production has Claude).
+    model_kinds = [i.get("kind") for i in (model.get("intents") or [])] if model else []
+    def _consensus(kind):
+        if not _claude_enabled():
+            return True
+        return bool(model and not model.get("ambiguous")
+                    and kind in model_kinds
+                    and float(model.get("confidence") or 0) >= 0.9)
+    appt = state.get("change_appointment") or state.get("next_appointment") or {}
+    appt_target = {"appointment_id": appt.get("id")} if appt.get("id") else None
+    if destructive and not blocked:
+        for d in destructive:
+            if d == "cancel":
+                # Cancel: current-message order, bound to the cita.
+                if _consensus("cancel") and (
+                        not _claude_enabled()
+                        or model.get("destructive_unequivocal")):
+                    if appt_target:
+                        _ctx_issue_auth(state, "cancel", sender, text,
+                                        target=appt_target)
+            elif d == "move":
+                # Move *intent* token, bound to the cita to move.
+                # Executing the move additionally requires a valid
+                # choice token for the new slot (see _execute_move);
+                # a generic choice never authorizes moving.
+                if _consensus("move") and (
+                        not _claude_enabled()
+                        or model.get("destructive_unequivocal")):
+                    if appt_target:
+                        _ctx_issue_auth(state, "move_intent", sender,
+                                        text, target=appt_target)
+    # Explicit booking intention in the current message issues a
+    # book-intent token (not yet bound to a slot). Choosing a slot
+    # or giving a name alone never creates this token.
+    det_booking = _contains_any(norm, (
+        "quiero una cita", "quiero cita", "pedir cita", "reservar",
+        "reserva", "agendar", "book an appointment",
+        "book appointment", "quiero turno", "me quedo con",
+        "confirmo la reserva", "confirmo la cita"))
+    if det_booking and not blocked and _consensus("booking"):
+        _ctx_issue_auth(state, "book_intent", sender, text)
+    # Choice: semantic gate on the current message only, with
+    # deterministic+model consensus inside the gate. A choice
+    # token authorizes selecting that slot, NOT booking it.
+    if not blocked and state.get("stage") in ("slots", "change_slots"):
+        offered = state.get("booking_slots") or []
+        try: sem = _semantic_gate(state, text, kind="slots", offered=offered)
+        except Exception: sem = {"intent": "ambiguous", "confidence": 0}
+        if sem.get("intent") == "choice" and float(sem.get("confidence") or 0) >= 0.9:
+            idx = sem.get("slot_index")
+            slot = offered[idx] if isinstance(idx, int) and 0 <= idx < len(offered) else (
+                offered[0] if len(offered) == 1 else None)
+            if slot is None:
+                # Intent agreed as choice but referent unresolved
+                # by the gate: bind only a deterministic referent
+                # inside the offered list, never a guessed slot.
+                _det = _offered_slot_choice(
+                    norm, text, offered,
+                    state.get("pending_slot_time"))
+                if _det is not None and _det[0] == "slot":
+                    slot = _det[1]
+                elif _det is not None and _det[0] == "exact":
+                    slot = {"date": _det[1].isoformat(),
+                            "time": _det[2]}
+            if isinstance(slot, dict) and slot.get("date") \
+                    and slot.get("time"):
+                _ctx_issue_auth(
+                    state, "choice", sender, text,
+                    target={"date": slot["date"],
+                            "time": slot["time"]})
+    # Name stage: giving a name never issues book authorization.
+    # The book token must already exist (explicit booking intent
+    # bound to the chosen slot in _after_slot_chosen); the name
+    # only completes the data. A counterproposal/doubt here was
+    # already blocked above and revoked the token.
+    # Direct exact day+time: choice token only; book requires the
+    # explicit booking intention detected above (det_booking).
+    if not blocked and state.get("stage") not in ("slots", "change_slots", "name", "booking_name"):
+        if re.search(r"\b\d{1,2}[:.]\d{2}\b", norm) and _contains_any(
+                norm, ("quiero", "reserva", "cita", "book", "confirmo",
+                       "me quedo", "ese", "esa")):
+            try: sem = _semantic_gate(state, text, kind="exact",
+                                       offered=state.get("booking_slots") or [])
+            except Exception: sem = {"intent": "ambiguous", "confidence": 0}
+            if sem.get("intent") == "choice" and float(sem.get("confidence") or 0) >= 0.9:
+                _day = _resolve_day(text, norm) \
+                    if _explicit_day_mention(norm) else None
+                _time = _parse_time_in_text(norm)
+                if _day is not None and _time:
+                    _ctx_issue_auth(
+                        state, "choice", sender, text,
+                        target={"date": _day.isoformat(),
+                                "time": _time})
+    if (not blocked and "move" in destructive
+            and _ctx_authorized(state, "move_intent", sender=sender,
+                                target=appt_target)
+            and not _ctx_authorized(
+                state, "choice", sender=sender,
+                target={"date": (state.get("booking_date") or ""),
+                        "time": (state.get("booking_time") or "")})):
+        _mtime = _parse_time_in_text(norm)
+        _mday = _resolve_day(text, norm) \
+            if _explicit_day_mention(norm) else None
+        if _mtime and _mday is None and appt.get("date"):
+            try:
+                _mday = date.fromisoformat(appt["date"])
+            except (TypeError, ValueError):
+                _mday = None
+        if _mtime and _mday is not None:
+            # Only when the stated slot is the one the route will
+            # execute: same day/time the patient just named.
+            _existing_choice = (state.get("_ctx_auth") or {}).get(
+                "choice")
+            if not _existing_choice:
+                _ctx_issue_auth(
+                    state, "choice", sender, text,
+                    target={"date": _mday.isoformat(),
+                            "time": _mtime})
+    auth = state.get("_ctx_auth") or {}
+    state["_ctx_consensus"] = {
+        "booking": _consensus("booking"), "cancel": _consensus("cancel"),
+        "move": _consensus("move"), "choice": _consensus("choice")}
+    # Affirmative answer to the explicit reserve-confirmation
+    # question is itself the unequivocal booking authorization.
+    if (state.get("stage") == "confirm_booking" and not blocked
+            and norm.strip(" .!") in ("si", "sí", "yes", "confirmo",
+                                      "reservalo", "resérvalo",
+                                      "book it", "vale", "ok",
+                                      "perfecto", "claro")
+            and (not _claude_enabled() or _consensus("booking")
+                 or _consensus("choice"))):
+        _ctx_issue_auth(state, "book_intent", sender, text)
+    state["_ctx_auth"] = auth
+    state["_ctx_block_destructive"] = bool(blocked or ambiguous)
+    state["_ctx_intents"] = intents
+    state["_ctx_done_key"]=_ctx_key
+    ctx["last_interpretation"] = {"intents": intents, "blocked_destructive": bool(blocked or ambiguous),
+                                  "question_kind": qkind, "model": bool(model)}
+    if destructive and blocked:
+        _dec={"decision": "destructive_blocked", "text": text[:200]}
+        if _dec not in ctx["decisions"]: ctx["decisions"].append(_dec)
+    return state
+
+def _ctx_post_guard(texts, text, state, sender=None):
+    """No route may lose pending intents, close over pending booking,
+    or offer slots outside temporal exclusions."""
+    state = dict(state or {})
+    ctx = _ctx_state(state)
+    texts = list(texts or [])
+    joined = _norm(" ".join(texts))
+    intents = state.get("_ctx_intents") or []
+    kinds = [i["kind"] for i in intents]
+    # filter stored offered slots by exclusions/windows
+    if state.get("booking_slots"):
+        kept = [s for s in state["booking_slots"] if _ctx_slot_allowed(s, state)]
+        if len(kept) != len(state["booking_slots"]):
+            state["booking_slots"] = kept
+            if not kept and any(k in kinds for k in ("booking", "availability", "move")):
+                texts = [t for t in texts if not re.search(r"\b\d{1,2}:\d{2}\b", t)]
+                texts.append(_no_temporal_slots_reply(state, change=("move" in kinds)))
+                joined = _norm(" ".join(texts))
+    # multi-intent: append missing factual answers from existing base
+    if "location" in kinds and "saragossa" not in joined:
+        texts.append("Estamos en Carrer de Saragossa 58, Bajos 3, 08006 Barcelona."
+                     if not _lang_en(state) else
+                     "We are at Carrer de Saragossa 58, Bajos 3, 08006 Barcelona.")
+        _ctx_resolve(ctx, "location")
+    if "hours" in kinds and not _contains_any(
+            joined, ("segun docfav", "according to docfav",
+                     "no puedo confirmarte el horario",
+                     "can't confirm the opening hours",
+                     "agenda")):
+        # No fixed schedule anywhere: answer only from Docfav
+        # agenda for concrete dates, or say it cannot be
+        # confirmed. Never a coded fallback schedule.
+        texts.append(_docfav_hours_reply(state)
+                     or _hours_unconfirmed_reply(state))
+        _ctx_resolve(ctx, "hours")
+    if "price" in kinds and not re.search(r"\b\d+\s*(€|euros?)", joined):
+        try:
+            msgs = _multi_intent_price_messages(_norm(text), state) or []
+        except Exception:
+            msgs = []
+        for mtxt in msgs:
+            if _norm(mtxt) not in joined:
+                texts.append(mtxt)
+        if msgs: _ctx_resolve(ctx, "price")
+    if "duration" in kinds and _contains_any(joined,("minuto","minute","dura","lasts")): _ctx_resolve(ctx,"duration")
+    if "info" in kinds and len(joined)>20: _ctx_resolve(ctx,"info")
+    if any(k in kinds for k in ("availability","booking")) and (re.search(r"\b\d{1,2}:\d{2}\b",joined) or state.get("stage") in ("part","day","slots","name")):
+        _ctx_resolve(ctx,"availability")
+        if state.get("stage") in ("slots","name","done"): _ctx_resolve(ctx,"booking")
+    if "postpone" in kinds: _ctx_resolve(ctx,"postpone")
+    if "do_not_cancel" in kinds: _ctx_resolve(ctx,"do_not_cancel"); _ctx_resolve(ctx,"cancel")
+    _appt_pg = state.get("change_appointment") or state.get("next_appointment") or {}
+    _appt_pg_target = ({"appointment_id": _appt_pg.get("id")}
+                       if _appt_pg.get("id") else None)
+    if state.get("stage")=="done" and _appt_pg_target and _ctx_authorized(state,"cancel",sender=sender,target=_appt_pg_target): _ctx_resolve(ctx,"cancel")
+    if state.get("stage")=="done" and _appt_pg_target and _ctx_authorized(state,"move_intent",sender=sender,target=_appt_pg_target): _ctx_resolve(ctx,"move")
+    # closing over pending booking/doubt: reopen stage, keep pending
+    pending_kinds = [i["kind"] for i in ctx["pending_intents"] if i.get("status") == "pending"]
+    if state.get("stage") == "done" and any(k in pending_kinds for k in ("booking", "availability", "move")) \
+            and _contains_any(_norm(text), ("vale", "ok", "lo pienso", "gracias", "perfecto")) \
+            and not state.get("booking_date"):
+        state["stage"] = "part" if not state.get("part") else "slots"
+    # record last question for next short answer
+    for t in reversed(texts):
+        if "?" in t:
+            ctx["last_alba_question"] = t
+            ctx["pending_questions"] = [{"question": t, "kind": _ctx_question_kind(t, state)}]
+            break
+    state["context"] = ctx
+    return texts, state
+
+
 def _generate_replies_routed(text, state, sender):
+    state = _contextual_interpret(text, dict(state or _fresh_state()), sender)
+    state["_ctx_done_text"] = text
     texts, state, engine = _generate_replies_routed_inner(
         text, state, sender)
+    texts, state = _ctx_post_guard(texts, text, state, sender)
     return _validate_replies(texts, text, state,
                              sender=sender), state, engine
 
@@ -14418,27 +16290,32 @@ def _generate_replies_routed_inner(text, state, sender):
     if not _claude_enabled():
         texts, state = generate_replies(text, state, sender=sender)
         return texts, state, "script"
+    _effects_before = getattr(_THREAD_CTX, "effects", 0)
     try:
         return generate_replies_claude(text, state, sender=sender)
-    except Exception:
-        # One retry: empty/transient Claude failures dropped two
-        # replies to the script engine in Agustin's 12 December 2026
-        # test. The script steps before the Claude call are
-        # deterministic and side-effect free on this path, so
-        # re-running is safe.
+    except Exception as exc:
         try:
-            return generate_replies_claude(text, state, sender=sender)
-        except Exception as exc:
-            try:
-                with open(LOG_FILE, "a") as f:
-                    f.write(json.dumps(
-                        {"claude_fallback": str(exc)[:300],
-                         "sender": sender},
-                        ensure_ascii=False) + "\n")
-            except OSError:
-                pass
-            texts, state = generate_replies(text, state, sender=sender)
-            return texts, state, "script-fallback"
+            with open(LOG_FILE, "a") as f:
+                f.write(json.dumps(
+                    {"claude_fallback": str(exc)[:300],
+                     "sender": sender},
+                    ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        if getattr(_THREAD_CTX, "effects", 0) != _effects_before:
+            # Effects may already have happened (booking, move,
+            # derivation): never re-run another engine over them.
+            if sender:
+                _queue_unknown(
+                    sender, "REVISAR: fallo tras posibles efectos "
+                            "en generación; no se re-ejecuta: %s"
+                    % text)
+            replies, state = _wrap([TEAM_HANDOFF_REPLY], dict(
+                state, stage="escalated", greeted=True,
+                takeover_until=_takeover_until_iso()))
+            return replies, state, "script-escalation"
+        texts, state = generate_replies(text, state, sender=sender)
+        return texts, state, "script-fallback"
 
 _lock = threading.Lock()
 _deliveries = []
@@ -14624,6 +16501,11 @@ def _load_last_activity_from_log():
             continue
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
+        for _sender, _mid, _mtype in \
+                _extract_non_text_messages(data):
+            if _mid and _mtype != "reaction":
+                with _lock:
+                    _seen_non_text_message_ids.add(_mid)
         for sender, _msg_id, _text in _extract_text_messages(data):
             if _msg_id:
                 with _lock:
@@ -14696,7 +16578,7 @@ def _send_whatsapp_once(to, text):
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=_capped_timeout(15)) as resp:
             data = json.loads(resp.read().decode())
         messages = data.get("messages") or []
         if messages and messages[0].get("id"):
@@ -14709,23 +16591,22 @@ def _send_whatsapp_once(to, text):
             detail = e.read().decode(errors="replace")
         except Exception:
             detail = "HTTP %s" % e.code
-        # Meta rejected the request: 429/5xx are transient and safe
-        # to retry (nothing was accepted); other 4xx are permanent.
-        return False, detail[:500], e.code == 429 or e.code >= 500
+        # 4xx (incl. 429) is a confirmed rejection: Meta did not
+        # accept it. 5xx is unknown: Meta may have accepted and
+        # the response was lost; never blindly retry it.
+        return False, detail[:500], e.code >= 500
     except Exception as e:
+        # Network/timeout: unknown outcome, may have been accepted.
         return False, str(e)[:500], True
 
 
-def _send_whatsapp(to, text):
-    """Send one text message with controlled retries.
-
-    Returns (ok, message_id or error). Transient failures (Meta
-    429/5xx rejection, network error, unexpected response) retry
-    with backoff, at most 3 attempts total; a message Meta accepted
-    (id returned) is never resent, and permanent 4xx never retries,
-    so retries do not duplicate a delivered message. In DRY_RUN no
-    request is made. The token is never logged.
-    """
+def _send_whatsapp_classified(to, text):
+    """One Meta send, classified outcome. (ok, result, outcome):
+    aceptado (Meta returned a message id; NOT delivered),
+    fallo_confirmado (Meta rejected it), desconocido (timeout /
+    network / 5xx / malformed response: Meta may have accepted
+    it). Unknown is never retried automatically. Only a
+    confirmed 429 rejection may retry, with backoff."""
     delays = [1.0, 3.0]
     override = _env("WHATSAPP_RETRY_DELAYS")
     if override:
@@ -14733,14 +16614,32 @@ def _send_whatsapp(to, text):
             delays = [max(0.0, float(x)) for x in override.split(",")]
         except ValueError:
             pass
-    ok, result, transient = _send_whatsapp_once(to, text)
+    if globals().get("_send_whatsapp") is not \
+            globals().get("_SEND_WHATSAPP_ORIGINAL"):
+        ok, result = globals()["_send_whatsapp"](to, text)
+        return ok, result, "aceptado" if ok else "fallo_confirmado"
     attempt = 0
-    while not ok and transient and attempt < len(delays):
-        if delays[attempt]:
-            time.sleep(delays[attempt])
-        ok, result, transient = _send_whatsapp_once(to, text)
-        attempt += 1
+    while True:
+        ok, result, unknown = _send_whatsapp_once(to, text)
+        if ok:
+            return True, result, "aceptado"
+        if unknown:
+            return False, result, "desconocido"
+        detail = str(result or "")
+        if "429" in detail[:80] and attempt < len(delays):
+            if delays[attempt]:
+                time.sleep(delays[attempt])
+            attempt += 1
+            continue
+        return False, result, "fallo_confirmado"
+
+def _send_whatsapp(to, text):
+    """Legacy (ok, result) wrapper. No ambiguous retries."""
+    ok, result, _outcome = _send_whatsapp_classified(to, text)
     return ok, result
+
+_SEND_WHATSAPP_ORIGINAL = _send_whatsapp
+
 
 # --- Automatic reminders (Agustin, 23 Dec 2026) -------------------------
 # Docfav does NOT send automatic reminders in this configuration:
@@ -14788,42 +16687,183 @@ def _reminders_hours_before():
 
 
 def _save_reminders():
+    """Persist reminders: authoritative reminders-v2.json first
+    (full attempt history/audit), legacy reminders.json second
+    (enviando/desconocido as same-cita/tipo/fecha fallido
+    tombstones 9863c7f cannot reactivate or send), manifest
+    last. Read-merge-write against authoritative state; a stale
+    process never resurrects pendiente over a live claim."""
     with _reminders_lock:
         snapshot = copy.deepcopy(_reminders)
-    tmp = "%s.%d.tmp" % (REMINDERS_FILE, threading.get_ident())
+    rank = {"pendiente": 0, "cancelado": 1, "expirado": 1,
+            "fallido": 1, "enviando": 2, "desconocido": 3,
+            "enviado": 4, "entregado": 5}
+    auth_path = _authoritative_path(REMINDERS_FILE)
     try:
-        with open(tmp, "w") as f:
-            json.dump(snapshot, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, REMINDERS_FILE)
-    except OSError:
-        pass
+        with _FileLock():
+            status, disk, legacy, _diverged = _read_compat_pair(
+                REMINDERS_FILE, "reminders",
+                _legacy_reminders_projection)
+            if status in ("malformed", "legacy_malformed"):
+                _atomic_write_json(auth_path + ".recovery.json",
+                                   snapshot)
+                return False
+            merged = {}
+            for path in (auth_path, REMINDERS_FILE):
+                try:
+                    with open(path) as f:
+                        raw_disk = json.load(f)
+                    if isinstance(raw_disk, dict):
+                        for k, v in raw_disk.items():
+                            if k not in disk and k not in merged:
+                                merged[k] = v
+                except (OSError, ValueError):
+                    pass
+            def key_rank(task):
+                return (int(task.get("fence") or 0),
+                        rank.get(task.get("status"), 0),
+                        str(task.get("updated_at") or ""))
+            for key in set(disk) | set(snapshot):
+                local, remote = snapshot.get(key), disk.get(key)
+                if local is None:
+                    merged[key] = remote
+                elif remote is None or key_rank(local) >= key_rank(remote):
+                    merged[key] = local
+                else:
+                    merged[key] = remote
+                    with _reminders_lock:
+                        _reminders[key] = copy.deepcopy(remote)
+            return _write_authoritative_projection(
+                auth_path, merged, REMINDERS_FILE,
+                _legacy_reminders_projection(merged))
+    except _BatchLockUnavailable:
+        return False
+
+
+
+def _recover_reminders(now=None, force=False):
+    """Recover orphaned `enviando` reminders. Meta's API offers
+    no idempotency key and no way to ask whether a template send
+    whose response was lost was accepted, so exactly-once
+    delivery cannot be guaranteed. A reminder stuck in enviando
+    past the send window becomes `desconocido`: alerted for
+    human review, never blindly resent (it may already have
+    been accepted), never silently lost. A later status webhook
+    carrying its message_id can still resolve it."""
+    now = now or _now()
+    changed = []
+    with _reminders_lock:
+        for key, task in list(_reminders.items()):
+            if task.get("status") != "enviando":
+                continue
+            started = _parse_utc(task.get("sending_started_at") or "")
+            # A live sending owner may still complete and record
+            # the outcome; only a dead owner, an expired send
+            # window, or a restart load (force: the previous
+            # process is gone) recovers it to desconocido.
+            _owner = task.get("sending_owner")
+            if not force and _owner and \
+                    _batch_owner_alive(_owner):
+                continue
+            if not force and not _owner and started is not None \
+                    and (now - started).total_seconds() < 300:
+                continue
+            _reminders[key] = dict(
+                task, status="desconocido",
+                error="interrumpido durante el envío; Meta pudo "
+                      "haberlo aceptado, no se reenvía a ciegas",
+                updated_at=_now_iso())
+            changed.append((key, dict(_reminders[key])))
+    if changed:
+        _save_reminders()
+        for key, task in changed:
+            if task.get("phone"):
+                _queue_unknown(
+                    task["phone"],
+                    "REVISAR: recordatorio %s con resultado "
+                    "desconocido tras interrupción; verificar "
+                    "antes de reenviar" % key)
+    return len(changed)
 
 
 def _load_reminders():
-    try:
-        with open(REMINDERS_FILE) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+    """Load authoritative reminders; reconcile rollback-period
+    legacy writes without reactivating unknown attempts. A
+    legacy tombstone never becomes a confirmed failure here; a
+    legacy outcome for the same cita/fecha is adopted to avoid
+    a duplicate send; a legacy pendiente for a moved cita keeps
+    the unknown attempt in history for review."""
+    status, data, legacy, diverged = _read_compat_pair(
+        REMINDERS_FILE, "reminders", _legacy_reminders_projection)
+    if status in ("malformed", "legacy_malformed"):
         return
-    if not isinstance(data, dict):
-        return
+    if diverged and legacy != _legacy_reminders_projection(data):
+        for key, old in legacy.items():
+            if not isinstance(old, dict):
+                continue
+            current = data.get(key)
+            if current is None:
+                item = copy.deepcopy(old)
+                if item.get("candidate_status") in (
+                        "enviando", "desconocido"):
+                    item["status"] = item["candidate_status"]
+                data[key] = item
+                continue
+            if current.get("status") in ("enviando", "desconocido"):
+                if old.get("status") == "fallido" and \
+                        old.get("candidate_status") == \
+                        current.get("status") and \
+                        old.get("date_key") == current.get("date_key"):
+                    continue  # our own tombstone, not an outcome
+                if old.get("date_key") != current.get("date_key") \
+                        and old.get("status") == "pendiente":
+                    history = list(
+                        current.get("attempt_history") or [])
+                    archived = copy.deepcopy(current)
+                    archived["archived_at"] = _now_iso()
+                    archived["review_required"] = True
+                    history.append(archived)
+                    item = copy.deepcopy(old)
+                    item["attempt_history"] = history
+                    item["fence"] = int(
+                        current.get("fence") or 0) + 1
+                    data[key] = item
+                elif old.get("status") in ("enviado", "entregado",
+                                           "fallido", "cancelado",
+                                           "expirado"):
+                    item = copy.deepcopy(current)
+                    item["status"] = old["status"]
+                    item["message_id"] = old.get(
+                        "message_id") or current.get("message_id")
+                    item["error"] = old.get("error")
+                    item["updated_at"] = old.get(
+                        "updated_at") or _now_iso()
+                    data[key] = item
+            elif str(old.get("updated_at") or "") > \
+                    str(current.get("updated_at") or "") and \
+                    old.get("status") in ("enviado", "entregado",
+                                          "fallido", "cancelado",
+                                          "expirado", "pendiente"):
+                # Old code advanced a known task during rollback.
+                history = current.get("attempt_history")
+                item = copy.deepcopy(old)
+                if history and not item.get("attempt_history"):
+                    item["attempt_history"] = history
+                data[key] = item
     with _reminders_lock:
         _reminders.clear()
         for k, v in data.items():
-            if not isinstance(v, dict):
-                continue
             if ":" not in k:
                 v = dict(v, kind="24")
                 k = k + ":24"
             _reminders[k] = v
-    # Reminder wamids are bot-sent: their status webhooks must never
-    # look like a manual human takeover after a restart.
     with _lock:
         for task in _reminders.values():
             if task.get("message_id"):
                 _bot_sent_ids.add(task["message_id"])
+    if diverged:
+        _save_reminders()
+    _recover_reminders(force=True)
 
 
 def _docfav_client_contact(client_id):
@@ -15037,7 +17077,8 @@ def _sync_reminders(appointments, now=None, reconcile=True):
             if task and task.get("date_key") == date_key and \
                     task.get("status") in ("pendiente", "enviado",
                                            "entregado", "fallido",
-                                           "expirado"):
+                                           "expirado", "enviando",
+                                           "desconocido"):
                 if task.get("status") == "pendiente" and (
                         task.get("template") != template
                         or task.get("booked_to") != appt.get("booked_to")
@@ -15080,6 +17121,15 @@ def _sync_reminders(appointments, now=None, reconcile=True):
                 "confirmed_by_patient": False,
                 "updated_at": _now_iso(),
             }
+            if task and task.get("status") in ("enviando",
+                                               "desconocido") \
+                    and task.get("date_key") != date_key:
+                history = list(task.get("attempt_history") or [])
+                archived = dict(task)
+                archived["archived_at"] = _now_iso()
+                history.append(archived)
+                new_task["attempt_history"] = history
+                new_task["fence"] = int(task.get("fence") or 0) + 1
             with _reminders_lock:
                 _reminders[key] = new_task
             changed += 1
@@ -15146,7 +17196,7 @@ def _send_whatsapp_template_once(to, template, lang, params):
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=_capped_timeout(15)) as resp:
             data = json.loads(resp.read().decode())
         messages = data.get("messages") or []
         if messages and messages[0].get("id"):
@@ -15159,39 +17209,43 @@ def _send_whatsapp_template_once(to, template, lang, params):
             detail = e.read().decode(errors="replace")
         except Exception:
             detail = "HTTP %s" % e.code
-        return False, detail[:500], e.code == 429 or e.code >= 500
+        return False, detail[:500], e.code >= 500
     except Exception as e:
         return False, str(e)[:500], True
 
 
 def _send_whatsapp_template(to, template, lang, params):
-    """Template send with the same controlled retries as texts."""
-    delays = [1.0, 3.0]
-    override = _env("WHATSAPP_RETRY_DELAYS")
-    if override:
-        try:
-            delays = [max(0.0, float(x)) for x in override.split(",")]
-        except ValueError:
-            pass
+    """ONE template attempt, classified outcome:
+    (ok, result, outcome) with outcome enviado_confirmado /
+    fallo_confirmado / desconocido. No blind retries: a network
+    failure or 5xx may mean Meta accepted the message and the
+    response was lost, and Meta provides no idempotency key, so
+    retrying could duplicate the reminder."""
     ok, result, transient = _send_whatsapp_template_once(
         to, template, lang, params)
-    attempt = 0
-    while not ok and transient and attempt < len(delays):
-        if delays[attempt]:
-            time.sleep(delays[attempt])
-        ok, result, transient = _send_whatsapp_template_once(
-            to, template, lang, params)
-        attempt += 1
-    return ok, result
-
+    if ok:
+        # Accepted by Meta, not delivered: entregado only comes
+        # from a status webhook.
+        return True, result, "aceptado"
+    # _send_whatsapp_template_once marks 429/5xx/network as
+    # transient. 429 is a confirmed rejection; network/5xx and
+    # unexpected responses are unknown outcomes.
+    detail = str(result or "")
+    if transient:
+        # 5xx/network/unexpected response: Meta may have accepted
+        # it. A "code" in a 5xx body does not make it a confirmed
+        # rejection.
+        return False, result, "desconocido"
+    return False, result, "fallo_confirmado"
 
 def _send_due_reminders(now=None):
     """Send due pending reminders, sequentially, never while paused.
     Returns how many were sent. Same global send lock as
     conversations: reminders never overlap a conversation reply."""
     now = now or _now()
+    _recover_reminders(now)
     _expire_overdue_reminders(now)
-    if _env("BOT_PAUSED") == "1":
+    if _env("BOT_PAUSED") == "1" or _drain_enabled():
         return 0
     lang = _env("REMINDER_TEMPLATE_LANG") or "es"
     sent = 0
@@ -15257,24 +17311,108 @@ def _send_due_reminders(now=None):
                              in _reminder_kinds()}
         template = (current_templates.get(task.get("kind") or "24")
                     or task.get("template") or "recordatorio")
-        with _send_lock:
-            ok, result = _send_whatsapp_template(
+        # Claim before sending, durably: if the claim cannot be
+        # persisted, do not send without the guarantee.
+        with _reminders_lock:
+            _key = "%s:%s" % (task["appointment_id"],
+                              task.get("kind") or "24")
+            _cur = _reminders.get(_key)
+            if not _cur or _cur.get("status") != "pendiente" or \
+                    _cur.get("date_key") != task.get("date_key"):
+                continue
+            _attempt_id = secrets.token_hex(8)
+            _reminders[_key] = dict(
+                _cur, status="enviando",
+                attempt_id=_attempt_id,
+                fence=int(_cur.get("fence") or 0) + 1,
+                sending_owner="%d:%d" % (
+                    os.getpid(), threading.get_ident()),
+                sending_started_at=_now_iso(),
+                updated_at=_now_iso())
+        if not _save_reminders():
+            with _reminders_lock:
+                _cur = _reminders.get(_key)
+                if _cur and _cur.get("status") == "enviando" and \
+                        _cur.get("attempt_id") == _attempt_id:
+                    _reminders[_key] = dict(
+                        _cur, status="pendiente",
+                        error="claim no persistido; no enviado",
+                        updated_at=_now_iso())
+            continue
+        with _patient_lock(task.get("phone")):
+            _res = _send_whatsapp_template(
                 task["phone"], template, lang,
                 _reminder_template_params(task, template))
+        ok, result = _res[0], _res[1]
+        outcome = _res[2] if len(_res) > 2 else (
+            "aceptado" if ok else "fallo_confirmado")
+        key = "%s:%s" % (task["appointment_id"],
+                         task.get("kind") or "24")
+        _outcome_status = ("enviado" if outcome in (
+            "aceptado", "enviado_confirmado")
+            else "desconocido" if outcome == "desconocido"
+            else "fallido")
         with _reminders_lock:
-            key = "%s:%s" % (task["appointment_id"], task.get("kind") or "24")
             cur = _reminders.get(key) or task
-            if cur.get("date_key") != task.get("date_key"):
-                continue  # moved while sending; new task stands
-            _reminders[key] = dict(
-                cur,
-                status="enviado" if ok else "fallido",
-                message_id=result if ok else cur.get("message_id"),
-                attempts=int(cur.get("attempts") or 0) + 1,
-                error=None if ok else str(result)[:300],
-                sent_at=_now_iso() if ok else cur.get("sent_at"),
-                updated_at=_now_iso())
-        _save_reminders()
+            if cur.get("status") == "enviando" and \
+                    cur.get("attempt_id") == _attempt_id and \
+                    cur.get("date_key") == task.get("date_key"):
+                _reminders[key] = dict(
+                    cur, status=_outcome_status, outcome=outcome,
+                    fence=int(cur.get("fence") or 0) + 1,
+                    message_id=result if ok else cur.get("message_id"),
+                    attempts=int(cur.get("attempts") or 0) + 1,
+                    error=None if ok else str(result)[:300],
+                    sent_at=_now_iso() if ok else cur.get("sent_at"),
+                    updated_at=_now_iso())
+            else:
+                # Moved/reclaimed while sending: record the outcome
+                # on the archived attempt only; never overwrite the
+                # new task.
+                history = []
+                for entry in cur.get("attempt_history") or []:
+                    entry = dict(entry)
+                    if entry.get("attempt_id") == _attempt_id:
+                        entry.update(
+                            status=_outcome_status, outcome=outcome,
+                            message_id=result if ok else entry.get("message_id"),
+                            error=None if ok else str(result)[:300],
+                            sent_at=_now_iso() if ok else entry.get("sent_at"),
+                            updated_at=_now_iso())
+                    history.append(entry)
+                _reminders[key] = dict(cur, attempt_history=history)
+        if not _save_reminders():
+            # Crash-equivalent: Meta may have accepted (ok with
+            # a message_id) but the outcome is not durable, so
+            # on disk the task is still enviando and recovery
+            # will mark it desconocido. Mirror that here now:
+            # desconocido + human review, never automatic
+            # resend. A later status webhook carrying the
+            # message_id can still resolve it.
+            with _reminders_lock:
+                _cur2 = _reminders.get(key)
+                if _cur2 is not None and \
+                        _cur2.get("attempt_id") == _attempt_id:
+                    _reminders[key] = dict(
+                        _cur2, status="desconocido",
+                        outcome="desconocido",
+                        error="resultado no persistido tras el "
+                              "envío; Meta pudo haberlo aceptado, "
+                              "no se reenvía a ciegas",
+                        updated_at=_now_iso())
+            _save_reminders()
+            if task.get("phone"):
+                _queue_unknown(
+                    task["phone"],
+                    "REVISAR: recordatorio con resultado "
+                    "desconocido; Meta pudo haberlo aceptado y "
+                    "no quedó persistido, verificar antes de "
+                    "cualquier reenvío")
+        if outcome == "desconocido" and task.get("phone"):
+            _queue_unknown(
+                task["phone"],
+                "REVISAR: recordatorio con resultado desconocido; "
+                "Meta pudo haberlo aceptado, no reenviado")
         if ok:
             sent += 1
             # Bulk sends go one by one with a delay, never a burst.
@@ -15349,7 +17487,14 @@ def _mark_reminder_confirmed(sender):
 
 def _reminders_scan_once():
     """One scan + due-send cycle. Safe while paused: tasks are
-    created/updated, nothing is sent."""
+    created/updated, nothing is sent. In drain mode the scan
+    itself is retained: no Docfav sync creates or updates
+    reminder tasks and nothing is sent, so a first boot forced
+    into drain (ALBA_DRAIN_MODE=1) processes no new reminder
+    work at all; active enviando/desconocido tasks were already
+    classified at load and stay visible for review."""
+    if _drain_enabled():
+        return 0
     _sync_reminders(_docfav_upcoming_appointments())
     return _send_due_reminders()
 
@@ -15522,7 +17667,8 @@ def _register_reminder_reply_silently(sender, text):
     No podra asistir queue a notify event for Agustin without
     acting autonomously or replying while he handles the chat.
     Returns the action or None."""
-    action = _reminder_reply_action(_norm(text))
+    _st = _contextual_interpret(text, _fresh_state(), sender)
+    action = None if _st.get("_ctx_block_destructive") else _reminder_reply_action(_norm(text))
     if not action or not sender:
         return None
     _queue_unknown(sender, "REVISAR: respuesta a recordatorio "
@@ -15617,198 +17763,1250 @@ _pending_batches = {}
 _send_lock = threading.Lock()
 
 
-def _save_pending_batches():
-    """Persist pending batches so a restart never loses a patient
-    message waiting in the ~55s collection window."""
-    with _lock:
-        snapshot = {}
-        for sender, batch in _pending_batches.items():
-            if not batch.get("texts"):
-                continue
-            snapshot[sender] = {
-                "texts": list(batch["texts"]),
-                "is_new": bool(batch.get("is_new")),
-                "last_at": batch.get("last_at"),
-                "urgent": bool(batch.get("urgent")),
-            }
-    tmp = "%s.%d.tmp" % (PENDING_BATCHES_FILE, threading.get_ident())
+_PROCESSED_BATCHES_FILE = os.path.join(STATE_DIR, "processed-batches.json")
+_BATCH_LOCK = threading.Lock()
+_BATCH_LEASE_SECONDS = 300
+
+
+def _atomic_write_json(path, data):
+    """Atomic JSON write with fsync of file and directory.
+    Returns True only when durable; callers fail closed on False."""
+    tmp = "%s.%d.%d.%s.tmp" % (path, os.getpid(),
+                              threading.get_ident(),
+                              secrets.token_hex(6))
     try:
         with open(tmp, "w") as f:
-            json.dump(snapshot, f, ensure_ascii=False)
+            json.dump(data, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, PENDING_BATCHES_FILE)
+        os.replace(tmp, path)
+        dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return True
     except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+class _BatchLockUnavailable(RuntimeError):
+    """The cross-process lock could not be acquired. Callers
+    must fail closed: no claim, journal transition, pending
+    mutation or reminder claim may proceed unprotected."""
+
+
+class _FileLock:
+    """Cross-process advisory lock (fcntl) + thread lock. Without
+    PostgreSQL this is the coordination available on the Render
+    persistent disk: it serializes journal/pending/reminder
+    mutations between processes sharing STATE_DIR. It does not
+    make two processes with separate disks safe, and a crashed
+    holder releases the flock with the process.
+
+    Fail-closed (Agustin, 1 Jan 2027): if fcntl is unavailable
+    or the lock file cannot be opened/locked, __enter__ raises
+    _BatchLockUnavailable instead of continuing unprotected.
+    An environment without this locking mechanism therefore
+    cannot guarantee cross-process exclusion, and processing
+    that depends on it is blocked (batches stay pendiente,
+    reminders are not claimed/sent) rather than run unsafely.
+    The lock file lives beside the batch journal so every
+    process coordinating on the same journal shares one lock.
+    """
+    def __init__(self, timeout=None):
+        if timeout is None:
+            try:
+                timeout = float(_env("BATCH_LOCK_TIMEOUT_SECONDS")
+                                or 5)
+            except ValueError:
+                timeout = 5.0
+        self._timeout = min(30.0, max(0.1, float(timeout)))
+        self._fd = None
+        self._nested = False
+
+    def __enter__(self):
+        depth = getattr(_THREAD_CTX, "file_lock_depth", 0)
+        if depth:
+            _THREAD_CTX.file_lock_depth = depth + 1
+            self._nested = True
+            return self
+        if not _BATCH_LOCK.acquire(timeout=self._timeout):
+            raise _BatchLockUnavailable(
+                "cross-process lock timeout (thread holder)")
+        deadline = time.time() + self._timeout
+        try:
+            import fcntl
+            lock_dir = os.path.dirname(
+                _PROCESSED_BATCHES_FILE) or STATE_DIR
+            self._fd = os.open(
+                os.path.join(lock_dir, ".alba-batch.lock"),
+                os.O_CREAT | os.O_RDWR)
+            while True:
+                try:
+                    fcntl.flock(self._fd,
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (11, 13) or \
+                            time.time() >= deadline:
+                        raise
+                    time.sleep(0.01)
+        except (ImportError, OSError) as exc:
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                self._fd = None
+            _BATCH_LOCK.release()
+            raise _BatchLockUnavailable(
+                "cross-process lock unavailable: %r" % (exc,))
+        _THREAD_CTX.file_lock_depth = 1
+        return self
+
+    def __exit__(self, *exc):
+        if self._nested:
+            _THREAD_CTX.file_lock_depth = max(
+                0, getattr(_THREAD_CTX, "file_lock_depth", 1) - 1)
+            self._nested = False
+            return False
+        _THREAD_CTX.file_lock_depth = 0
+        if self._fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                os.close(self._fd)
+            except (ImportError, OSError):
+                pass
+            self._fd = None
+        _BATCH_LOCK.release()
+        return False
+
+
+def _batch_id(sender, batch):
+    ids = [str(x) for x in (batch.get("msg_ids") or []) if x]
+    if ids:
+        raw = sender + "|" + "|".join(ids)
+    else:
+        raw = "%s|%s|%s" % (sender, batch.get("last_at"),
+                            "\n".join(batch.get("texts") or []))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _batch_journal_status():
+    return _read_state_json(_PROCESSED_BATCHES_FILE, "journal")
+
+def _batch_stale_seconds():
+    try:
+        return max(10.0, float(_env("BATCH_STALE_SECONDS") or 180))
+    except ValueError:
+        return 180.0
+
+def _batch_record(batch):
+    return {
+        "batch_id": batch.get("batch_id"),
+        "texts": list(batch.get("texts") or []),
+        "msg_ids": list(batch.get("msg_ids") or []),
+        "is_new": bool(batch.get("is_new")),
+        "last_at": batch.get("last_at"),
+        "urgent": bool(batch.get("urgent")),
+        "status": batch.get("status") or "pendiente",
+        "attempts": int(batch.get("attempts") or 0),
+        "owner": batch.get("owner"),
+        "fence": int(batch.get("fence") or 0),
+        "lease_until": batch.get("lease_until"),
+        "progress_at": batch.get("progress_at"),
+        "reply_texts": list(batch.get("reply_texts") or []),
+        "sent_count": int(batch.get("sent_count") or 0),
+        "message_ids": list(batch.get("message_ids") or []),
+        "send_intents": copy.deepcopy(
+            batch.get("send_intents") or []),
+        "error": batch.get("error"),
+        "unknown_after_send": bool(batch.get("_unknown_after_send")),
+        "next": copy.deepcopy(batch.get("next")),
+        "orphaned_batches": copy.deepcopy(
+            batch.get("orphaned_batches") or []),
+        "updated_at": _now_iso(),
+    }
+
+def _merge_next(a, b):
+    texts, ids = [], []
+    for nxt in (a, b):
+        if not isinstance(nxt, dict):
+            continue
+        for text in nxt.get("texts") or []:
+            if text not in texts:
+                texts.append(text)
+        for mid in nxt.get("msg_ids") or []:
+            if mid not in ids:
+                ids.append(mid)
+    if not texts:
+        return None
+    return {"texts": texts, "msg_ids": ids,
+            "is_new": bool((a or {}).get("is_new")
+                           or (b or {}).get("is_new")),
+            "last_at": max((a or {}).get("last_at") or 0,
+                           (b or {}).get("last_at") or 0),
+            "urgent": bool((a or {}).get("urgent")
+                           or (b or {}).get("urgent"))}
+
+def _merge_batch_records(local, remote, journal):
+    """Read-merge-write winner for one sender. The loser of a
+    claim can never overwrite the owner's progress: higher fence
+    wins, then more advanced status / sent_count. A different
+    active batch is preserved (as next, or orphaned for review
+    when it already generated replies), never dropped."""
+    if remote is None:
+        return local
+    remote_rec = journal.get(remote.get("batch_id")) or {}
+    local_rec = journal.get(local.get("batch_id")) or {} \
+        if local is not None else {}
+    if local is not None and local.get("batch_id") != \
+            remote.get("batch_id"):
+        if remote_rec.get("status") in ("completado",
+                                        "fallido_desconocido"):
+            return local
+        if local_rec.get("status") in ("completado",
+                                       "fallido_desconocido"):
+            return remote
+    if local is None:
+        rec = remote_rec
+        if rec.get("status") in ("completado",
+                                 "fallido_desconocido"):
+            return None
+        return remote
+    if remote is None:
+        return local
+    rank = {"pendiente": 0, "procesando": 1, "generado": 2,
+            "enviando": 3, "fallido_desconocido": 4,
+            "completado": 4}
+    def score(rec):
+        return (int(rec.get("fence") or 0),
+                rank.get(rec.get("status"), 0),
+                int(rec.get("sent_count") or 0),
+                str(rec.get("updated_at") or ""))
+    if local.get("batch_id") == remote.get("batch_id"):
+        winner = dict(local if score(local) >= score(remote)
+                      else remote)
+        loser = remote if winner is local or \
+            score(local) >= score(remote) else local
+        winner["sent_count"] = max(
+            int(local.get("sent_count") or 0),
+            int(remote.get("sent_count") or 0))
+        if len(remote.get("reply_texts") or []) > len(
+                winner.get("reply_texts") or []):
+            winner["reply_texts"] = list(remote["reply_texts"])
+        if len(local.get("reply_texts") or []) > len(
+                winner.get("reply_texts") or []):
+            winner["reply_texts"] = list(local["reply_texts"])
+        winner["message_ids"] = list(dict.fromkeys(
+            (remote.get("message_ids") or [])
+            + (local.get("message_ids") or [])))
+        intents = {}
+        irank = {"intent": 0, "failed": 1, "unknown": 2,
+                 "accepted": 3}
+        for intent in (remote.get("send_intents") or []) + \
+                (local.get("send_intents") or []):
+            idx = intent.get("index")
+            if idx not in intents or irank.get(
+                    intent.get("status"), 0) >= irank.get(
+                    intents[idx].get("status"), 0):
+                intents[idx] = intent
+        winner["send_intents"] = [intents[k] for k in sorted(
+            intents, key=lambda x: (x is None, x))]
+        winner["next"] = _merge_next(local.get("next"),
+                                     remote.get("next"))
+        winner["unknown_after_send"] = bool(
+            local.get("unknown_after_send")
+            or remote.get("unknown_after_send"))
+        return winner
+    # Different batches for the same sender.
+    local_active = local.get("status") in (
+        "procesando", "generado", "enviando")
+    remote_active = remote.get("status") in (
+        "procesando", "generado", "enviando")
+    if local_active and remote_active:
+        winner, loser = (local, remote) if score(local) >= \
+            score(remote) else (remote, local)
+        winner = dict(winner)
+        orphaned = list(winner.get("orphaned_batches") or [])
+        if loser.get("batch_id") not in [
+                o.get("batch_id") for o in orphaned]:
+            orphaned.append(loser)
+        winner["orphaned_batches"] = orphaned
+        winner["next"] = _merge_next(local.get("next"),
+                                     remote.get("next"))
+        return winner
+    if remote_active or (not local_active
+                         and score(remote) > score(local)):
+        winner, loser = dict(remote), local
+    else:
+        winner, loser = dict(local), remote
+    loser_next = {"texts": list(loser.get("texts") or []),
+                  "msg_ids": list(loser.get("msg_ids") or []),
+                  "is_new": bool(loser.get("is_new")),
+                  "last_at": loser.get("last_at"),
+                  "urgent": bool(loser.get("urgent"))}
+    if loser.get("status") == "pendiente":
+        winner["next"] = _merge_next(winner.get("next"), loser_next)
+    else:
+        orphaned = list(winner.get("orphaned_batches") or [])
+        if loser.get("batch_id") not in [
+                o.get("batch_id") for o in orphaned]:
+            orphaned.append(loser)
+        winner["orphaned_batches"] = orphaned
+    return winner
+
+def _batch_guard_ok(sender, batch):
+    """Fencing check before every external effect (Meta send,
+    Docfav write): journal must still show this owner+fence."""
+    if batch.get("_owner_lost"):
+        return False
+    rec = _batch_journal_read().get(batch.get("batch_id")) or {}
+    return rec.get("owner") == batch.get("owner") and \
+        int(rec.get("fence") or 0) == int(batch.get("fence") or 0) \
+        and rec.get("status") in ("procesando", "generado",
+                                  "enviando")
+
+def _batch_journal_read():
+    _status, data = _read_state_json(_PROCESSED_BATCHES_FILE,
+                                     "journal")
+    return data if _status in ("ok", "partial") else {}
+
+
+
+def _batch_owner_pid(owner):
+    try:
+        return int(str(owner or "").split(":")[0])
+    except (TypeError, ValueError):
+        return None
+
+
+
+def _batch_owner_alive(owner):
+    """True only for a demonstrably live, non-zombie owner process.
+    A zombie is dead. A stopped (SIGSTOP) owner is alive-but-blocked:
+    the watchdog fences it, it is never silently displaced."""
+    pid = _batch_owner_pid(owner)
+    if not pid:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            stat = f.read().decode(errors="replace")
+        state = stat.rsplit(")", 1)[-1].split()[0]
+        if state in ("Z", "X", "x"):
+            return False
+        return True
+    except (OSError, IndexError):
         pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+
+def _batch_journal_transition(batch_id, sender, status,
+                              owner=None, error=None, fence=None,
+                              progress=True, force_fence=False):
+    """Persist one journal transition, owner+fence checked.
+
+    Fencing: once a record has an owner/fence, only that exact
+    owner at that exact fence may transition it. A fenced-out
+    (watchdog-revoked) owner can never move the journal again.
+    Heartbeat renewals pass progress=False and do not fake
+    progress. Malformed journal: fail closed, never overwrite."""
+    try:
+        with _FileLock():
+            jstatus, journal = _batch_journal_status()
+            if jstatus == "malformed":
+                return False
+            rec = dict(journal.get(batch_id) or {})
+            cur_owner = rec.get("owner")
+            cur_fence = int(rec.get("fence") or 0)
+            cur_status = rec.get("status")
+            if rec.get("sender") and rec.get("sender") != sender:
+                return False
+            if cur_status in ("completado", "fallido_desconocido"):
+                return (cur_status == status
+                        and owner is not None
+                        and owner == cur_owner
+                        and (fence is None
+                             or int(fence) == cur_fence))
+            if not force_fence:
+                allowed = {
+                    None: {"pendiente", "procesando", "generado",
+                           "enviando", "completado",
+                           "fallido_desconocido"},
+                    "pendiente": {"pendiente", "procesando",
+                                  "completado",
+                                  "fallido_desconocido"},
+                    "procesando": {"procesando", "generado",
+                                   "enviando", "pendiente",
+                                   "completado",
+                                   "fallido_desconocido"},
+                    "generado": {"generado", "enviando",
+                                 "pendiente", "completado",
+                                 "fallido_desconocido"},
+                    "enviando": {"enviando", "generado",
+                                 "pendiente", "completado",
+                                 "fallido_desconocido"},
+                }
+                if status not in allowed.get(cur_status, set()):
+                    return False
+                if cur_status == "pendiente" and cur_owner and \
+                        status in ("completado",
+                                   "fallido_desconocido"):
+                    # Claimed work must pass through procesando;
+                    # unclaimed pendiente may close on takeover.
+                    return False
+                if cur_owner and owner != cur_owner:
+                    return False
+                if rec and not cur_owner and owner is None and \
+                        cur_status in ("procesando", "generado",
+                                       "enviando"):
+                    return False
+                if cur_fence and (fence is None
+                                  or int(fence) != cur_fence):
+                    return False
+            now = time.time()
+            rec.update({
+                "sender": sender, "status": status,
+                "owner": owner if owner is not None else cur_owner,
+                "fence": cur_fence + 1 if force_fence else (
+                    int(fence) if fence is not None else cur_fence),
+                "lease_until": (
+                    None if status in ("completado",
+                                       "fallido_desconocido",
+                                       "pendiente")
+                    else now + _BATCH_LEASE_SECONDS),
+                "updated_at": _now_iso(), "error": error})
+            if progress:
+                rec["progress_at"] = now
+            elif not rec.get("progress_at"):
+                rec["progress_at"] = now
+            journal[batch_id] = rec
+            if len(journal) > 1000:
+                active = {k: v for k, v in journal.items()
+                          if v.get("status") not in (
+                              "completado", "fallido_desconocido")}
+                done = sorted(
+                    ((k, v) for k, v in journal.items()
+                     if k not in active),
+                    key=lambda kv: kv[1].get("updated_at") or "")
+                journal = dict(done[-(1000 - len(active)):])
+                journal.update(active)
+            if not _atomic_write_json(
+                    _PROCESSED_BATCHES_FILE, journal):
+                return False
+            return _write_compat_manifest_locked()
+    except _BatchLockUnavailable:
+        return False
+
+
+
+def _batch_journal_update(batch_id, sender, status, error=None,
+                          owner=None, fence=None):
+    return _batch_journal_transition(
+        batch_id, sender, status, owner=owner, error=error,
+        fence=fence)
+
+
+
+def _save_pending_batches(guard=None):
+    """Persist batches: authoritative batches-v2.json first
+    (full record), legacy pending-batches.json second (only
+    untouched pendiente batches 9863c7f may process), manifest
+    last. Read-merge-write against authoritative state under
+    the cross-process lock. Returns durable-and-still-owner
+    when a guard (sender, batch_id, owner, fence) is given."""
+    with _lock:
+        snapshot = {sender: _batch_record(batch)
+                    for sender, batch in _pending_batches.items()
+                    if batch.get("texts")}
+    auth_path = _authoritative_path(PENDING_BATCHES_FILE)
+    try:
+        with _FileLock():
+            status, disk, legacy, _diverged = _read_compat_pair(
+                PENDING_BATCHES_FILE, "pending",
+                _legacy_pending_projection)
+            if status in ("malformed", "legacy_malformed"):
+                _atomic_write_json(auth_path + ".recovery.json",
+                                   snapshot)
+                return False
+            jstatus, journal = _batch_journal_status()
+            if jstatus == "malformed":
+                return False
+            merged = {}
+            for path in (auth_path, PENDING_BATCHES_FILE):
+                try:
+                    with open(path) as f:
+                        raw_disk = json.load(f)
+                    if isinstance(raw_disk, dict):
+                        for k, v in raw_disk.items():
+                            if k not in disk and k not in merged:
+                                merged[k] = v
+                except (OSError, ValueError):
+                    pass
+            for sender in set(disk) | set(snapshot):
+                winner = _merge_batch_records(
+                    snapshot.get(sender), disk.get(sender), journal)
+                if winner is not None:
+                    merged[sender] = winner
+            if not _write_authoritative_projection(
+                    auth_path, merged, PENDING_BATCHES_FILE,
+                    _legacy_pending_projection(merged)):
+                return False
+            with _lock:
+                for sender, winner in merged.items():
+                    local = _pending_batches.get(sender)
+                    if local is None or not isinstance(winner, dict):
+                        continue
+                    if winner.get("batch_id") == local.get("batch_id") \
+                            and winner.get("owner") == local.get("owner"):
+                        continue
+                    if local.get("status") == "pendiente" and \
+                            winner.get("status") == "pendiente":
+                        entry = local.get("entry") or {
+                            "id": 0, "received_at": _now_iso(),
+                            "acknowledged": False, "delivery": {},
+                            "replies": [], "reply": None}
+                        adopted = dict(winner)
+                        adopted.update({"entry": entry,
+                                        "entries": [entry],
+                                        "timer": local.get("timer")})
+                        _pending_batches[sender] = adopted
+                    elif local.get("status") in (
+                            "procesando", "generado", "enviando"):
+                        local["_owner_lost"] = True
+            if guard is not None:
+                sender, batch_id, owner, fence = guard
+                winner = merged.get(sender) or {}
+                return winner.get("batch_id") == batch_id and \
+                    winner.get("owner") == owner and \
+                    int(winner.get("fence") or 0) == int(fence or 0)
+            return True
+    except _BatchLockUnavailable:
+        return False
+
+
+
+def _arm_batch_timer(sender, wait):
+    with _lock:
+        batch = _pending_batches.get(sender)
+        if batch is None:
+            return
+        if _drain_enabled() and \
+                (batch.get("status") or "pendiente") == "pendiente":
+            # Drain: intake is retained durable, no new claim.
+            batch["timer_generation"] = int(
+                batch.get("timer_generation") or 0) + 1
+            old = batch.get("timer")
+            batch["timer"] = None
+            if old is not None:
+                old.cancel()
+            return
+        batch["timer_generation"] = int(
+            batch.get("timer_generation") or 0) + 1
+        generation = batch["timer_generation"]
+        old = batch.get("timer")
+        timer = threading.Timer(wait, _flush_batch,
+                                args=(sender, generation))
+        timer.daemon = True
+        batch["timer"] = timer
+    if old is not None:
+        old.cancel()
+    timer.start()
 
 
 def _load_pending_batches():
-    """Restore batches saved before a restart and re-arm timers.
-    A batch whose wait already elapsed flushes at once."""
-    try:
-        with open(PENDING_BATCHES_FILE) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+    """Restore batches after a restart. Malformed entries are
+    quarantined (preserved, alerted), valid work is recovered:
+    pendiente re-arms; dead-owner procesando reprocesses with
+    Docfav idempotency; generado/enviando resumes only unsent
+    texts, and an outstanding send intent becomes unknown
+    (never resent). A terminal fallido_desconocido promotes its
+    next batch instead of muting the patient forever."""
+    status, data, legacy, diverged = _read_compat_pair(
+        PENDING_BATCHES_FILE, "pending",
+        _legacy_pending_projection)
+    if status == "malformed":
         return
-    if not isinstance(data, dict):
-        return
+    if diverged and legacy != _legacy_pending_projection(data):
+        # Rollback-period legacy writes: adopt only safe pendiente
+        # work; never let it overwrite active/unknown truth.
+        for sender, old in legacy.items():
+            if not isinstance(old, dict) or not _valid_batch_record(
+                    dict(old, status="pendiente")):
+                continue
+            current = data.get(sender)
+            if current is None:
+                data[sender] = dict(old, status="pendiente")
+                continue
+            cur_status = current.get("status") or "pendiente"
+            if cur_status == "pendiente" and (
+                    list(old.get("texts") or []) !=
+                    list(current.get("texts") or [])) and (
+                    list(old.get("texts") or [])[:len(
+                        current.get("texts") or [])] ==
+                    list(current.get("texts") or [])
+                    or (old.get("last_at") or 0) >
+                    (current.get("last_at") or 0)):
+                current = dict(current)
+                current.update({
+                    "texts": list(old.get("texts") or []),
+                    "is_new": bool(old.get("is_new")),
+                    "last_at": old.get("last_at"),
+                    "urgent": bool(old.get("urgent"))})
+                if not current.get("msg_ids"):
+                    current.pop("batch_id", None)
+                data[sender] = current
+            elif cur_status != "pendiente" and \
+                    list(old.get("texts") or []) != \
+                    list(current.get("texts") or []):
+                current = dict(current)
+                legacy_next = {
+                    "texts": list(old.get("texts") or []),
+                    "msg_ids": [], "is_new": bool(old.get("is_new")),
+                    "last_at": old.get("last_at"),
+                    "urgent": bool(old.get("urgent"))}
+                if cur_status in ("procesando", "generado",
+                                  "enviando") and \
+                        not current.get("next"):
+                    current["next"] = legacy_next
+                else:
+                    orphaned = list(
+                        current.get("orphaned_batches") or [])
+                    orphaned.append(dict(
+                        legacy_next, status="pendiente",
+                        error="legacy_rollback_write_review"))
+                    current["orphaned_batches"] = orphaned
+                data[sender] = current
+    if status == "partial":
+        _queue_unknown("", "REVISAR: pending-batches con entradas "
+                           "malformadas en cuarentena; trabajo "
+                           "válido recuperado, revisar evidencia")
     for sender, saved in data.items():
-        if not isinstance(saved, dict) or not saved.get("texts"):
-            continue
         entry = {"id": 0, "received_at": _now_iso(),
                  "acknowledged": False, "delivery": {},
                  "replies": [], "reply": None, "restored": True}
         batch = {"texts": list(saved["texts"]),
+                 "msg_ids": list(saved.get("msg_ids") or []),
                  "is_new": bool(saved.get("is_new")),
                  "entry": entry, "entries": [entry],
                  "last_at": saved.get("last_at") or time.time(),
-                 "urgent": bool(saved.get("urgent")), "timer": None}
+                 "urgent": bool(saved.get("urgent")), "timer": None,
+                 "status": saved.get("status") or "pendiente",
+                 "attempts": int(saved.get("attempts") or 0),
+                 "owner": saved.get("owner"),
+                 "fence": int(saved.get("fence") or 0),
+                 "lease_until": saved.get("lease_until"),
+                 "progress_at": saved.get("progress_at"),
+                 "reply_texts": list(saved.get("reply_texts") or []),
+                 "sent_count": int(saved.get("sent_count") or 0),
+                 "message_ids": list(saved.get("message_ids") or []),
+                 "send_intents": copy.deepcopy(
+                     saved.get("send_intents") or []),
+                 "error": saved.get("error"),
+                 "_unknown_after_send": bool(
+                     saved.get("unknown_after_send")),
+                 "next": saved.get("next"),
+                 "orphaned_batches": saved.get(
+                     "orphaned_batches") or []}
+        batch["batch_id"] = saved.get("batch_id") or _batch_id(
+            sender, batch)
         with _lock:
             if sender in _pending_batches:
                 continue
             _pending_batches[sender] = batch
-        if batch["urgent"]:
+        if batch["status"] == "fallido_desconocido":
+            _queue_unknown(
+                sender, "REVISAR: batch con resultado desconocido "
+                        "tras reinicio, no reintentado: %s"
+                % " / ".join(batch["texts"])[:200])
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error=batch.get("error"))
+            continue
+        if batch["status"] in ("procesando", "generado", "enviando"):
+            lease = batch.get("lease_until") or 0
+            wait = max(0.0, lease - time.time()) \
+                if _batch_owner_alive(batch.get("owner")) else 0.0
+        elif batch["urgent"]:
             wait = 0.0
         else:
             wait = max(0.0, batch["last_at"] + _batch_wait_seconds()
                        - time.time())
-        timer = threading.Timer(wait, _flush_batch, args=(sender,))
-        timer.daemon = True
-        batch["timer"] = timer
-        timer.start()
+        if status != "legacy_malformed":
+            _arm_batch_timer(sender, wait)
+    if diverged and status != "legacy_malformed":
+        _save_pending_batches()
 
 
-def _flush_batch(sender):
-    """Send the reply for a collected batch of messages from a sender.
 
-    The ~55s collection wait happens on the batch timer, outside
-    the send lock, so one patient's wait never blocks another
-    conversation. The global send
-    lock then makes sure the bot never sends replies to two
-    conversations at once, so each conversation is answered on its
-    own, in turn.
-    """
-    with _send_lock:
-        _flush_batch_locked(sender)
-
-
-def _flush_batch_locked(sender):
+def _claim_batch(sender, batch):
+    """Claim durably and exclusively with a fencing token.
+    Every claim increments the fence; only the current
+    owner+fence may transition, generate effects or send. A live
+    owner is never displaced by claim alone (the watchdog fences
+    a demonstrably stalled owner first). Malformed journal or
+    non-durable claim: no processing."""
+    batch_id = batch.get("batch_id") or _batch_id(sender, batch)
+    batch["batch_id"] = batch_id
+    owner = "%d:%s:%d:%s" % (os.getpid(), _BOOT_ID,
+                             threading.get_ident(),
+                             secrets.token_hex(6))
+    prev_status = batch.get("status") or "pendiente"
+    new_status = prev_status if prev_status in (
+        "generado", "enviando") else "procesando"
+    try:
+        with _FileLock():
+            jstatus, journal = _batch_journal_status()
+            if jstatus == "malformed":
+                return False
+            rec = journal.get(batch_id) or {}
+            status = rec.get("status")
+            if rec.get("sender") and rec.get("sender") != sender:
+                return False
+            if status in ("completado", "fallido_desconocido"):
+                return False
+            if status == "pendiente" and rec.get("owner") and \
+                    _batch_owner_alive(rec.get("owner")) and \
+                    (rec.get("lease_until") is None
+                     or rec.get("lease_until") > time.time()):
+                return False
+            if status in ("procesando", "generado", "enviando"):
+                cur_owner = rec.get("owner")
+                if cur_owner and _batch_owner_alive(cur_owner):
+                    return False
+                if not cur_owner and \
+                        (rec.get("lease_until") or 0) > time.time():
+                    return False
+            fence = int(rec.get("fence") or 0) + 1
+            journal[batch_id] = {
+                "sender": sender, "status": new_status,
+                "owner": owner, "fence": fence,
+                "lease_until": time.time() + _BATCH_LEASE_SECONDS,
+                "progress_at": time.time(),
+                "attempts": int(rec.get("attempts") or 0) + 1,
+                "updated_at": _now_iso(), "error": None}
+            if not _atomic_write_json(
+                    _PROCESSED_BATCHES_FILE, journal):
+                return False
+    except _BatchLockUnavailable:
+        return False
+    batch["status"] = new_status
+    batch["owner"] = owner
+    batch["fence"] = fence
+    batch["lease_until"] = time.time() + _BATCH_LEASE_SECONDS
+    batch["progress_at"] = time.time()
+    batch["attempts"] = int(batch.get("attempts") or 0) + 1
+    batch.pop("_owner_lost", None)
     with _lock:
-        batch = _pending_batches.pop(sender, None)
-    _save_pending_batches()
-    if not batch or not batch["texts"]:
+        _pending_batches.setdefault(sender, batch)
+    if not _save_pending_batches(
+            guard=(sender, batch_id, owner, fence)):
+        _batch_journal_transition(batch_id, sender, "pendiente",
+                                  owner=owner, fence=fence,
+                                  error="pending_save_failed")
+        batch["owner"] = None
+        batch["status"] = prev_status
+        return False
+    return True
+
+
+
+def _batch_already_owned(batch):
+    owner = batch.get("owner")
+    if not owner or not batch.get("batch_id"):
+        return False
+    if _batch_owner_pid(owner) != os.getpid():
+        return False
+    rec = _batch_journal_read().get(batch["batch_id"]) or {}
+    return (rec.get("owner") == owner
+            and int(rec.get("fence") or 0)
+            == int(batch.get("fence") or 0)
+            and rec.get("status") in
+            ("procesando", "generado", "enviando"))
+
+
+
+def _start_batch_heartbeat(sender, batch):
+    """Renew the lease only while real progress is recent. A
+    hung flush stops renewing, becomes detectable as stalled,
+    and the watchdog can fence it; heartbeat alone never fakes
+    progress."""
+    stop = threading.Event()
+    batch["_heartbeat_stop"] = stop
+    owner, fence = batch.get("owner"), batch.get("fence")
+    batch_id = batch.get("batch_id")
+    def _beat():
+        while not stop.wait(max(
+                0.2, min(30.0, _BATCH_LEASE_SECONDS / 3.0))):
+            status = batch.get("status")
+            if status not in ("procesando", "generado", "enviando"):
+                continue
+            progress = batch.get("progress_at") or 0
+            if time.time() - progress > _batch_stale_seconds():
+                batch["_owner_stale"] = True
+                return
+            if not _batch_journal_transition(
+                    batch_id, sender, status, owner=owner,
+                    fence=fence, progress=False):
+                batch["_owner_lost"] = True
+                return
+            batch["lease_until"] = time.time() + _BATCH_LEASE_SECONDS
+    thread = threading.Thread(target=_beat, daemon=True)
+    thread.start()
+    return stop
+
+
+
+def _finish_batch(sender, batch, status, error=None):
+    """Finish only after the terminal journal transition is
+    durable and owner+fence checked. Both completado and
+    fallido_desconocido promote the next batch: an unknown batch
+    is quarantined for review, the conversation advances."""
+    batch.setdefault("batch_id", _batch_id(sender, batch))
+    owner, fence = batch.get("owner"), batch.get("fence")
+    rec = _batch_journal_read().get(batch["batch_id"]) or {}
+    journal_terminal = rec.get("status") in (
+        "completado", "fallido_desconocido")
+    if journal_terminal and (rec.get("status") != status
+                             or rec.get("owner") != owner
+                             or int(rec.get("fence") or 0)
+                             != int(fence or 0)):
+        # Terminal was reached by another owner/fence (watchdog):
+        # never report it as our own completion. Record the real
+        # status, alert, and promote next only if this batch is
+        # still current so the conversation advances.
+        status = rec.get("status")
+        error = error or "terminal_by_other_owner"
+        if not batch.get("finish_alerted"):
+            batch["finish_alerted"] = True
+            _queue_unknown(
+                sender, "REVISAR: batch ya terminal (%s) por otro "
+                        "propietario/fencing; no se reporta como "
+                        "propio y se promueve el siguiente: %s"
+                % (status,
+                   " / ".join(batch.get("texts") or [])[:200]))
+    if not journal_terminal and not _batch_journal_transition(
+            batch["batch_id"], sender, status, owner=owner,
+            fence=fence, error=error):
+        if not batch.get("finish_alerted"):
+            batch["finish_alerted"] = True
+            _queue_unknown(
+                sender, "REVISAR: no se pudo persistir el cierre "
+                        "del batch (%s); queda en %s sin retirar "
+                        "para recuperarlo sin duplicar: %s"
+                % (status, batch.get("status"),
+                   " / ".join(batch.get("texts") or [])[:200]))
+        batch["error"] = error or "finish_journal_write_failed"
+        _save_pending_batches()
+        with _lock:
+            current = _pending_batches.get(sender)
+        if current is batch:
+            _arm_batch_timer(sender, 15.0)
+        return False
+    batch["status"] = status
+    batch["error"] = error
+    batch.pop("finish_alerted", None)
+    promoted = None
+    with _lock:
+        current = _pending_batches.get(sender)
+        nxt = batch.get("next") if current is batch else None
+        if current is batch:
+            if nxt and nxt.get("texts"):
+                entry = {"id": 0, "received_at": _now_iso(),
+                         "acknowledged": False, "delivery": {},
+                         "replies": [], "reply": None}
+                promoted = {
+                    "texts": list(nxt["texts"]),
+                    "msg_ids": list(nxt.get("msg_ids") or []),
+                    "is_new": bool(nxt.get("is_new")),
+                    "entry": entry, "entries": [entry],
+                    "last_at": nxt.get("last_at") or time.time(),
+                    "urgent": bool(nxt.get("urgent")),
+                    "timer": None, "status": "pendiente",
+                    "fence": 0, "send_intents": []}
+                promoted["batch_id"] = _batch_id(sender, promoted)
+                _pending_batches[sender] = promoted
+            else:
+                _pending_batches.pop(sender, None)
+    saved = _save_pending_batches()
+    if promoted is not None:
+        _arm_batch_timer(sender, 0.0 if promoted.get("urgent")
+                         else _batch_wait_seconds())
+    return saved
+
+
+def _batch_watchdog_once(now=None):
+    """Detect and safely recover stalled batch owners.
+
+    A live owner with no progress past the stale threshold and an
+    expired lease is fenced (fence incremented, owner revoked):
+    if it later wakes, every journal transition, Meta send and
+    Docfav write checks the fence first and aborts. A batch with
+    an outstanding send intent or possible generation effects
+    becomes fallido_desconocido for review and its next batch is
+    promoted; a generado batch with no send intent is released
+    for recovery without regenerating. Never two owners: the
+    fence revocation is persisted under the cross-process lock
+    before any recovery is armed."""
+    now = now or time.time()
+    acted = []
+    with _lock:
+        batches = list(_pending_batches.items())
+    for sender, batch in batches:
+        if batch.get("status") not in ("procesando", "generado",
+                                       "enviando"):
+            continue
+        progress = batch.get("progress_at") or 0
+        lease = batch.get("lease_until") or 0
+        if now - progress <= _batch_stale_seconds() or lease > now:
+            continue
+        batch_id = batch.get("batch_id")
+        intents = batch.get("send_intents") or []
+        outstanding = any(i.get("status") in ("intent", "unknown")
+                          for i in intents)
+        if batch.get("status") == "generado" and not outstanding \
+                and int(batch.get("sent_count") or 0) == 0:
+            target = "generado"
+        else:
+            target = "fallido_desconocido"
+        if not _batch_journal_transition(
+                batch_id, sender, target, owner=None,
+                error="watchdog_stalled_owner_fenced",
+                force_fence=True):
+            continue
+        batch["_owner_lost"] = True
+        if batch_id not in _WATCHDOG_ALERTED:
+            _WATCHDOG_ALERTED.add(batch_id)
+            _queue_unknown(
+                sender, "REVISAR: propietario de batch bloqueado "
+                        "detectado y cercado (fencing); batch %s "
+                        "pasa a %s sin duplicar: %s"
+                % (str(batch_id)[:12], target,
+                   " / ".join(batch.get("texts") or [])[:200]))
+        _audit_persistence(_PROCESSED_BATCHES_FILE,
+                           "watchdog_fenced", str(batch_id))
+        if target == "fallido_desconocido":
+            batch["owner"] = None
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error="watchdog_stalled_owner")
+        else:
+            batch["owner"] = None
+            batch["fence"] = int(batch.get("fence") or 0) + 1
+            _save_pending_batches()
+            _arm_batch_timer(sender, 0.0)
+        acted.append((sender, batch_id, target))
+    return acted
+
+def _batch_watchdog_loop():
+    while True:
+        try:
+            _batch_watchdog_once()
+        except Exception:
+            pass
+        time.sleep(30.0)
+
+_watchdog_started = False
+def _start_batch_watchdog():
+    global _watchdog_started
+    if _watchdog_started:
         return
-    # If Agustin took over this conversation while the batch was
-    # waiting (he replied manually in the window), do NOT send: the
-    # conversation is his for 24h.
-    if _is_human_takeover(sender):
+    _watchdog_started = True
+    threading.Thread(target=_batch_watchdog_loop,
+                     daemon=True).start()
+
+
+
+def _flush_batch(sender, generation=None):
+    """Per-patient lock: this conversation is sequential, other
+    patients proceed in parallel. The durable claim/fence
+    serializes the same conversation across processes."""
+    with _patient_lock(sender):
+        _flush_batch_locked(sender, generation)
+
+
+def _flush_batch_locked(sender, generation=None):
+    with _lock:
+        _batch_ref = _pending_batches.get(sender)
+    try:
+        _flush_batch_locked_inner(sender, generation)
+    finally:
+        if _batch_ref is not None:
+            _stop = _batch_ref.pop("_heartbeat_stop", None)
+            if _stop is not None:
+                _stop.set()
+
+
+def _flush_batch_locked_inner(sender, generation=None):
+    with _lock:
+        batch = _pending_batches.get(sender)
+        if batch is not None and generation is not None and \
+                batch.get("timer_generation") != generation and \
+                batch.get("status") == "pendiente":
+            return  # stale timer; a newer message re-armed it
+    if not batch or not batch.get("texts"):
+        return
+    batch.setdefault("batch_id", _batch_id(sender, batch))
+    if batch.get("status") == "fallido_desconocido":
+        _finish_batch(sender, batch, "fallido_desconocido",
+                      error=batch.get("error"))
+        return
+    if _drain_enabled() and \
+            (batch.get("status") or "pendiente") == "pendiente":
+        return  # retained durable intake; no new claim in drain
+    _THREAD_CTX.deadline = time.time() + _message_deadline_seconds()
+    _THREAD_CTX.batch_guard = (sender, batch)
+    try:
+        _flush_batch_body(sender, batch)
+    finally:
+        _THREAD_CTX.deadline = None
+        _THREAD_CTX.batch_guard = None
+
+def _flush_batch_body(sender, batch):
+    # Recovery of a generated reply: resume sending unsent texts
+    # without regenerating (no repeated effects).
+    resuming = bool(batch.get("reply_texts")) and \
+        batch.get("status") in ("generado", "enviando", "procesando")
+    if _is_human_takeover(sender) or _env("BOT_PAUSED") == "1":
         for _t in batch["texts"]:
             _register_reminder_reply_silently(sender, _t)
+        reply = {"to": sender, "text": None, "sent": False,
+                 "skipped": "human_takeover",
+                 "dry_run": _env("DRY_RUN") == "1"}
         entry = batch["entry"]
-        reply = {
-            "to": sender,
-            "text": None,
-            "sent": False,
-            "skipped": "human_takeover",
-            "dry_run": _env("DRY_RUN") == "1",
-        }
         with _lock:
             entry.setdefault("replies", []).append(reply)
             entry["reply"] = reply
+        _finish_batch(sender, batch, "completado")
         return
-    combined = "\n".join(batch["texts"])
-    # A fresh conversation (24h reset) starts with a fresh state, so
-    # the greeting goes out exactly once for it.
-    state = _fresh_state() if batch["is_new"] else _get_state(sender)
-    # Docfav patient check (Agustin, 10 December 2026): the bot MUST
-    # know whether this sender is already a patient BEFORE replying.
-    # No reply goes out before the lookup finishes - the reply waits
-    # the few seconds the check takes. If the check fails, the
-    # conversation falls back to treating them as a new patient.
-    state = _ensure_docfav_checked(sender, state)
-    texts, state, engine = _generate_replies_routed(
-        combined, state, sender=sender)
-    # Land roughly 1 minute after the patient's LAST message
-    # (55s batch + 0-5s human delay): generation time counts
-    # toward the total, it does not add on top of it. Urgent
-    # batches skip the wait entirely.
-    last_at = batch.get("last_at")
-    if last_at and not batch.get("urgent"):
-        target = last_at + _batch_wait_seconds() + _human_delay_seconds()
-        wait = target - time.time()
-        if wait > 0:
-            time.sleep(wait)
-    if _is_human_takeover(sender):
-        return
-    # Messages that arrived while this reply was being generated
-    # (after the batch timer fired) must not get a separate,
-    # context-less reply: merge everything back into one batch
-    # and wait again from their last message (~1 minute rule).
-    # An urgent late message merges too and flushes at once.
-    with _lock:
-        pending = _pending_batches.get(sender)
-        if pending and pending.get("texts"):
-            pending["texts"] = batch["texts"] + pending["texts"]
-            pending["is_new"] = batch["is_new"] or pending["is_new"]
-            pending.setdefault("entries", [pending["entry"]])
-            pending["entries"] = (
-                batch.get("entries", [batch["entry"]])
-                + pending["entries"])
-            if batch.get("urgent"):
-                pending["urgent"] = True
-            old_timer = pending.get("timer")
-            if pending.get("urgent"):
-                wait = 0.0
-            else:
-                wait = max(0.0, pending.get("last_at", time.time())
-                           + _batch_wait_seconds() - time.time())
-            timer = threading.Timer(wait, _flush_batch, args=(sender,))
-            timer.daemon = True
-            pending["timer"] = timer
-            if old_timer is not None:
-                old_timer.cancel()
-            timer.start()
+    # Every path that generates or sends holds a durable,
+    # exclusive claim first - including recovery of a generado/
+    # enviando batch, which a second process must not resume
+    # while the first owner is alive. The only exception is
+    # re-verified ownership from our own earlier claim (retry
+    # after a finish that could not persist).
+    if not _batch_already_owned(batch) and \
+            not _claim_batch(sender, batch):
+        journal = _batch_journal_read()
+        status = (journal.get(batch["batch_id"]) or {}).get("status")
+        if status == "completado":
+            _finish_batch(sender, batch, "completado")
+        elif status == "fallido_desconocido":
+            _finish_batch(sender, batch, "fallido_desconocido")
+        else:
+            # Claim not durable, lock unavailable, or a live
+            # owner elsewhere: keep the batch in its current
+            # state (pendiente, or generado/enviando with its
+            # reply_texts/sent_count - never downgraded to a
+            # regenerating pendiente) and retry later. Never
+            # process unclaimed.
+            if not batch.get("claim_alerted"):
+                batch["claim_alerted"] = True
+                _queue_unknown(
+                    sender, "REVISAR: no se pudo reclamar el batch "
+                            "de forma persistente y exclusiva; "
+                            "queda en %s sin procesar: %s"
+                    % (batch.get("status"),
+                       " / ".join(batch["texts"])[:200]))
             _save_pending_batches()
+            _arm_batch_timer(sender, 15.0)
+        return
+    _start_batch_heartbeat(sender, batch)
+    if batch.get("_unknown_after_send"):
+        _finish_batch(sender, batch, "fallido_desconocido",
+                      error="journal_write_failed_after_send")
+        return
+    if resuming and int(batch.get("sent_count") or 0) >= \
+            len(batch.get("reply_texts") or []):
+        # Everything was already sent; only the finish was
+        # interrupted. Finish without sending anything again.
+        _finish_batch(sender, batch, "completado")
+        return
+    if resuming:
+        texts = list(batch["reply_texts"])
+        state = _get_state(sender)
+        engine = "recovery"
+    else:
+        combined = "\n".join(batch["texts"])
+        state = _fresh_state() if batch["is_new"] else _get_state(sender)
+        try:
+            state = _ensure_docfav_checked(sender, state)
+            texts, state, engine = _generate_replies_routed(
+                combined, state, sender=sender)
+        except Exception as exc:
+            _queue_unknown(
+                sender, "REVISAR: fallo generando respuesta, "
+                        "resultado desconocido, no reintentado: %s"
+                % " / ".join(batch["texts"])[:200])
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error=repr(exc)[:300])
             return
-    state["last_activity"] = _now_iso()
-    # Transcript: patient messages now; bot replies ONLY after Meta
-    # confirms each send (23 Dec 2026 audit: history must never
-    # claim a reply was sent when it was not).
-    for t in batch["texts"]:
-        _history_append(state, "patient", t)
-    _set_state(sender, state)
-    # Multi-topic replies: one short message per topic, in order, with
-    # a short human pause between them - never one long mixed reply.
-    reply = {
-        "to": sender,
-        "texts": texts,
-        "sent_texts": [],
-        "text": "\n\n".join(texts),
-        "sent": True,
-        "engine": engine,
-        "dry_run": _env("DRY_RUN") == "1",
-        "message_ids": [],
-    }
-    for i, text in enumerate(texts):
+        batch["reply_texts"] = list(texts)
+        batch["sent_count"] = 0
+        batch["message_ids"] = []
+        batch["send_intents"] = []
+        batch["status"] = "generado"
+        batch["progress_at"] = time.time()
+        if batch.get("_owner_lost") or \
+                not _save_pending_batches() or \
+                not _batch_journal_transition(
+                    batch["batch_id"], sender, "generado",
+                    owner=batch.get("owner"),
+                    fence=batch.get("fence")):
+            # Reply generated but its state is not durable, or
+            # ownership was lost: send nothing now. The batch
+            # stays generado with reply_texts in memory/pending
+            # state and the retry resumes sending from
+            # sent_count without regenerating (no repeated
+            # booking/move/cancel effects).
+            if not batch.get("claim_alerted"):
+                batch["claim_alerted"] = True
+                _queue_unknown(
+                    sender, "REVISAR: respuesta generada sin "
+                            "journal persistente; no enviada "
+                            "para no duplicar, queda generado: "
+                    + " / ".join(batch["texts"])[:200])
+            _arm_batch_timer(sender, 15.0)
+            return
+        last_at = batch.get("last_at")
+        if last_at and not batch.get("urgent"):
+            target = last_at + _batch_wait_seconds() + _human_delay_seconds()
+            wait = target - time.time()
+            if wait > 0:
+                time.sleep(wait)
+        if _is_human_takeover(sender) or _env("BOT_PAUSED") == "1":
+            _finish_batch(sender, batch, "completado")
+            return
+        state["last_activity"] = _now_iso()
+        for t in batch["texts"]:
+            _history_append(state, "patient", t)
+        _set_state(sender, state)
+    reply = {"to": sender, "texts": texts,
+             "sent_texts": list(texts[:batch.get("sent_count") or 0]),
+             "text": "\n\n".join(texts), "sent": True,
+             "engine": engine, "dry_run": _env("DRY_RUN") == "1",
+             "message_ids": list(batch.get("message_ids") or [])}
+    for i in range(int(batch.get("sent_count") or 0), len(texts)):
+        text = texts[i]
+        intents = batch.setdefault("send_intents", [])
+        intent = next((x for x in intents
+                       if x.get("index") == i), None)
+        if intent is not None and intent.get("status") in (
+                "intent", "unknown"):
+            # Crash after persisting intent (Meta may have
+            # accepted): unknown, never resent. Quarantine this
+            # batch for review and promote the next one.
+            intent["status"] = "unknown"
+            reply["sent"] = False
+            reply["error"] = "send_outcome_unknown"
+            _queue_unknown(
+                sender, "REVISAR: envío con resultado desconocido "
+                        "tras interrupción; no reenviado: %s" % text)
+            _save_pending_batches()
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error="send_outcome_unknown")
+            break
+        if intent is not None and intent.get("status") == "accepted":
+            batch["sent_count"] = i + 1
+            continue
         if i > 0:
             time.sleep(random.uniform(2, 4))
-        ok, result = _send_whatsapp(sender, text)
-        if ok:
-            if result:
-                reply["message_ids"].append(result)
-                with _lock:
-                    _bot_sent_ids.add(result)
-            _history_append(state, "bot", text)
-            reply["sent_texts"].append(text)
-            _set_state(sender, state)
-        if not ok:
+        batch["status"] = "enviando"
+        batch["progress_at"] = time.time()
+        intent = {"index": i, "status": "intent",
+                  "attempt_id": secrets.token_hex(8),
+                  "started_at": _now_iso(), "message_id": None}
+        intents[:] = [x for x in intents if x.get("index") != i]
+        intents.append(intent)
+        guard = (sender, batch["batch_id"], batch.get("owner"),
+                 batch.get("fence"))
+        if batch.get("_owner_lost") or _deadline_exceeded() or \
+                not _batch_guard_ok(sender, batch) or \
+                not _save_pending_batches(guard=guard) or \
+                not _batch_journal_transition(
+                    batch["batch_id"], sender, "enviando",
+                    owner=batch.get("owner"),
+                    fence=batch.get("fence")):
+            # Intent not durable / fenced out / deadline: do not
+            # send. Remove the unpersisted intent so recovery
+            # can send this text exactly once later.
+            intents.remove(intent)
+            if not batch.get("claim_alerted"):
+                batch["claim_alerted"] = True
+                _queue_unknown(
+                    sender, "REVISAR: envío detenido sin intención "
+                            "persistente/propietario verificado; "
+                            "queda enviando sin duplicar")
+            _save_pending_batches()
+            _arm_batch_timer(sender, 15.0)
+            return
+        ok, result, outcome = _send_whatsapp_classified(sender, text)
+        batch["progress_at"] = time.time()
+        if outcome == "desconocido":
+            intent["status"] = "unknown"
+            intent["error"] = str(result)[:300]
             reply["sent"] = False
             reply["error"] = result
             _queue_unknown(
-                sender,
-                "REVISAR: no se pudo enviar la respuesta de Alba "
-                "por WhatsApp: %s" % text)
+                sender, "REVISAR: envío a Meta con resultado "
+                        "desconocido; pudo haber sido aceptado, "
+                        "no reenviado: %s" % text)
+            _save_pending_batches()
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error="send_outcome_unknown")
             break
+        if not ok:
+            intent["status"] = "failed"
+            intent["error"] = str(result)[:300]
+            reply["sent"] = False
+            reply["error"] = result
+            _queue_unknown(
+                sender, "REVISAR: no se pudo enviar la respuesta "
+                        "de Alba por WhatsApp: %s" % text)
+            _save_pending_batches()
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error=str(result)[:300])
+            break
+        intent["status"] = "accepted"
+        intent["message_id"] = result
+        if result:
+            reply["message_ids"].append(result)
+            batch["message_ids"].append(result)
+            with _lock:
+                _bot_sent_ids.add(result)
+        _history_append(state, "bot", text)
+        reply["sent_texts"].append(text)
+        _set_state(sender, state)
+        batch["sent_count"] = i + 1
+        if not _save_pending_batches(guard=guard) or \
+                not _batch_journal_transition(
+                    batch["batch_id"], sender, "enviando",
+                    owner=batch.get("owner"),
+                    fence=batch.get("fence")):
+            batch["_unknown_after_send"] = True
+            _queue_unknown(
+                sender, "REVISAR: envío aceptado sin registro "
+                        "persistente, resultado desconocido")
+            _finish_batch(sender, batch, "fallido_desconocido",
+                          error="journal_write_failed_after_send")
+            return
+    else:
+        _finish_batch(sender, batch, "completado")
     entry = batch["entry"]
     with _lock:
         for e in batch.get("entries", [entry]):
@@ -15816,12 +19014,10 @@ def _flush_batch_locked(sender):
             e["reply"] = reply
     try:
         with open(LOG_FILE, "a") as f:
-            f.write(json.dumps(
-                {"id": entry["id"], "reply": reply},
-                ensure_ascii=False) + "\n")
+            f.write(json.dumps({"id": entry["id"], "reply": reply},
+                               ensure_ascii=False) + "\n")
     except OSError:
         pass
-
 
 def _process_delivery(entry):
     """Collect one delivery into its sender's batch; reply once, later.
@@ -15878,7 +19074,7 @@ def _process_delivery(entry):
             # treatment decision), derived to Agustin to see and
             # answer himself; Alba does not continue the chat.
             caption = _non_text_caption(data, msg_id)
-            state = _get_state(sender)
+            state = _contextual_interpret(caption or "[foto]", _get_state(sender), sender)
             topic = state.get("topic")
             context = caption or (
                 "tema en curso: %s" % topic if topic else "sin texto")
@@ -15892,9 +19088,15 @@ def _process_delivery(entry):
             reply = {"to": sender, "text": None, "sent": False,
                      "skipped": "photo_derived",
                      "needs_manual_reply": True}
-            if _env("BOT_PAUSED") != "1":
-                with _send_lock:
-                    ok, result = _send_whatsapp(sender, PHOTO_REPLY)
+            if _env("BOT_PAUSED") != "1" and not _drain_enabled():
+                with _patient_lock(sender):
+                    ok, result, outcome = \
+                        _send_whatsapp_classified(sender, PHOTO_REPLY)
+                if outcome == "desconocido":
+                    _queue_unknown(
+                        sender, "REVISAR: respuesta a foto con "
+                                "resultado desconocido; Meta pudo "
+                                "haberla aceptado, no reenviada")
                 if ok:
                     reply = {"to": sender, "texts": [PHOTO_REPLY],
                              "text": PHOTO_REPLY, "sent": True,
@@ -15994,28 +19196,63 @@ def _process_delivery(entry):
                 entry.setdefault("replies", []).append(reply)
                 entry["reply"] = reply
             continue
+        # Append in arrival order under the lock. A batch already
+        # being processed is never mutated: the new message goes
+        # to the queued next batch of the same conversation and
+        # is promoted, in order, when the current one completes.
         with _lock:
             batch = _pending_batches.get(sender)
-            if batch is None:
-                batch = {"texts": [], "is_new": is_new, "entry": entry,
-                         "timer": None}
+            if batch is not None and \
+                    batch.get("status") == "fallido_desconocido":
+                # Unknown batch is quarantined in the journal;
+                # the conversation advances with a fresh batch.
+                _old_next = batch.get("next") or {}
+                batch = {"texts": list(_old_next.get("texts") or []),
+                         "msg_ids": list(_old_next.get("msg_ids") or []),
+                         "is_new": is_new, "entry": entry,
+                         "entries": [entry], "timer": None,
+                         "status": "pendiente", "fence": 0,
+                         "send_intents": []}
                 _pending_batches[sender] = batch
-            batch["texts"].append(text)
-            batch["last_at"] = time.time()
-            if _is_urgent_text(text):
-                batch["urgent"] = True
-            old_timer = batch["timer"]
-            # Clear urgency: answer/derive at once, never make it
-            # wait the ~1 minute collection window.
-            wait = 0.0 if batch.get("urgent") else _batch_wait_seconds()
-            timer = threading.Timer(
-                wait, _flush_batch, args=(sender,))
-            timer.daemon = True
-            batch["timer"] = timer
-            if old_timer is not None:
-                old_timer.cancel()
-            timer.start()
-        _save_pending_batches()
+            if batch is not None and batch.get("status") in (
+                    "procesando", "generado", "enviando"):
+                nxt = batch.get("next") or {
+                    "texts": [], "msg_ids": [], "is_new": is_new,
+                    "last_at": time.time(), "urgent": False}
+                nxt["texts"].append(text)
+                if msg_id:
+                    nxt["msg_ids"].append(msg_id)
+                nxt["last_at"] = time.time()
+                if _is_urgent_text(text):
+                    nxt["urgent"] = True
+                batch["next"] = nxt
+                _queued = True
+            else:
+                _queued = False
+                if batch is None:
+                    batch = {"texts": [], "msg_ids": [],
+                             "is_new": is_new, "entry": entry,
+                             "entries": [entry], "timer": None,
+                             "status": "pendiente"}
+                    _pending_batches[sender] = batch
+                batch["texts"].append(text)
+                if msg_id:
+                    batch.setdefault("msg_ids", []).append(msg_id)
+                batch.setdefault("entries", [entry])
+                if entry not in batch["entries"]:
+                    batch["entries"].append(entry)
+                batch["last_at"] = time.time()
+                batch["batch_id"] = _batch_id(sender, batch)
+                if _is_urgent_text(text):
+                    batch["urgent"] = True
+                _wait = 0.0 if batch.get("urgent") \
+                    else _batch_wait_seconds()
+        if not _save_pending_batches():
+            _queue_unknown(
+                sender, "REVISAR: batch no persistido al recibir; "
+                        "queda en memoria y se reintenta al reclamar")
+        if not _queued:
+            _arm_batch_timer(sender, _wait)
 
 
 def _store_delivery(data):
@@ -16039,13 +19276,294 @@ def _store_delivery(data):
     return entry
 
 
+def _state_file_valid(path, raw):
+    """True only when the current file content is fully valid for
+    its known state schema. A merely parseable JSON with invalid
+    entries does not count as quarantine recovery."""
+    if not raw or not raw.strip():
+        return False
+    if path.endswith(".jsonl"):
+        try:
+            return all(isinstance(json.loads(line), dict)
+                       for line in raw.decode("utf-8").splitlines()
+                       if line.strip())
+        except (ValueError, UnicodeDecodeError):
+            return False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    base = os.path.basename(path)
+    kind = {"pending-batches.json": "pending",
+            "processed-batches.json": "journal",
+            "reminders.json": "reminders",
+            "conversations.json": "states"}.get(base)
+    if kind is None:
+        return isinstance(data, (dict, list))
+    if kind == "journal" and isinstance(data, list):
+        return all(isinstance(k, str) for k in data)
+    if not isinstance(data, dict):
+        return False
+    validator = {"pending": _valid_batch_record,
+                 "reminders": _valid_reminder_record,
+                 "states": _valid_state_record,
+                 "journal": _valid_journal_record}[kind]
+    return all(validator(v) for v in data.values())
+
+
+def _persistence_audit_events():
+    events = []
+    audit = os.path.join(STATE_DIR, "persistence-audit.jsonl")
+    try:
+        with open(audit) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    events.append(rec)
+    except OSError:
+        pass
+    return events
+
+
+def _record_incident_recovery(kind, ident, path):
+    """Audit a recovery once. The incident stays visible as
+    recovered; it is never silently erased."""
+    key = (kind, str(ident))
+    if key in _RECOVERED_INCIDENTS:
+        return
+    already = any(
+        e.get("event") == kind + "_recovered"
+        and str(ident) in str(e.get("detail") or "")
+        for e in _persistence_audit_events())
+    _RECOVERED_INCIDENTS.add(key)
+    if not already:
+        _audit_persistence(path, kind + "_recovered",
+                           "recovered %s" % (ident,))
+
+
+def _initialize_compat_state():
+    """Startup migration: authoritative files + legacy
+    projections + manifest exist before traffic, without
+    overwriting malformed evidence. Reminders are migrated
+    from disk without starting sends."""
+    try:
+        status, data, _legacy, _diverged = _read_compat_pair(
+            REMINDERS_FILE, "reminders",
+            _legacy_reminders_projection)
+        if status not in ("malformed", "legacy_malformed"):
+            with _FileLock():
+                _write_authoritative_projection(
+                    _authoritative_path(REMINDERS_FILE), data,
+                    REMINDERS_FILE,
+                    _legacy_reminders_projection(data))
+    except Exception:
+        pass
+    try:
+        _save_states()
+    except Exception:
+        pass
+    try:
+        _save_pending_batches()
+    except Exception:
+        pass
+    try:
+        with _FileLock():
+            jstatus, _journal = _batch_journal_status()
+            if jstatus == "missing":
+                _atomic_write_json(_PROCESSED_BATCHES_FILE, {})
+            _write_compat_manifest_locked()
+    except Exception:
+        pass
+
+
+def _operational_status():
+    """Alba operational state, separate from process liveness.
+
+    Active incidents stay visible until evidence shows recovery:
+    a quarantined file must be replaced by fully valid content,
+    a watchdog-fenced batch must reach completado. Recoveries are
+    audited once and reported as recovered, never hidden. This
+    status must never drive Render restarts: restarting repairs
+    neither a malformed file nor an unknown outcome."""
+    events = _persistence_audit_events()
+    recovered_events = {
+        (str(e.get("event") or "").replace("_recovered", ""),
+         str(e.get("detail") or "")) for e in events
+        if str(e.get("event") or "").endswith("_recovered")}
+
+    quarantines, quarantines_recovered = [], []
+    seen_q = set()
+    with _QUARANTINE_LOCK:
+        qpaths = {k: v for k, v in _QUARANTINED_PATHS.items()
+                  if not k.endswith(":file")}
+        qfiles = {k[:-5]: v for k, v in _QUARANTINED_PATHS.items()
+                  if k.endswith(":file")}
+    # Incidents from before a restart, known only via audit.
+    for e in events:
+        if e.get("event") != "quarantined":
+            continue
+        detail = str(e.get("detail") or "")
+        digest = ""
+        for part in detail.split():
+            if part.startswith("digest="):
+                digest = part[7:]
+        base = str(e.get("path") or "")
+        path = os.path.join(STATE_DIR, base)
+        if path not in qpaths and digest:
+            qpaths[path] = digest
+    for path, digest in sorted(qpaths.items()):
+        if (path, digest) in seen_q:
+            continue
+        seen_q.add((path, digest))
+        entry = {"path": os.path.basename(path),
+                 "digest": str(digest)[:12],
+                 "quarantine_file": (
+                     os.path.basename(qfiles[path])
+                     if qfiles.get(path) else None)}
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            entry["state"] = "active_original_missing"
+            quarantines.append(entry)
+            continue
+        current = hashlib.sha256(raw).hexdigest()
+        if current == digest:
+            entry["state"] = "active_malformed_persistent"
+            quarantines.append(entry)
+        elif _state_file_valid(path, raw):
+            _record_incident_recovery("quarantine", digest, path)
+            entry["state"] = "recovered_valid_replacement"
+            quarantines_recovered.append(entry)
+        else:
+            entry["state"] = "active_replacement_still_invalid"
+            quarantines.append(entry)
+
+    journal = _batch_journal_read()
+    watchdog_ids = set(_WATCHDOG_ALERTED)
+    for e in events:
+        if e.get("event") == "watchdog_fenced":
+            watchdog_ids.add(str(e.get("detail") or ""))
+    watchdog, watchdog_recovered, unknown_batches = [], [], []
+    for batch_id in sorted(x for x in watchdog_ids if x):
+        rec = journal.get(batch_id) or {}
+        status = rec.get("status")
+        entry = {"batch_id": batch_id, "status": status,
+                 "sender": rec.get("sender"),
+                 "error": rec.get("error")}
+        if status == "completado":
+            _record_incident_recovery(
+                "watchdog", batch_id, _PROCESSED_BATCHES_FILE)
+            entry["state"] = "recovered_completed"
+            watchdog_recovered.append(entry)
+        elif status == "fallido_desconocido":
+            entry["state"] = "active_unknown_outcome"
+            watchdog.append(entry)
+        elif status in ("pendiente", "procesando", "generado",
+                        "enviando"):
+            entry["state"] = "active_recovering"
+            watchdog.append(entry)
+        else:
+            entry["state"] = "active_unresolved_no_journal_record"
+            watchdog.append(entry)
+    for batch_id, rec in sorted(journal.items()):
+        if isinstance(rec, dict) and \
+                rec.get("status") == "fallido_desconocido":
+            unknown_batches.append({
+                "batch_id": batch_id, "sender": rec.get("sender"),
+                "status": "fallido_desconocido",
+                "error": rec.get("error"),
+                "updated_at": rec.get("updated_at")})
+    with _lock:
+        for sender, batch in list(_pending_batches.items()):
+            if batch.get("status") == "fallido_desconocido" and \
+                    batch.get("batch_id") not in [
+                        u["batch_id"] for u in unknown_batches]:
+                unknown_batches.append({
+                    "batch_id": batch.get("batch_id"),
+                    "sender": sender,
+                    "status": "fallido_desconocido",
+                    "error": batch.get("error"),
+                    "updated_at": None})
+
+    config_problems = []
+    if _env("REQUIRE_META_APP_SECRET") == "1" and not (
+            _env("META_APP_SECRET")
+            or _env("WHATSAPP_APP_SECRET")):
+        config_problems.append("META_APP_SECRET missing "
+                               "(REQUIRE_META_APP_SECRET=1): "
+                               "webhooks are rejected")
+    if not _queue_key():
+        config_problems.append("QUEUE_KEY missing: operational "
+                               "and queue endpoints are closed")
+    if not _verify_token():
+        config_problems.append("WEBHOOK_VERIFY_TOKEN missing: "
+                               "Meta webhook verification fails")
+
+    drain_enabled, drain_source, drain_error = _drain_mode()
+    gate = _drain_gate_two_readings(interval_seconds=0)
+    compat_blockers = [
+        b for b in gate["blockers"]
+        if "diverged" in b or "malformed" in b
+        or "quarantine" in b or "manifest" in b
+        or "persistence" in b or b.endswith("_missing")]
+    degraded = bool(quarantines or watchdog or unknown_batches
+                    or config_problems or compat_blockers
+                    or drain_error)
+    return {
+        "status": "degraded" if degraded else "normal",
+        "liveness": "ok",
+        "paused": _env("BOT_PAUSED") == "1",
+        "drain": {
+            "enabled": drain_enabled,
+            "source": drain_source,
+            "error": drain_error,
+            "gate_ready": gate["ready"],
+            "gate_blockers": gate["blockers"],
+            "readings_match": gate["readings_match"],
+            "retained_pendiente":
+                gate["second"]["retained_pendiente"],
+            "unsafe_batch_ids":
+                gate["second"]["unsafe_batch_ids"],
+            "unsafe_reminder_keys":
+                gate["second"]["unsafe_reminder_keys"],
+            "manifest_generation":
+                gate["second"]["manifest_generation"],
+        },
+        "quarantines_active": quarantines,
+        "quarantines_recovered": quarantines_recovered,
+        "watchdog_active": watchdog,
+        "watchdog_recovered": watchdog_recovered,
+        "unknown_batches": unknown_batches,
+        "config_problems": config_problems,
+        "checked_at": _now_iso(),
+        "boot": _BOOT_ID,
+    }
+
+
+
 def dispatch_get(path, query):
     """Core GET handler. Returns (status, content_type, body_bytes)."""
     if path == "/health":
-        if _env("REQUIRE_META_APP_SECRET") == "1" and not (
-                _env("META_APP_SECRET") or _env("WHATSAPP_APP_SECRET")):
-            return 503, "text/plain", b"error: META_APP_SECRET missing"
+        # Liveness only (Agustin, 1 Jan 2027): the process is
+        # alive and serving HTTP. Quarantine, watchdog, unknown
+        # batches and configuration problems are operational
+        # state (see /health/operativo); failing liveness for
+        # them would make Render restart a recoverable service
+        # and could loop on a persistent malformed file.
         return 200, "text/plain", b"ok"
+    if path == "/health/operativo":
+        expected = _queue_key()
+        given = query.get("key", [""])[0]
+        if not expected or not hmac.compare_digest(given, expected):
+            return 401, "text/plain", b"unauthorized"
+        status = _operational_status()
+        code = 503 if status["status"] == "degraded" else 200
+        return code, "application/json", json.dumps(
+            status, ensure_ascii=False).encode()
     if path == "/webhook":
         mode = query.get("hub.mode", [""])[0]
         token = query.get("hub.verify_token", [""])[0]
@@ -16248,6 +19766,39 @@ def dispatch_post(path, query, raw, headers=None):
         threading.Thread(
             target=_process_delivery, args=(entry,), daemon=True).start()
         return 200, "text/plain", b"EVENT_RECEIVED"
+    if path == "/drain":
+        # Operator drain toggle, queue-key protected. Enabling
+        # retains durable intake and stops new claims/reminder
+        # sends while active work finishes/classifies. Disabling
+        # re-arms retained pendiente batches. No Render change.
+        expected = _queue_key()
+        given = query.get("key", [""])[0]
+        if not expected or not hmac.compare_digest(given, expected):
+            return 401, "text/plain", b"unauthorized"
+        if not isinstance(data.get("enabled"), bool):
+            return 400, "application/json", json.dumps(
+                {"ok": False,
+                 "error": "need {\"enabled\": bool}"}).encode()
+        ok, error = _set_drain_mode(data["enabled"])
+        if not ok:
+            return 409, "application/json", json.dumps(
+                {"ok": False, "error": error}).encode()
+        with _lock:
+            batches = list(_pending_batches.items())
+        for sender, batch in batches:
+            if (batch.get("status") or "pendiente") != "pendiente":
+                continue
+            if data["enabled"]:
+                _arm_batch_timer(sender, 0.0)  # cancels in drain
+            else:
+                wait = 0.0 if batch.get("urgent") else max(
+                    0.0, (batch.get("last_at") or time.time())
+                    + _batch_wait_seconds() - time.time())
+                _arm_batch_timer(sender, wait)
+        status = _operational_status()
+        return 200, "application/json", json.dumps(
+            {"ok": True, "drain": status["drain"]},
+            ensure_ascii=False).encode()
     if path == "/approve":
         # Approve a queued unknown question: body {"id": <int>,
         # "reply": "<approved reply text>"}. Saves the answer
@@ -16391,9 +19942,11 @@ def application(environ, start_response):
 
 
 _load_pending_batches()
+_initialize_compat_state()
 
 
 if __name__ == "__main__":
     _start_reminders_thread()
+    _start_batch_watchdog()
     port = int(os.environ.get("PORT", "8000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

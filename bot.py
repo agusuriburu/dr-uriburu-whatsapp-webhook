@@ -2343,7 +2343,11 @@ def _set_state(sender, state):
 # discussed, which questions were already asked, and whether the
 # bot already greeted. A 24h reset starts a fresh state, so the
 # history of a finished conversation is never carried into a new one.
-_HISTORY_MAX = 40
+# Whole open conversation in memory (Agustin, 31 Dec 2026:
+# "nunca dejar de tener en memoria toda conversación anterior
+# para contextualizar"). 200 turns covers any real WhatsApp
+# booking conversation; the 24h reset still starts fresh.
+_HISTORY_MAX = 200
 
 
 def _history_append(state, role, text):
@@ -2635,6 +2639,47 @@ def _remember_known_facts(state, text):
                 _known.append(_z)
         state["zones"] = _known
         facts["zones"] = _known
+    # Whole-conversation memory (Agustin, 31 Dec 2026): every
+    # datum she already gave anywhere in the open conversation
+    # is known data and is never re-asked - daypart, Botox
+    # zones named in her own words, and her full name included,
+    # not only form fields. Latest explicit wording wins.
+    _patient_texts = [
+        e.get("text") or "" for e in state.get("history") or []
+        if isinstance(e, dict) and e.get("role") == "patient"]
+    if text:
+        _patient_texts.append(text)
+    for _pt in _patient_texts:
+        _pn = _norm(_non_form_text(_pt))
+        _part_said = _part_of_day(_pn)
+        if _part_said:
+            facts["part"] = _part_said
+        for _z in _named_zones(_pn):
+            if ("no " + _z) in _pn:
+                continue
+            _known = list(state.get("zones") or [])
+            if _z not in _known:
+                _known.append(_z)
+            state["zones"] = _known
+            facts["zones"] = _known
+        _m_name = re.search(
+            r"\b(?:me llamo|mi nombre es|my name is)\s+"
+            r"([A-Za-zñáéíóúüÑÁÉÍÓÚÜ]+"
+            r"(?: [A-Za-zñáéíóúüÑÁÉÍÓÚÜ]+){1,3})",
+            _non_form_text(_pt), re.IGNORECASE)
+        if _m_name:
+            facts["full_name"] = _m_name.group(1).title()
+    if facts.get("form_name") and not facts.get("full_name"):
+        facts["full_name"] = facts["form_name"]
+    if facts.get("full_name") and not state.get(
+            "booking_fullname") and len(
+            str(facts["full_name"]).split()) >= 2:
+        state["booking_fullname"] = facts["full_name"]
+    if facts.get("part") and not state.get("part") and \
+            state.get("stage") in ("part", "day", "slots",
+                                   "change_part", "change_slots"):
+        state["part"] = facts["part"]
+    state["known_facts"] = facts
     return facts
 
 
@@ -4947,6 +4992,35 @@ def _update_temporal_constraints(norm, text, state):
         # ("en enero" -> "martes": Tuesdays in January), unless
         # she named a concrete occurrence ("el próximo martes",
         # "el martes 5").
+        # Semantic counterproposal (Azucena family): in slots
+        # stage, a weekday naming an offered slot's weekday
+        # with a different part ("Friday would be lovely if it
+        # were in the morning", offered Friday afternoon) is a
+        # weekday determinant to re-offer inside, never a pin
+        # to today when today happens to be that weekday.
+        _offered_wds = set()
+        for _sl in state.get("booking_slots") or []:
+            try:
+                _offered_wds.add(
+                    date.fromisoformat(_sl["date"]).weekday())
+            except Exception:
+                pass
+        if len(stated_wd) == 1 and stated_wd[0] in _offered_wds \
+                and state.get("stage") in ("slots",
+                                           "change_slots") \
+                and not re.search(
+                    r"\b(?:proximo|proxima|siguiente|next)\b",
+                    norm) \
+                and not re.search(
+                    r"\b(?:lunes|martes|miercoles|jueves|"
+                    r"viernes|sabado|domingo|monday|tuesday|"
+                    r"wednesday|thursday|friday|saturday|"
+                    r"sunday)\s+\d{1,2}\b", norm):
+            tc["weekdays"] = stated_wd
+            if tc["period"] and tc["period"].get("start") == \
+                    tc["period"].get("end"):
+                tc["period"] = None
+            return _store_temporal(state, tc)
         lone_wd = (len(stated_wd) == 1 and tc["period"]
                    and not re.search(
                        r"\b(?:proximo|proxima|siguiente|next)\b",
@@ -4960,6 +5034,13 @@ def _update_temporal_constraints(norm, text, state):
         if lone_wd:
             tc["weekdays"] = stated_wd
         elif day is not None and day >= today:
+            # Bare weekday = today but the stated part is
+            # already past (Friday morning asked on Friday
+            # afternoon): she means the next occurrence, not
+            # a day that cannot be offered.
+            if day == today and part_msg == "mañana" and \
+                    _madrid_now().hour >= 14:
+                day = day + timedelta(days=7)
             tc["period"] = {
                 "start": day, "end": day,
                 "label": (_format_day_en(day)
@@ -6129,6 +6210,44 @@ def _pure_greeting(norm):
                for w in words)
 
 
+def _bare_daypart_answer(norm, state):
+    """Flor, 1 Jan 2027: Alba had sent all the information and
+    asked mornings/afternoons; she answered bare "tardes" and
+    Alba reset with "¿En qué te puedo ayudar?" because the
+    greeting detector read the single word "tardes" as a
+    greeting, preempting the whole conversation. Read in
+    context: a bare daypart word (no greeting words) while a
+    treatment/orientation/booking context is open is the
+    ANSWER to the daypart question, never a greeting. A fresh
+    conversation with no context keeps the greeting reading.
+    """
+    words = [w for w in (norm or "").split() if w]
+    if not words or len(words) > 4:
+        return False
+    daypart_words = {"tarde", "tardes", "manana", "mananas",
+                     "morning", "mornings", "afternoon",
+                     "afternoons", "por", "las", "la", "el",
+                     "en", "the", "in"}
+    if not all(w in daypart_words for w in words):
+        return False
+    if not _part_of_day(norm):
+        return False
+    state = state or {}
+    if state.get("booking_orientation_asked") or \
+            _orientation_asked_in_history(state):
+        return True
+    if state.get("stage") in ("part", "day", "informed",
+                              "priced", "asked"):
+        return True
+    if state.get("topic") or state.get("form_context") or \
+            state.get("known_facts"):
+        return True
+    # Information already sent in this conversation: the bare
+    # daypart continues it, it does not restart it.
+    return any(isinstance(e, dict) and e.get("role") == "bot"
+               for e in state.get("history") or [])
+
+
 def _asks_about_treatment(norm):
     words = set(norm.split())
     return bool(words & {
@@ -7238,6 +7357,454 @@ def _finish_booking(state, sender):
     return (text, state)
 
 
+# --- Semantic sentence gate (Agustin, 31 Dec 2026) -----------------
+# "Pero el bot no tiene que detectar solamente una palabra, tiene
+# que leer la oración completa, interpretarla y luego entenderla"
+# + "nunca dejar de tener en memoria toda conversación anterior
+# para contextualizar; jamás volver a preguntar algo ya
+# respondido". Before ANY detector may close/move/cancel a cita
+# or take a name, the WHOLE current batch is interpreted as a
+# sentence in the context of the WHOLE open conversation:
+#   1. A model classification (Claude, when configured) reads the
+#      full transcript, known facts, stage and offered slots and
+#      returns strict JSON intent + referent + determinants.
+#   2. A compositional sentence analysis (speech act, negation /
+#      conditional scope, clause structure, referent resolution
+#      against the offered slots, new determinants) cross-checks
+#      it. This is not a keyword list: a word only counts inside
+#      the clause/scope that gives it meaning.
+# Booking/moving/cancelling requires an UNEQUIVOCAL choice/order
+# both readings agree on. Counterproposal, question, rejection,
+# doubt, ambiguity, model failure on a complex sentence, or
+# disagreement between the readings NEVER books: it re-offers
+# real Docfav slots inside the new determinants or clarifies.
+# Deterministic Docfav verification/confirmation authorization
+# downstream is unchanged: semantics decides WHAT she meant,
+# code still decides whether a cita exists.
+_SEMANTIC_INTENTS = {
+    "choice", "counterproposal", "question", "reject", "doubt",
+    "cancel_order", "move_order", "name", "other", "ambiguous",
+}
+_SEMANTIC_CACHE = {}
+
+
+def _conversation_transcript(state, text=None):
+    """Whole open conversation, oldest to newest, plus the
+    current batch. Nothing already said is dropped here."""
+    lines = []
+    for entry in (state or {}).get("history") or []:
+        if isinstance(entry, dict) and entry.get("text"):
+            role = ("Paciente" if entry.get("role") == "patient"
+                    else "Alba")
+            lines.append("%s: %s" % (role, entry["text"]))
+    if text:
+        lines.append("Paciente (mensaje actual completo): %s" % text)
+    return "\n".join(lines) or "(conversación nueva)"
+
+
+def _semantic_clauses(norm):
+    """Split the normalized batch into clauses: punctuation and
+    contrast/condition connectors bound negation and questions
+    to the clause they actually govern."""
+    parts = re.split(
+        r"[.!?;\n]+|\bpero\b|\baunque\b|\bsin embargo\b|"
+        r"\bbut\b|\balthough\b|\bhowever\b", norm or "")
+    return [p.strip(" ,") for p in parts if p and p.strip(" ,")]
+
+
+def _clause_is_question(clause, raw):
+    return "?" in (raw or "") or bool(re.match(
+        r"^(que|como|cuando|cuanto|cuanta|donde|cual|quien|"
+        r"hay|tienes|teneis|tienen|puedo|puedes|se puede|"
+        r"es posible|what|when|how|where|which|do you|is there|"
+        r"can i|could i|would it)\b", clause or ""))
+
+
+def _semantic_sentence_analysis(norm, text, state, kind, offered):
+    """Compositional reading of the whole sentence in context.
+
+    Returns intent/referent/determinants/confidence. Referent
+    resolution reuses _offered_slot_choice ONLY after the speech
+    act is established as a choice: a question, conditional,
+    negation or new determinant anywhere in the sentence blocks
+    the choice reading of every word inside it."""
+    offered = [s for s in (offered or [])
+               if isinstance(s, dict) and s.get("date")
+               and s.get("time")]
+    clauses = _semantic_clauses(norm)
+    words = norm.split()
+    result = {"intent": "ambiguous", "slot_index": None,
+              "part": _part_of_day(norm), "confidence": 0.0,
+              "source": "sentence", "secondary_question": None}
+    if not words:
+        return result
+    # Secondary question riding on another intent (price+choice
+    # must still close and answer the price, Sheila/Valeria).
+    if _contains_any(norm, (
+            "precio", "cuesta", "cuanto vale", "que vale",
+            "vale cuanto", "coste", "costo", "how much",
+            "price", "cost")):
+        result["secondary_question"] = "price"
+    # --- Speech act of the whole sentence ---------------------
+    conditional = bool(re.search(
+        r"\b(si|if)\b[^.!?]*\b(fuese|fuera|hubiera|hubiese|"
+        r"pudiera|pudiese|were|could|would)\b", norm)) or \
+        _contains_any(norm, (
+            "si fuese", "si fuera", "si hubiera", "en caso de",
+            "a ver si", "would it be possible",
+            "is it possible"))
+    # Negation scoped to the offered slots / the act itself.
+    negated_offer = _contains_any(norm, (
+        "no me viene", "no me vienen", "no me va", "no me van",
+        "no me encaja", "no me encajan", "no me sirve",
+        "no puedo", "no podre", "ninguno me", "ninguna me",
+        "esos no", "esas no", "ese no", "esa no",
+        "doesnt work", "doesn't work", "do not work",
+        "none of those", "none of them", "cant make",
+        "can't make", "cannot make", "me viene fatal",
+        "me vienen fatal", "me queda fatal", "me quedan fatal",
+        "me viene mal", "me quedan mal", "estoy trabajando",
+        "no me quedan", "horarios me quedan"))
+    alternative = _alternative_time_request(norm)
+    # A new determinant that is not one of the offered slots:
+    # another part of day than every offered slot, a bound, a
+    # different period, "otro/otra ..." as the object.
+    part = result["part"]
+    new_part = bool(part and offered and all(
+        (s["time"] < "14:00") != (part == "mañana")
+        for s in offered))
+    asks_availability = _availability_question(norm) or \
+        _contains_any(norm, (
+            "ningun hueco", "algun hueco", "hay hueco",
+            "tienes hueco", "teneis hueco", "any slot",
+            "any availability", "anything earlier",
+            "anything later"))
+    question_clauses = [c for c in clauses
+                        if _clause_is_question(c, text)]
+    # --- Kind-specific orders ---------------------------------
+    if kind == "change_order":
+        negated_order = _contains_any(norm, (
+            "no quiero cancelar", "no cancelar", "no quiero anular",
+            "no quiero mover", "no quiero cambiar", "no mover",
+            "no cambiar", "dont cancel", "don't cancel",
+            "do not cancel"))
+        policy_q = _contains_any(norm, (
+            "que pasa si", "politica", "penalizacion",
+            "pierdo", "se devuelve", "what happens if",
+            "cancellation policy"))
+        if negated_order:
+            result.update(intent="other", confidence=0.95)
+            return result
+        if conditional or policy_q:
+            result.update(intent="question", confidence=0.9)
+            return result
+        if _contains_any(norm, _CANCEL_PHRASES):
+            result.update(intent="cancel_order", confidence=0.95)
+            return result
+        if _contains_any(norm, _MOVE_PHRASES):
+            result.update(intent="move_order", confidence=0.95)
+            return result
+        result.update(intent="other", confidence=0.6)
+        return result
+    if kind == "name":
+        # A name is a short noun phrase: no question, no verb of
+        # wanting/changing, no temporal determinant, no negation
+        # of the slot. Anything else is a sentence, not a name.
+        name_like = bool(re.fullmatch(
+            r"[a-zñáéíóúü]+(?: [a-zñáéíóúü]+){0,3}", norm)) and \
+            not (set(words) & {
+                "quiero", "prefiero", "mejor", "cambiar", "mover",
+                "cancelar", "gracias", "perfecto", "vale",
+                "manana", "tarde", "primera", "ultima", "hueco",
+                "cita", "precio", "cuesta"})
+        if conditional or negated_offer or alternative or \
+                asks_availability or question_clauses:
+            result.update(intent="counterproposal"
+                          if (alternative or negated_offer
+                              or conditional) else "question",
+                          confidence=0.9)
+            return result
+        if name_like:
+            result.update(intent="name", confidence=0.9)
+            return result
+        result.update(intent="ambiguous", confidence=0.4)
+        return result
+    # --- Slot choice kinds (booking / move / exact) -----------
+    # Counterproposal first, as a whole-sentence reading: she is
+    # asking for something else, however choice-like a single
+    # word inside it looks ("primera" in "a primera hora",
+    # "perfecto" in "viernes si fuese antes perfecto").
+    if conditional or alternative or negated_offer or new_part:
+        # ...unless an explicit choice clause separately picks
+        # an offered slot ("la primera no, la segunda sí" is
+        # resolved by the ordinal reader; "quiero la primera,
+        # aunque sea temprano" keeps its choice).
+        explicit_choice = _contains_any(norm, (
+            "quiero la", "quiero el", "elijo", "me quedo con",
+            "reservame", "apuntame", "dejame la", "dejame el",
+            "i choose", "i ll take", "book me")) and not (
+            conditional or negated_offer)
+        if not explicit_choice:
+            result.update(
+                intent="reject" if negated_offer and not (
+                    alternative or conditional or asks_availability)
+                else "counterproposal", confidence=0.92)
+            return result
+    if asks_availability and question_clauses:
+        result.update(intent="counterproposal", confidence=0.9)
+        return result
+    # Doubt: hedged acceptance is not a choice.
+    if _contains_any(norm, (
+            "no se si", "no estoy segura", "no estoy seguro",
+            "quizas", "quiza", "tal vez", "a lo mejor",
+            "lo pienso", "me lo pienso", "not sure",
+            "maybe", "i ll think", "let me think")):
+        result.update(intent="doubt", confidence=0.9)
+        return result
+    # A question ABOUT a referent ("¿la primera qué día era?",
+    # "¿la segunda cuánto dura?") asks, it does not choose.
+    # Price riding on a choice is the exception above.
+    if question_clauses and not result["secondary_question"] \
+            and _contains_any(norm, (
+                "que dia", "cuando es", "cuando era", "a que hora",
+                "cuanto dura", "cuanto tiempo", "what day",
+                "when is", "how long")):
+        result.update(intent="question", confidence=0.9)
+        return result
+    # Explicit choice verb + weekday referent ("me quedo con
+    # el del jueves", "el que me dijiste del jueves me
+    # encaja"): resolve against the offered list.
+    _wd_sem = [w for w in words
+               if w in _WEEKDAYS_ES or w in _WEEKDAYS_EN_LOWER]
+    if len(set(_wd_sem)) == 1 and offered and _contains_any(
+            norm, ("me quedo", "quiero", "elijo", "me encaja",
+                   "me viene bien", "me va bien", "perfecto",
+                   "works for me", "i ll take", "book me")):
+        _wd_idx = (_WEEKDAYS_ES.index(_wd_sem[0])
+                   if _wd_sem[0] in _WEEKDAYS_ES else
+                   _WEEKDAYS_EN_LOWER.index(_wd_sem[0]))
+        _wd_slots = [x for x in offered
+                     if date.fromisoformat(
+                         x["date"]).weekday() == _wd_idx]
+        if len(_wd_slots) == 1:
+            result.update(intent="choice", confidence=0.92,
+                          slot_index=offered.index(_wd_slots[0]))
+            return result
+    # Referent resolution against the offered slots, now that
+    # the speech act allows a choice reading.
+    choice = _offered_slot_choice(
+        norm, text, offered,
+        (state or {}).get("pending_slot_time")) if offered else None
+    if choice is not None:
+        if choice[0] == "slot":
+            result.update(
+                intent="choice", confidence=0.95,
+                slot_index=offered.index(choice[1])
+                if choice[1] in offered else None)
+            return result
+        if choice[0] in ("narrow", "ask_day"):
+            # She narrowed it; that is progress, not a booking.
+            result.update(intent="choice", confidence=0.95,
+                          slot_index=None)
+            return result
+        if choice[0] == "exact":
+            result.update(intent="choice", confidence=0.9,
+                          slot_index=None)
+            return result
+    # Exact day+time stated as a plain assertion (part/day
+    # stage, no offered list yet) is a choice; the same words
+    # under a question/negation were handled above.
+    if kind == "exact" and _explicit_day_mention(norm) and \
+            _parse_time_in_text(norm) and not question_clauses:
+        result.update(intent="choice", confidence=0.9)
+        return result
+    if question_clauses:
+        result.update(intent="question", confidence=0.85)
+        return result
+    if _contains_any(norm, (
+            "otro dia", "otra hora", "otro horario", "otro hueco",
+            "another day", "another time", "another slot")):
+        result.update(intent="counterproposal", confidence=0.85)
+        return result
+    return result
+
+
+def _semantic_model_classify(state, text, kind, offered):
+    """Claude reads the whole conversation + whole sentence and
+    returns strict JSON, or None on any failure/invalid output.
+    The model never books: it only says what she meant."""
+    if not _claude_enabled():
+        return None
+    offered_lines = "\n".join(
+        "%d: %s %s" % (i, s.get("date"), s.get("time"))
+        for i, s in enumerate(offered or [])) or "(ninguno)"
+    facts = (state or {}).get("known_facts") or {}
+    system = (
+        "Eres el clasificador semántico de Alba (clínica "
+        "Dr. Uriburu). Lee la CONVERSACIÓN ENTERA y la ORACIÓN "
+        "COMPLETA actual en su contexto. Nunca clasifiques por "
+        "una palabra suelta: una palabra solo vale dentro de la "
+        "oración que la contiene (negación, condicional, "
+        "pregunta y determinantes nuevos cambian su sentido). "
+        "Ejemplos: «a primera hora» es una franja, no la "
+        "primera opción; «viernes si fuese antes perfecto» es "
+        "una contrapropuesta condicional, no una aceptación; "
+        "«la primera no, la segunda sí» elige la segunda; "
+        "«¿la primera qué día es?» es una pregunta; «el martes "
+        "a las 11 cuánto cuesta?» elige y además pregunta el "
+        "precio. Si no es una elección inequívoca de un hueco "
+        "ofrecido, NO es choice. Responde SOLO JSON válido, sin "
+        "texto extra: {\"intent\": \"choice|counterproposal|"
+        "question|reject|doubt|cancel_order|move_order|name|"
+        "other|ambiguous\", \"slot_index\": entero o null, "
+        "\"part\": \"mañana|tarde|null\", \"secondary_question\": "
+        "\"price|null\", \"confidence\": 0.0-1.0}.")
+    user = (
+        "TIPO DE DECISIÓN: %s\nETAPA: %s\nDATOS YA SABIDOS "
+        "(nunca repreguntar): %s\nHUECOS OFRECIDOS:\n%s\n\n"
+        "CONVERSACIÓN ABIERTA ENTERA:\n%s"
+        % (kind, (state or {}).get("stage"),
+           json.dumps(facts, ensure_ascii=False, default=str),
+           offered_lines,
+           _conversation_transcript(state, text)))
+    try:
+        raw = _claude_call(system, user)
+    except Exception:
+        return None
+    try:
+        m = re.search(r"\{.*\}", raw or "", re.S)
+        data = json.loads(m.group(0)) if m else None
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    intent = data.get("intent")
+    if intent not in _SEMANTIC_INTENTS:
+        return None
+    try:
+        confidence = float(data.get("confidence"))
+    except (TypeError, ValueError):
+        return None
+    if not 0.0 <= confidence <= 1.0:
+        return None
+    slot_index = data.get("slot_index")
+    if slot_index is not None:
+        if not isinstance(slot_index, int) or isinstance(
+                slot_index, bool) or not (
+                0 <= slot_index < len(offered or [])):
+            return None
+    part = data.get("part")
+    if part not in ("mañana", "tarde", None):
+        part = None
+    secondary = data.get("secondary_question")
+    if secondary not in ("price", None):
+        secondary = None
+    return {"intent": intent, "slot_index": slot_index,
+            "part": part, "confidence": confidence,
+            "secondary_question": secondary, "source": "model"}
+
+
+def _semantic_gate(state, text, kind="slots", offered=None):
+    """The gate every closing detector must pass.
+
+    Returns the agreed reading. A choice/order/name survives
+    only when the sentence analysis and (when configured) the
+    model agree it is unequivocal; any counterproposal /
+    question / reject / doubt reading from either side, a
+    referent mismatch, low confidence, or model failure on a
+    non-trivial sentence fails closed to a non-booking intent.
+    A trivially unequivocal bare referent ("la primera",
+    "11:00", "ese") still closes on the sentence reading alone
+    if the model is down, so an outage does not freeze every
+    booking; anything with negation, conditional, question or
+    new determinants never does."""
+    state = state or {}
+    norm = _norm(text)
+    offered = [s for s in (offered if offered is not None
+                           else state.get("booking_slots") or [])
+               if isinstance(s, dict)]
+    cache_key = (kind, norm, tuple(
+        (s.get("date"), s.get("time")) for s in offered),
+        len(state.get("history") or []),
+        state.get("stage"))
+    if cache_key in _SEMANTIC_CACHE:
+        return dict(_SEMANTIC_CACHE[cache_key])
+    sentence = _semantic_sentence_analysis(
+        norm, text, state, kind, offered)
+    model = _semantic_model_classify(state, text, kind, offered)
+    if model is None:
+        # No model (not configured, down, invalid JSON):
+        # sentence reading alone, but only its unequivocal
+        # readings may act; the rest clarifies/re-offers.
+        result = dict(sentence)
+        if result["intent"] in ("choice", "cancel_order",
+                                "move_order", "name") and \
+                result["confidence"] < 0.9:
+            result["intent"] = "ambiguous"
+        result["model"] = "unavailable"
+    else:
+        result = dict(sentence)
+        result["model"] = model["intent"]
+        result["model_confidence"] = model["confidence"]
+        blocking = ("counterproposal", "question", "reject",
+                    "doubt")
+        if model["intent"] in blocking or \
+                sentence["intent"] in blocking:
+            # Either reading sees she is not simply choosing:
+            # never book. Prefer the more specific non-choice.
+            for cand in (model, sentence):
+                if cand["intent"] in blocking:
+                    result.update(
+                        intent=cand["intent"],
+                        part=cand.get("part") or result.get("part"),
+                        confidence=cand["confidence"])
+                    break
+            result["slot_index"] = None
+        elif sentence["intent"] == "ambiguous" and \
+                model["intent"] in ("choice", "cancel_order",
+                                    "move_order", "name") and \
+                model["confidence"] >= 0.9:
+            # Paraphrase only the model resolved; the sentence
+            # reader found nothing contrary. Referent already
+            # validated inside the offered list.
+            result.update(intent=model["intent"],
+                          slot_index=model.get("slot_index"),
+                          confidence=model["confidence"])
+        elif model["intent"] != sentence["intent"]:
+            result["intent"] = "ambiguous"
+            result["slot_index"] = None
+            result["confidence"] = min(
+                model["confidence"], sentence["confidence"])
+        elif model["confidence"] < 0.75 or \
+                sentence["confidence"] < 0.75:
+            result["intent"] = "ambiguous"
+            result["slot_index"] = None
+        else:
+            # Agreement: referent must agree too when both name
+            # one; a model-only referent (paraphrase the
+            # sentence reader could not resolve) is accepted
+            # only inside the offered list (validated above).
+            s_idx = sentence.get("slot_index")
+            m_idx = model.get("slot_index")
+            if s_idx is not None and m_idx is not None and \
+                    s_idx != m_idx:
+                result["intent"] = "ambiguous"
+                result["slot_index"] = None
+            elif m_idx is not None:
+                result["slot_index"] = m_idx
+            result["confidence"] = min(
+                model["confidence"], sentence["confidence"])
+        if model.get("secondary_question"):
+            result["secondary_question"] = \
+                model["secondary_question"]
+        if model.get("part") and not result.get("part"):
+            result["part"] = model["part"]
+    if len(_SEMANTIC_CACHE) > 200:
+        _SEMANTIC_CACHE.clear()
+    _SEMANTIC_CACHE[cache_key] = dict(result)
+    return result
+
+
 def _alternative_time_request(norm):
     """True when she asks for a DIFFERENT time instead of choosing
     one of the offered slots: earlier/later, first thing, midday,
@@ -7588,6 +8155,101 @@ def _slots_reply(norm, state, text, sender):
     state = dict(state)
     offered = state.get("booking_slots") or []
     service_id, service_name, duration = _booking_service_for(state)
+    # Semantic gate (Agustin, 31 Dec 2026): read the whole
+    # sentence in the whole conversation BEFORE any detector
+    # may close a slot. Counterproposal/rejection re-offers
+    # real slots inside the new determinants; question/doubt/
+    # ambiguity clarifies; only an unequivocal agreed choice
+    # reaches the closing routes below.
+    _sem = _semantic_gate(state, text, kind="slots",
+                          offered=offered)
+    state["_semantic_intent"] = _sem["intent"]
+    if offered and _sem["intent"] in ("counterproposal",
+                                      "reject"):
+        state = _update_temporal_constraints(norm, text, state)
+        _tc_sem = _temporal_constraints(state)
+        _per_sem = _tc_sem.get("period")
+        if _per_sem and _per_sem.get("end") == \
+                _per_sem.get("start") and _contains_any(norm, (
+                    "ningun dia", "cualquier dia", "any day")):
+            _tc_sem["period"] = None
+            _tc_sem["weekdays"] = []
+            state = _store_temporal(state, _tc_sem)
+            _per_sem = None
+        _part_sem = _sem.get("part") or \
+            _alternative_search_part(norm)
+        _wd_sem = [w for w in norm.split()
+                   if w in _WEEKDAYS_ES
+                   or w in _WEEKDAYS_EN_LOWER]
+        if len(set(_wd_sem)) == 1 and not _contains_any(
+                norm, ("ningun dia", "cualquier dia",
+                       "medio dia", "mediodia", "a primera hora",
+                       "any day")) and _contains_any(
+                norm, ("antes", "mas temprano", "earlier")):
+            _wd_idx = (_WEEKDAYS_ES.index(_wd_sem[0])
+                       if _wd_sem[0] in _WEEKDAYS_ES else
+                       _WEEKDAYS_EN_LOWER.index(_wd_sem[0]))
+            _day_sem = [x for x in offered
+                        if date.fromisoformat(
+                            x["date"]).weekday() == _wd_idx]
+            if len(_day_sem) == 1:
+                _tc_day = _temporal_constraints(state)
+                _tc_day["part"] = None
+                _hh, _mm = _day_sem[0]["time"].split(":")
+                _mins = int(_hh) * 60 + int(_mm) - 1
+                _tc_day["time_max"] = "%02d:%02d" % (
+                    _mins // 60, _mins % 60)
+                _tc_day["time"] = None
+                state = _store_temporal(state, _tc_day)
+                state["part"] = None
+                return _offer_day_slots(
+                    state,
+                    date.fromisoformat(_day_sem[0]["date"]),
+                    sender)
+        return _offer_period_slots(
+            state, sender,
+            _per_sem or _stored_period(state) or {
+                "start": _madrid_now().date(), "end": None,
+                "label": None},
+            part=_part_sem, depends=_part_sem is None,
+            exclude=offered)
+    if offered and _sem["intent"] in ("question", "doubt",
+                                      "ambiguous") and \
+            _offered_slot_choice(
+                norm, text, offered,
+                state.get("pending_slot_time")) is not None:
+        # A choice-looking word inside a question/doubt/
+        # ambiguous sentence never closes ("¿la primera qué
+        # día es?"). Answer the price if that was asked, then
+        # clarify with the same real options.
+        _msgs = []
+        if _sem.get("secondary_question") == "price":
+            _msgs = _multi_intent_price_messages(norm, state)
+        if _lang_en(state):
+            _msgs.append(
+                "Of the slots I sent you (%s), which one suits "
+                "you best?" % _options(state, offered))
+        else:
+            _msgs.append(
+                "De los huecos que te pasé (%s), ¿cuál te viene "
+                "mejor?" % _options(state, offered))
+        return (_msgs if len(_msgs) > 1 else _msgs[0], state)
+    if offered and _sem["intent"] == "choice" and \
+            _sem.get("slot_index") is not None and \
+            _offered_slot_choice(
+                norm, text, offered,
+                state.get("pending_slot_time")) is None:
+        # Paraphrase choice only the semantic reading resolved
+        # ("el que me dijiste del martes me encaja"): the
+        # referent is inside the offered list, validated.
+        _price_msgs = []
+        if _sem.get("secondary_question") == "price":
+            _price_msgs = _multi_intent_price_messages(norm, state)
+        state.pop("pending_slot_time", None)
+        reply, state = _after_slot_chosen(
+            state, offered[_sem["slot_index"]], sender)
+        return (_price_msgs + [reply] if _price_msgs
+                else reply, state)
     # Choice already given (Valeria, 29 Dec 2026): an offered
     # slot named in any form closes/narrows FIRST, before any
     # temporal re-reading can turn it into a new search.
@@ -7939,6 +8601,21 @@ def _slots_reply(norm, state, text, sender):
 def _name_reply(norm, state, text, sender):
     """The patient gave their full name (stage "name")."""
     state = dict(state)
+    # Semantic gate (31 Dec 2026): a sentence changing the
+    # slot, asking something or doubting is not a name, however
+    # many words it has. Back to choosing / clarify, never book.
+    _sem_name = _semantic_gate(state, text, kind="name",
+                               offered=[])
+    if _sem_name["intent"] in ("counterproposal", "reject"):
+        return _slots_reply(
+            norm, dict(state, stage="slots", booking_time=None),
+            text, sender)
+    if _sem_name["intent"] in ("question", "doubt",
+                               "ambiguous"):
+        return ("Could you tell me your full name, first name "
+                "and surname?" if _lang_en(state) else
+                "¿Me dices tu nombre completo, nombre y apellidos?",
+                state)
     name = (text or "").strip()
     for prefix in ("my name is", "i am", "i'm",
                    "me llamo", "soy", "mi nombre es"):
@@ -7991,6 +8668,14 @@ def _agreement_close_reply(norm, state):
     if state.get("stage") in ("part", "day", "slots", "name",
                               "motive", "motive_part", "motive_day",
                               "asked", "switch"):
+        return None
+    # Whole sentence (31 Dec 2026): agreement words riding on
+    # a question ("claro, lo hago, ¿cuánto cuesta?") are not a
+    # closing; the question must be answered.
+    if _contains_any(norm, (
+            "cuanto cuesta", "cuanto vale", "cuanto es",
+            "precio", "cuesta", "cuando es", "donde esta",
+            "como se", "que dia", "hueco", "disponibilidad")):
         return None
     # Laura, 1 Jan 2027: a bare vale/ok with a weekday+part
     # booking still pending is not a closing; it advances to
@@ -8475,15 +9160,24 @@ def _reserva_reply(norm, state, text, sender=None):
     # that single slot back asking "¿Cuál te viene mejor?". An
     # availability QUESTION about that day/time still gets the
     # offer route, not a booking.
-    if stage == "slots" and state.get("booking_slots") and \
+    if stage == "slots" and state.get("booking_slots") and (
             _offered_slot_choice(
                 norm, text, state["booking_slots"],
-                state.get("pending_slot_time")) is not None:
+                state.get("pending_slot_time")) is not None
+            or _semantic_gate(
+                state, text, kind="slots",
+                offered=state["booking_slots"])["intent"] in (
+                    "counterproposal", "reject", "choice")):
+        # Semantic gate first (31 Dec 2026): a counterproposal
+        # in her own words, with no keyword the old detectors
+        # knew, still re-offers instead of falling through.
         return _slots_reply(norm, state, text, sender)
     if stage in ("part", "day") and _explicit_day_mention(norm) \
             and _parse_time_in_text(norm) and \
             "?" not in str(text or "") and \
-            not _availability_question(norm):
+            not _availability_question(norm) and \
+            _semantic_gate(state, text, kind="exact",
+                           offered=[])["intent"] == "choice":
         _exact_day = _resolve_day(text, norm)
         if _exact_day is not None and \
                 _exact_day >= _madrid_now().date():
@@ -10002,7 +10696,8 @@ def _orientation_answer_reply(norm, state, text, sender, topics):
     and that is answered first, never forced into booking;
     price asked together with the answer keeps the
     multi-intention handling inside _reserva_reply."""
-    if not state.get("booking_orientation_asked"):
+    if not state.get("booking_orientation_asked") and \
+            not _orientation_asked_in_history(state):
         return None
     if state.get("topic") == "reserva" or state.get("stage") in (
             "part", "day", "slots", "name", "change_slots",
@@ -10888,6 +11583,23 @@ def _change_cancel_reply(norm, state, text, sender):
                             "que pasa si cancelo",
                             "penalizacion por cancelar")):
         return None
+    # Semantic gate (31 Dec 2026): cancel/move only on an
+    # unequivocal order read in the whole sentence + whole
+    # conversation. A conditional, a policy/consequence
+    # question or a negated order executes nothing.
+    if wants_cancel or wants_move:
+        _order_text = text if _contains_any(
+            _norm(text), _CANCEL_PHRASES + _MOVE_PHRASES) else norm
+        _sem_order = _semantic_gate(state, _order_text,
+                                    kind="change_order",
+                                    offered=[])
+        if wants_cancel and _sem_order["intent"] != \
+                "cancel_order":
+            wants_cancel = False
+        if wants_move and _sem_order["intent"] != "move_order":
+            wants_move = False
+        if not (in_change or wants_cancel or wants_move):
+            return None
     appt = state.get("change_appointment") if in_change else None
     checked = True
     if not appt:
@@ -10970,6 +11682,38 @@ def _change_cancel_reply(norm, state, text, sender):
             "ahora; cuando lo sepas nos escribes y lo vemos."],
             dict(state, stage="done", change_appointment=None,
                  change_period=None, booking_slots=[]))
+    if in_change and offered:
+        # Semantic gate (31 Dec 2026), same as reserva: a
+        # counterproposal/question/doubt in the move flow never
+        # moves the cita to a slot she did not choose.
+        _sem_ch = _semantic_gate(state, text, kind="slots",
+                                 offered=offered)
+        if _sem_ch["intent"] in ("counterproposal", "reject"):
+            return _offer_change_period_slots(
+                state, sender, text, appt,
+                _temporal_constraints(state).get("period")
+                or stored_period or {
+                    "start": _madrid_now().date(), "end": None,
+                    "label": None},
+                _sem_ch.get("part")
+                or _alternative_search_part(norm))
+        if _sem_ch["intent"] in ("question", "doubt",
+                                 "ambiguous") and \
+                _offered_slot_choice(
+                    norm, text, offered,
+                    state.get("pending_slot_time")) is not None:
+            return _wrap([
+                "¿Cuál de esos huecos te viene mejor?"], state)
+        if _sem_ch["intent"] == "choice" and \
+                _sem_ch.get("slot_index") is not None and \
+                _offered_slot_choice(
+                    norm, text, offered,
+                    state.get("pending_slot_time")) is None:
+            _slot_sem = offered[_sem_ch["slot_index"]]
+            return _execute_move(
+                state, sender, text, appt,
+                date.fromisoformat(_slot_sem["date"]),
+                _slot_sem["time"])
     if in_change and offered:
         # A choice of an offered slot closes before any period
         # re-reading can turn "5 de enero" / "el martes" into a
@@ -11628,7 +12372,7 @@ def generate_replies(text, state=None, sender=None):
         return _wrap([learned], state)
 
     # 10. Pure greeting.
-    if _is_greeting(norm) and not _asks_about_treatment(norm) and not _is_vague_interest(norm) and not _wants_valoracion(norm) and not _contains_any(norm, ("valoracion", "consultar", "informacion")):
+    if _is_greeting(norm) and not _bare_daypart_answer(norm, state) and not _asks_about_treatment(norm) and not _is_vague_interest(norm) and not _wants_valoracion(norm) and not _contains_any(norm, ("valoracion", "consultar", "informacion")):
         # Judit, 28 Dec 2026: "Hello!!" greets back in English.
         if set(norm.split()) & {"hello", "hi", "hii", "hey"} or \
                 _contains_any(norm, ("good morning", "good afternoon",
@@ -11846,7 +12590,7 @@ def _claude_system_prompt(state, text):
     passed separately as the user message."""
     history = state.get("history") or []
     lines = []
-    for entry in history[-40:]:
+    for entry in history:
         if not isinstance(entry, dict):
             continue
         role = "Paciente" if entry.get("role") == "patient" else "Alba"
@@ -12659,7 +13403,7 @@ def generate_replies_claude(text, state=None, sender=None):
     # It never reaches the model (which pushed mornings/afternoons)
     # and never starts a booking. A booking already in progress
     # still resumes through the state machine below.
-    if _pure_greeting(norm) and not topics \
+    if _pure_greeting(norm) and not _bare_daypart_answer(norm, state) and not topics \
             and state.get("topic") != "reserva" \
             and state.get("stage") not in (
                 "part", "day", "slots", "name", "change_slots",
@@ -13028,6 +13772,68 @@ def _validate_replies(texts, text, state, sender=None):
                     "vives cerca", "puedes acercarte",
                     "live near")):
             return True
+        # Whole-conversation memory (31 Dec 2026): zones named
+        # in her own words, result/timeframe/daypart/name in
+        # any wording, and a question Alba already asked in
+        # this conversation are never re-asked.
+        if (state.get("zones") or _facts_v.get("zones")) and \
+                _contains_any(pn, (
+                    "en que zona", "que zona", "which area",
+                    "what area")):
+            return True
+        if (_facts_v.get("result") or state.get("result")) and \
+                _contains_any(pn, (
+                    "que resultado", "resultado buscas",
+                    "resultado quieres", "what result")):
+            return True
+        if _facts_v.get("timeframe") and _contains_any(pn, (
+                "cuando tenias planeado", "para cuando",
+                "cuando pensabas", "when were you thinking")):
+            return True
+        if (_facts_v.get("part") or state.get("part")
+                or _part_of_day(norm)) and _contains_any(pn, (
+                    "mananas o tardes", "manana o tarde",
+                    "mananas o por las tardes",
+                    "manana o por la tarde",
+                    "mornings or afternoons",
+                    "morning or afternoon")):
+            return True
+        _known_name = (state.get("booking_fullname")
+                       or _facts_v.get("full_name")
+                       or (state.get("patient_name")
+                           if state.get("is_patient") else ""))
+        if len(str(_known_name or "").split()) >= 2 and \
+                _contains_any(pn, (
+                    "nombre y apellido", "tu nombre completo",
+                    "como te llamas", "full name",
+                    "your name")):
+            return True
+        if _facts_v.get("previous_treatment") is not None and \
+                _contains_any(pn, (
+                    "es tu primera vez", "alguna vez te",
+                    "te lo has hecho antes", "ever had")):
+            return True
+        if (_facts_v.get("zone") or _facts_v.get("topics")) and \
+                _contains_any(pn, (
+                    "en que parte del rostro",
+                    "que cosas te gustaria mejorar",
+                    "que tratamiento te interesa",
+                    "what would you like to improve")):
+            return True
+        # A question already asked verbatim in this open
+        # conversation (she already answered it - that is why
+        # we are replying) is stripped. Slot-choice clarifying
+        # with the options is exempt: it is the pending step.
+        if "cual te viene mejor" not in pn and \
+                "which one suits you" not in pn:
+            for _e in state.get("history") or []:
+                if not isinstance(_e, dict) or \
+                        _e.get("role") != "bot":
+                    continue
+                for _q in re.split(r"(?<=[.!?])\s+",
+                                   _e.get("text") or ""):
+                    if "?" in _q and _norm(_q) == pn:
+                        return True
         return False
 
     def _claim_ok(pn):
@@ -13950,10 +14756,13 @@ def _send_whatsapp(to, text):
 # always before the cita; older than that (long pause/downtime,
 # or a cita booked inside the window) it is marked "expirado"
 # with the reason recorded and NEVER sent late. Sending uses the
-# approved WhatsApp templates (es; 48h recordatorio: {{1}} first
-# name, {{2}} date-time; 24h recordatorio_24hs, Agustin 27 Dec
-# 2026: {{1}} patient name, {{2}} cita date, {{3}} cita time,
-# {{4}} clinic address) so it works
+# approved WhatsApp templates (es; recordatorio: {{1}} first
+# name, {{2}} date-time). The 24h template named by Agustin on
+# 27 Dec 2026, recordatorio_24hs, was found missing in Meta in
+# Spanish on 30 Dec (error 132001), so both reminders use the
+# verified recordatorio template until a distinct 24h template
+# is verified; REMINDER_TEMPLATE_24 can still select it, with
+# its four parameters, once it exists. Templates work
 # outside the 24h window, through the same global send lock as
 # conversations (one conversation at a time, no parallel sends),
 # and NEVER while BOT_PAUSED=1. Dedupe is per appointment + date:
@@ -14043,15 +14852,18 @@ def _reminder_when_es(start_utc):
 CLINIC_ADDRESS = "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona"
 
 
-def _reminder_template_params(task):
-    """Body params per template (Agustin, 27 Dec 2026).
+def _reminder_template_params(task, template=None):
+    """Body params for the template actually being sent.
 
-    48h recordatorio: [nombre, fecha-hora]. 24h recordatorio_24hs:
+    recordatorio: [nombre, fecha-hora]. recordatorio_24hs:
     [nombre, fecha, hora, direccion de la clinica], in that order.
-    Fecha/hora derive from booked_from in Europe/Madrid so tasks
-    persisted before this change also send correctly."""
+    Params follow the template, never the reminder kind alone:
+    a 24h reminder sent with recordatorio must carry its two
+    parameters, not the four of the missing template. Fecha/hora
+    derive from booked_from in Europe/Madrid so tasks persisted
+    before this change also send correctly."""
     name = task.get("first_name") or ""
-    if (task.get("kind") or "24") != "24":
+    if (template or task.get("template")) != "recordatorio_24hs":
         return [name, task["when_es"]]
     start = _parse_utc(task.get("booked_from") or "")
     if start is None:
@@ -14071,7 +14883,7 @@ def _reminder_kinds():
     return (("48", 48.0, _env("REMINDER_TEMPLATE_48")
              or "recordatorio"),
             ("24", 24.0, _env("REMINDER_TEMPLATE_24")
-             or "recordatorio_24hs"))
+             or "recordatorio"))
 
 
 def _reminder_grace_hours():
@@ -14227,7 +15039,8 @@ def _sync_reminders(appointments, now=None, reconcile=True):
                                            "entregado", "fallido",
                                            "expirado"):
                 if task.get("status") == "pendiente" and (
-                        task.get("booked_to") != appt.get("booked_to")
+                        task.get("template") != template
+                        or task.get("booked_to") != appt.get("booked_to")
                         or task.get("service_id")
                         != appt.get("service_id")
                         or task.get("staff_id") != appt.get("staff_id")
@@ -14235,7 +15048,8 @@ def _sync_reminders(appointments, now=None, reconcile=True):
                         != appt.get("calendar_id")):
                     with _reminders_lock:
                         _reminders[key] = dict(
-                            task, booked_to=appt.get("booked_to"),
+                            task, template=template,
+                            booked_to=appt.get("booked_to"),
                             service_id=appt.get("service_id"),
                             staff_id=appt.get("staff_id"),
                             calendar_id=appt.get("calendar_id"),
@@ -14434,10 +15248,19 @@ def _send_due_reminders(now=None):
                         updated_at=_now_iso())
             _save_reminders()
             continue
+        # Resolve the template from current configuration, not only
+        # the name persisted when the task was created: pending
+        # tasks created before a template correction (for example
+        # with the missing recordatorio_24hs) must send with the
+        # corrected template and its matching parameters.
+        current_templates = {kind: tpl for kind, _hours, tpl
+                             in _reminder_kinds()}
+        template = (current_templates.get(task.get("kind") or "24")
+                    or task.get("template") or "recordatorio")
         with _send_lock:
             ok, result = _send_whatsapp_template(
-                task["phone"], task.get("template") or "recordatorio", lang,
-                _reminder_template_params(task))
+                task["phone"], template, lang,
+                _reminder_template_params(task, template))
         with _reminders_lock:
             key = "%s:%s" % (task["appointment_id"], task.get("kind") or "24")
             cur = _reminders.get(key) or task

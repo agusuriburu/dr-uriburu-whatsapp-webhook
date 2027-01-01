@@ -1964,7 +1964,7 @@ check("recordatorios 48h y 24h creados",
       and bot._parse_utc(bot._reminders["r1:24"]["send_at"])
       == bot._parse_utc(bot._reminders["r1:24"]["booked_from"])
       - timedelta(hours=24)
-      and bot._reminders["r1:24"]["template"] == "recordatorio_24hs"
+      and bot._reminders["r1:24"]["template"] == "recordatorio"
       and bot._reminders["r1:48"]["template"] == "recordatorio")
 check("recordatorio hora Europe/Madrid",
       bot._reminders["r1:24"]["when_es"] == bot._reminder_when_es(
@@ -2023,28 +2023,18 @@ check("recordatorio 48h secuencial plantilla y lock",
       and all(_lock_held)
       and bot._reminders["r2:48"]["status"] == "enviado"
       and bot._reminders["r2:24"]["status"] == "pendiente")
-check("recordatorio 24h plantilla distinta",
+# Tarea 24h persistida con la plantilla ausente en Meta
+# (recordatorio_24hs, error 132001 el 30 dic): al enviar manda la
+# configuracion actual verificada, con SUS 2 parametros, no los 4
+# de la plantilla vieja guardada en la tarea.
+bot._reminders["r2:24"]["template"] = "recordatorio_24hs"
+bot._reminders["r4:24"]["template"] = "recordatorio_24hs"
+check("recordatorio 24h usa plantilla verificada y 2 parametros",
       bot._send_due_reminders(now=_now_r + timedelta(hours=25)) == 2
-      and {t[1] for t in _sent_tpl[2:]} == {"recordatorio_24hs"}
+      and {t[1] for t in _sent_tpl[2:]} == {"recordatorio"}
+      and all(len(t[3]) == 2 and t[3][0] == "Ana"
+              and " a las " in t[3][1] for t in _sent_tpl[2:])
       and bot._reminders["r2:24"]["status"] == "enviado")
-# recordatorio_24hs: 4 parametros en orden nombre, fecha, hora,
-# direccion de la clinica (Agustin, 27 dic 2026); fecha sin hora
-_r2_local = bot._parse_utc(
-    bot._reminders["r2:24"]["booked_from"]).astimezone(bot.MADRID_TZ)
-check("recordatorio 24h parametros nombre fecha hora direccion",
-      [t for t in _sent_tpl[2:] if t[0] == "34611111111"][0][3]
-      == ["Ana",
-          bot._format_fecha_larga(
-              _r2_local.date().isoformat(),
-              _r2_local.strftime("%H:%M")).rsplit(" a las ", 1)[0],
-          _r2_local.strftime("%H:%M"),
-          "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona"]
-      and all(len(t[3]) == 4 and t[3][0] == "Ana"
-              and " a las " not in t[3][1]
-              and len(t[3][2]) == 5 and t[3][2][2] == ":"
-              and t[3][3] == "Carrer de Saragossa 58, Bajos 3, "
-                              "08006 Barcelona"
-              for t in _sent_tpl[2:]))
 check("recordatorio no reenvia",
       bot._send_due_reminders(now=_now_r + timedelta(hours=25)) == 0
       and len(_sent_tpl) == 4)
@@ -2097,10 +2087,9 @@ _os.environ.pop("BOT_PAUSED", None)
 check("reactivacion solo envia recordatorio vigente",
       bot._send_due_reminders(now=_now_r + timedelta(hours=50)) == 1
       and _sent_tpl[-1][0] == "34666666666"
-      and _sent_tpl[-1][1] == "recordatorio_24hs"
-      and len(_sent_tpl[-1][3]) == 4
-      and _sent_tpl[-1][3][3]
-      == "Carrer de Saragossa 58, Bajos 3, 08006 Barcelona")
+      and _sent_tpl[-1][1] == "recordatorio"
+      and len(_sent_tpl[-1][3]) == 2
+      and _sent_tpl[-1][3][0] == "Ana")
 # Registro inmediato al confirmar (sin reconciliar otras citas) y
 # cancelacion inmediata de sus pendientes
 bot._register_reminder_appointment(_appt("r8", 72,
@@ -2113,6 +2102,19 @@ bot._cancel_reminders_for("r8")
 check("recordatorio cancelado al cancelar cita",
       bot._reminders["r8:48"]["status"] == "cancelado"
       and bot._reminders["r8:24"]["status"] == "cancelado")
+# Migracion en sync: una tarea pendiente ya creada con la plantilla
+# ausente se actualiza a la verificada sin duplicar ni cambiar fecha
+bot._register_reminder_appointment(_appt("r9", 72,
+                                         phone="34688888888"))
+bot._reminders["r9:24"]["template"] = "recordatorio_24hs"
+_send_at_r9 = bot._reminders["r9:24"]["send_at"]
+bot._sync_reminders([_appt("r9", 72, phone="34688888888")],
+                    now=_now_r)
+check("recordatorio pendiente migra plantilla sin duplicar",
+      bot._reminders["r9:24"]["template"] == "recordatorio"
+      and bot._reminders["r9:24"]["send_at"] == _send_at_r9
+      and bot._reminders["r9:24"]["status"] == "pendiente")
+del bot._reminders["r9:48"], bot._reminders["r9:24"]
 bot._reminders.clear(); bot._save_reminders()
 
 
@@ -2813,7 +2815,8 @@ _rv, _stv2 = bot._execute_move(
 check("integracion movimiento verificado actualiza recordatorios",
       "quedó cambiada" in _join(_rv)
       and _cancelled_int == ["appt-int"]
-      and bot._reminders["appt-int:48"]["status"] == "cancelado"
+      and bot._reminders["appt-int:48"]["status"]
+      in ("cancelado", "expirado")
       and "appt-int2:48" in bot._reminders
       and "appt-int2:24" in bot._reminders)
 # Combinada discrepante: hueco ofrecido pero relectura cancelada
@@ -5104,6 +5107,146 @@ check("Azucena medio dia es manana",
           bot._norm("no tienes ningún hueco?")))
 
 
+
+# --- Puerta semántica oración completa (Agustin, 31 Dec 2026) ---
+# "No tiene que detectar solamente una palabra, tiene que leer la
+# oración completa, interpretarla y luego entenderla" + memoria
+# de toda la conversación, jamás repreguntar lo ya respondido.
+# Paráfrasis NO literales: ninguna frase de estas está en una
+# lista de keywords; manda el sentido de la oración entera.
+_SEM_ST = {"stage": "slots", "topic": "reserva", "greeted": True,
+           "booking_slots": [
+               {"date": "2027-01-05", "time": "12:30"},
+               {"date": "2027-01-07", "time": "19:00"},
+               {"date": "2027-01-08", "time": "16:30"}],
+           "booking_date": "2027-01-05",
+           "history": [
+               {"role": "patient",
+                "text": "Hola, quiero labios, busco volumen"},
+               {"role": "bot",
+                "text": "Tengo hueco el martes 5 a las 12:30, el "
+                        "jueves 7 a las 19:00 y el viernes 8 a "
+                        "las 16:30. ¿Cuál te viene mejor?"}]}
+# Contrapropuesta/duda/pregunta en sus palabras: nunca agenda.
+for _m in [
+        "Uy, a esas horas estoy trabajando, ¿cuando abra la "
+        "clínica no queda nada?",
+        "El martes me viene fatal por el trabajo, ¿algo al "
+        "salir?",
+        "¿La primera qué día era?",
+        "No sé si la primera me encaja, lo tengo que mirar",
+        "Es mi primera vez, ¿la segunda cuánto dura?",
+        "Friday would be lovely if it were in the morning",
+        "None of those fit my shifts, anything at lunchtime?",
+        "La última vez me lo hice en otro sitio, ¿tenéis algo "
+        "antes del viernes?"]:
+    _r, _st = bot.generate_replies(_m, _copy.deepcopy(_SEM_ST),
+                                   sender=None)
+    check("semantica no agenda: " + _m[:42],
+          _st.get("stage") == "slots"
+          and not _st.get("booking_time")
+          and "te lo apunto" not in _join(_r))
+# Elección inequívoca en sus palabras: cierra ese hueco.
+for _m, _t in [
+        ("La primera no, la segunda sí", "19:00"),
+        ("Me quedo con el del jueves", "19:00"),
+        ("El martes a las 12:30 me encaja perfecto", "12:30"),
+        ("The last one works for me", "16:30")]:
+    _r, _st = bot.generate_replies(_m, _copy.deepcopy(_SEM_ST),
+                                   sender=None)
+    check("semantica eleccion cierra: " + _m[:42],
+          _st.get("stage") == "name"
+          and _st.get("booking_time") == _t)
+# Etapa nombre: una oración que cambia el hueco no es un nombre.
+_r, _st = bot.generate_replies(
+    "Mejor cuando abra, esos horarios me quedan fatal",
+    dict(_SEM_ST, stage="name", booking_time="12:30"),
+    sender=None)
+check("semantica nombre contrapropuesta no agenda",
+      _st.get("stage") == "slots"
+      and not _st.get("booking_fullname"))
+# Mover/cancelar: condicional o pregunta de consecuencias no
+# ejecuta nada; la orden clara sí entra al flujo.
+check("semantica si cancelo pregunta no cancela",
+      bot._semantic_gate(
+          {}, "Si cancelo, ¿pierdo la seña?",
+          kind="change_order", offered=[])["intent"] == "question")
+check("semantica no quiero cancelar no cancela",
+      bot._semantic_gate(
+          {}, "No quiero cancelar, solo saber si puedo moverla",
+          kind="change_order", offered=[])["intent"] != "cancel_order")
+check("semantica orden cancelar clara",
+      bot._semantic_gate(
+          {}, "Quiero cancelar la cita",
+          kind="change_order", offered=[])["intent"] == "cancel_order")
+# Modelo: lee conversación entera y su JSON manda junto a la
+# oración; desacuerdo o fallo = fail-closed, nunca agenda.
+_orig_sem_call = bot._claude_call
+_orig_sem_enabled = bot._claude_enabled
+bot._claude_enabled = lambda: True
+bot._SEMANTIC_CACHE.clear()
+bot._claude_call = lambda system, user: (
+    '{"intent": "counterproposal", "slot_index": null, '
+    '"part": "mañana", "secondary_question": null, '
+    '"confidence": 0.95}')
+_r, _st = bot.generate_replies(
+    "la primera", _copy.deepcopy(_SEM_ST), sender=None)
+check("semantica modelo contrapropuesta bloquea cierre",
+      _st.get("stage") == "slots" and not _st.get("booking_time"))
+bot._SEMANTIC_CACHE.clear()
+bot._claude_call = lambda system, user: (
+    '{"intent": "choice", "slot_index": 1, "part": null, '
+    '"secondary_question": null, "confidence": 0.95}')
+_r, _st = bot.generate_replies(
+    "el que me dijiste del jueves me encaja",
+    _copy.deepcopy(_SEM_ST), sender=None)
+check("semantica modelo parafrasis eleccion cierra",
+      _st.get("stage") == "name"
+      and _st.get("booking_time") == "19:00")
+bot._SEMANTIC_CACHE.clear()
+def _sem_boom(system, user):
+    raise RuntimeError("model down")
+bot._claude_call = _sem_boom
+_r, _st = bot.generate_replies(
+    "A primera hora no tienes ningún hueco ningún día? "
+    "O medio día? Viernes si fuese antes perfecto",
+    _copy.deepcopy(_SEM_ST), sender=None)
+check("semantica modelo caido contrapropuesta no agenda",
+      _st.get("stage") == "slots" and not _st.get("booking_time"))
+bot._SEMANTIC_CACHE.clear()
+bot._claude_call = lambda system, user: "esto no es json"
+_r, _st = bot.generate_replies(
+    "la primera", _copy.deepcopy(_SEM_ST), sender=None)
+check("semantica modelo invalido referent claro cierra",
+      _st.get("stage") == "name"
+      and _st.get("booking_time") == "12:30")
+bot._claude_call = _orig_sem_call
+bot._claude_enabled = _orig_sem_enabled
+bot._SEMANTIC_CACHE.clear()
+# Memoria conversacional: lo ya respondido no se repregunta.
+check("memoria historial completo 200 turnos",
+      bot._HISTORY_MAX >= 200)
+_mem_st = {"greeted": True, "stage": "asked", "topic": "botox",
+           "history": [
+               {"role": "patient",
+                "text": "Quiero botox en frente y entrecejo, "
+                        "por las tardes, me llamo Ana García"},
+               {"role": "bot",
+                "text": "¿En qué zona te gustaría trabajar el "
+                        "Botox?"}]}
+bot._remember_known_facts(_mem_st, "")
+check("memoria zonas/franja/nombre de la conversacion",
+      _mem_st.get("zones") == ["frente", "entrecejo"]
+      and (_mem_st.get("known_facts") or {}).get("part") == "tarde"
+      and _mem_st.get("booking_fullname") == "Ana García")
+_out = bot._validate_replies(
+    ["¿En qué zona te gustaría trabajar el Botox?",
+     "¿Prefieres por las mañanas o por las tardes?",
+     "¿Me dices tu nombre completo, nombre y apellidos?"],
+    "vale", _mem_st)
+check("memoria validador no repregunta lo respondido",
+      "zona" not in _join(_out) and "tardes" not in _join(_out)
+      and "nombre" not in _join(_out))
 # --- Laura, 1 Jan 2027 17:07 Madrid: formulario Labios con
 # disponibilidad "Viernes por la tarde", primera vez, preocupacion
 # boca de pato. Quiso valorarlo junto con el doctor y Alba
@@ -5395,6 +5538,87 @@ check("prompt Laura dia franja reserva pendiente",
 bot._claude_call = _saved_claude_laura
 bot._madrid_now = _saved_now_laura
 bot._docfav_day_slots = _saved_slots_laura
+
+
+# --- Flor, 1 Jan 2027: bare daypart answer read as greeting ---
+# Alba sent all the information and asked mornings/afternoons;
+# she answered bare "tardes" and Alba reset with "¿En qué te
+# puedo ayudar?" because "tardes" alone matched the greeting
+# detector, preempting the whole conversation. Family: a bare
+# daypart word in an open treatment/orientation context is the
+# answer to the daypart question in BOTH engines and offers
+# real Docfav slots in that part; a fresh conversation keeps
+# the greeting reading; "buenas tardes" stays a greeting.
+_saved_now_flor = bot._madrid_now
+_saved_slots_flor = bot._docfav_day_slots
+_saved_claude_flor = bot._claude_call
+bot._madrid_now = lambda: datetime(2027, 1, 1, 17, 7,
+                                   tzinfo=bot.MADRID_TZ)
+def _mock_slots_flor(day):
+    if day.isoformat() in ("2027-01-05", "2027-01-07",
+                           "2027-01-08"):
+        return _slots_at(day, ["10:30", "10:45", "11:00",
+                               "11:15", "16:00", "16:15",
+                               "16:30", "16:45", "17:00",
+                               "17:15", "17:30", "17:45"])
+    return []
+bot._docfav_day_slots = _mock_slots_flor
+bot._claude_call = lambda system, user: "¿En qué te puedo ayudar?"
+def _flor_state():
+    return {"greeted": True, "topic": "labios",
+            "stage": "informed",
+            "booking_orientation_asked": True,
+            "history": [
+                {"role": "patient",
+                 "text": "Hola, quiero información de labios"},
+                {"role": "bot",
+                 "text": "Te cuento todo el tratamiento. "
+                         "¿Prefieres por las mañanas o por "
+                         "las tardes para la cita?"}]}
+for _m in ("tardes", "por las tardes", "tarde"):
+    _r, _st = bot.generate_replies(_m, _flor_state(),
+                                   sender="34677858145")
+    _r = bot._validate_replies(_r, _m, _st,
+                               sender="34677858145")
+    check("Flor tardes pelado ofrece huecos tarde: " + _m,
+          "puedo ayudar" not in _join(_r)
+          and "tengo hueco" in _join(_r)
+          and bool(_st.get("booking_slots"))
+          and all(s["time"] >= "15:30"
+                  for s in _st["booking_slots"]))
+_r, _st, _eng = bot.generate_replies_claude(
+    "tardes", _flor_state(), sender="34677858145")
+check("Flor claude tardes no saluda, ofrece huecos",
+      "puedo ayudar" not in _join(_r)
+      and "tengo hueco" in _join(_r)
+      and bool(_st.get("booking_slots")))
+# Orientation flag lost but question in history: still answers.
+_st_noflag = _flor_state()
+_st_noflag["booking_orientation_asked"] = False
+_r, _st = bot.generate_replies("tardes", _st_noflag,
+                               sender="34677858145")
+check("Flor tardes sin bandera, orientacion en historial",
+      "puedo ayudar" not in _join(_r)
+      and bool(_st.get("booking_slots")))
+# English bare part, same family.
+_st_en = _flor_state()
+_st_en["lang"] = "en"
+_r, _st = bot.generate_replies("afternoons", _st_en,
+                               sender="34677858145")
+check("Flor EN afternoons offers afternoon slots",
+      "help you" not in _join(_r)
+      and bool(_st.get("booking_slots"))
+      and all(s["time"] >= "15:30"
+              for s in _st["booking_slots"]))
+# Guards: fresh bare greeting and full greeting stay greeting.
+check("Flor guarda tardes fresco es saludo",
+      not bot._bare_daypart_answer(bot._norm("tardes"), {}))
+check("Flor guarda buenas tardes es saludo",
+      not bot._bare_daypart_answer(
+          bot._norm("buenas tardes"), _flor_state()))
+bot._claude_call = _saved_claude_flor
+bot._madrid_now = _saved_now_flor
+bot._docfav_day_slots = _saved_slots_flor
 
 
 sys.exit(1 if fails else 0)

@@ -17707,12 +17707,6 @@ def _load_external_sent_ids():
                 _bot_sent_ids.add(mid)
 
 
-_load_states()
-_load_learned_answers()
-_load_pending_approvals()
-_load_external_sent_ids()
-_load_last_activity_from_log()
-_load_manual_takeovers_from_env()
 
 
 def _is_urgent_text(text):
@@ -19941,6 +19935,12 @@ def application(environ, start_response):
     return [body]
 
 
+_load_states()
+_load_learned_answers()
+_load_pending_approvals()
+_load_external_sent_ids()
+_load_last_activity_from_log()
+_load_manual_takeovers_from_env()
 _load_pending_batches()
 _initialize_compat_state()
 
